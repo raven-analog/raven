@@ -56,6 +56,112 @@ enum { QUAD_POINTS = 32 };
 static uint32_t quad_weights_probes(struct quad_state *state, uint32_t probes[QUAD_POINTS][4],
                                     uint32_t peak_input);
 
+/* Match quad8_iq_avg's signed byte mean for the two-sample records. */
+static inline int quad_byte(const int8_t *x, unsigned stride)
+{
+    return stride == 4 ? (x[0] + x[8]) >> 1 : x[0];
+}
+
+/* Estimate R (input) and Q (band edges) together on four triples per job.
+ * A second difference suppresses a centred FM carrier. Use twice the
+ * midpoint sample for R, including the half-LSB correction. For white
+ * noise Q/R is then (1+4+1)/4. Both matrices use the same 32-job IIR.
+ * Only the upper triangles are stored, in row order. */
+static void quad_covariance(struct quad_state *s, const uint32_t *rec,
+                            unsigned samples, unsigned stride)
+{
+    /* Decay in place. Each sum is bounded by 32 * 4 * 2 * 510^2 + 31.
+     * A new stream drops the old history before its first probe. */
+    for (unsigned p = 0; p < 10; ++p) {
+        struct quad_pair *v = &s->cov[p];
+        if (!s->blocks) {
+            v->ri = v->rq = v->qi = v->qq = 0;
+        } else {
+            v->ri -= v->ri >> 5;
+            v->rq -= v->rq >> 5;
+            v->qi -= v->qi >> 5;
+            v->qq -= v->qq >> 5;
+        }
+    }
+    for (unsigned k = 0; k < 4; ++k) {
+        unsigned mid = (2 * k + 1) * samples / 8;
+        const int8_t *x = (const int8_t *)(rec + mid * stride);
+        int step = (int)stride * 4;
+        uint32_t r[4], q[4];
+        for (int a = 0; a < 4; ++a, x += 2) {
+            int i = 2 * quad_byte(x, stride), j = 2 * quad_byte(x + 1, stride);
+            r[a] = pack(i + 1, j + 1);
+            q[a] = pack(quad_byte(x - step, stride) - i + quad_byte(x + step, stride),
+                        quad_byte(x + 1 - step, stride) - j + quad_byte(x + 1 + step, stride));
+        }
+        unsigned p = 0;
+        for (unsigned a = 0; a < 4; ++a)
+            for (unsigned b = a; b < 4; ++b, ++p) {
+                s->cov[p].ri += dot(r[a], r[b]);
+                s->cov[p].rq += cross(r[b], r[a]);
+                s->cov[p].qi += dot(q[a], q[b]);
+                s->cov[p].qq += cross(q[b], q[a]);
+            }
+    }
+    if (s->blocks < 32) ++s->blocks;
+}
+
+/* One ascent step per job for (w R w^H)/(w Q w^H), using the previous
+ * Q13 row of applied weights. At equilibrium w R = (Pr/Pq) w Q.
+ * Diagonal loading limits gain in nearly singular noise directions. */
+static int quad_max_snr(const struct quad_state *s, int32_t re[4], int32_t im[4])
+{
+    const struct quad_pair *c = s->cov;
+    int32_t tr = c[0].ri + c[4].ri + c[7].ri + c[9].ri;
+    int32_t tq = c[0].qi + c[4].qi + c[7].qi + c[9].qi;
+    if (s->blocks < 32 || !tq) return 0;
+
+    /* Scale both traces below 2^14. The kernel bounds sum |w| by 8192. */
+    unsigned shift = 18u - __builtin_clz((unsigned)(tr | tq) | 8192u);
+    tq >>= shift;
+    if (tq < 64) return 0;
+    int32_t load = tq >> 6;
+    int32_t ri[4] = {0}, rq[4] = {0}, qi[4] = {0}, qq[4] = {0};
+    unsigned p = 0;
+    for (unsigned a = 0; a < 4; ++a) {
+        for (unsigned b = a; b < 4; ++b, ++p) {
+            int32_t x = c[p].ri >> shift, y = c[p].rq >> shift;
+            int32_t u = (c[p].qi >> shift) + (a == b ? load : 0);
+            int32_t v = c[p].qq >> shift;
+            uint32_t wa = s->weights[a], wb = s->weights[b];
+            ri[b] += dot(wa, pack(x, -y));
+            rq[b] += dot(wa, pack(y, x));
+            qi[b] += dot(wa, pack(u, -v));
+            qq[b] += dot(wa, pack(v, u));
+            if (a != b) {
+                ri[a] += dot(wb, pack(x, y));
+                rq[a] += dot(wb, pack(-y, x));
+                qi[a] += dot(wb, pack(u, v));
+                qq[a] += dot(wb, pack(-v, u));
+            }
+        }
+    }
+    int32_t pr = 0, pq = 0;
+    for (unsigned a = 0; a < 4; ++a) {
+        ri[a] >>= 13; rq[a] >>= 13;
+        qi[a] >>= 13; qq[a] >>= 13;
+        pr += dot(s->weights[a], pack(ri[a], rq[a]));
+        pq += dot(s->weights[a], pack(qi[a], qq[a]));
+    }
+    /* Require a centre-band excess over white noise, and enough precision. */
+    pr >>= 13; pq >>= 13;
+    if (pq < 4 || pr <= pq) return 0;
+    int32_t ratio = (pq << 12) / pr;
+    int32_t scale = (8192 << 8) / (tq + 4 * load);
+    for (unsigned a = 0; a < 4; ++a) {
+        int32_t di = ((ri[a] * ratio) >> 12) - qi[a];
+        int32_t dq = ((rq[a] * ratio) >> 12) - qq[a];
+        re[a] = i_part(s->weights[a]) + ((di * scale) >> 8);
+        im[a] = q_part(s->weights[a]) + ((dq * scale) >> 8);
+    }
+    return 1;
+}
+
 static uint32_t quad_seed(struct quad_state *state)
 {
     if (!(state->weights[0] | state->weights[1] | state->weights[2] | state->weights[3]))
@@ -78,6 +184,7 @@ uint32_t quad8_weights(struct quad_state *state, const uint32_t *rec,
     if (samples < POINTS)
         return quad_seed(state);
 
+    quad_covariance(state, rec, samples, stride_words);
     uint32_t probes[POINTS][4];
     uint32_t peak_input = 0;
     unsigned interval = samples / POINTS;
@@ -145,33 +252,35 @@ static uint32_t quad_weights_probes(struct quad_state *state, uint32_t probes[QU
     unsigned level_shift = 2 * (gain_shift - 16u);
     uint32_t level = ((power[level_ref] / POINTS) << 19) >> level_shift;
 
-    if (!best) {
-        quad_seed(state);
-        return level;
-    }
+    int32_t re[4] = {0}, im[4] = {0};
+    if (!quad_max_snr(state, re, im)) {
+        if (!best) {
+            quad_seed(state);
+            return level;
+        }
 
-    int32_t re[4] = {0, 0, 0, 0};
-    int32_t im[4] = {0, 0, 0, 0};
-    for (unsigned k = 0; k < POINTS; ++k) {
-        uint32_t anchor = probes[k][ref];
+        for (unsigned k = 0; k < POINTS; ++k) {
+            uint32_t anchor = probes[k][ref];
+            for (unsigned a = 0; a < 4; ++a) {
+                re[a] += dot(probes[k][a], anchor);
+                im[a] += cross(probes[k][a], anchor);
+            }
+        }
+
+        // Scale correlation by inverse noise and downweight near-zero envelope SNR.
+        // Products stay signed-32: correlations are reduced to at most 16384 first.
+        re[ref] = (int32_t)(signal[ref] << 14); /* POINTS(32) << 9 */
+        im[ref] = 0;
         for (unsigned a = 0; a < 4; ++a) {
-            re[a] += dot(probes[k][a], anchor);
-            im[a] += cross(probes[k][a], anchor);
+            uint32_t reliability = signal[a] * reciprocal[a];
+            uint32_t gain = reliability < 8192 ? (reciprocal[a] * reliability) >> 13 : reciprocal[a];
+            re[a] = (re[a] >> 11) * (int32_t)gain;
+            im[a] = (im[a] >> 11) * (int32_t)gain;
         }
     }
-
-    // Scale correlation by inverse noise and downweight near-zero envelope SNR.
-    // Products stay signed-32: correlations are reduced to at most 16384 first.
-    re[ref] = (int32_t)(signal[ref] << 14); /* POINTS(32) << 9 */
-    im[ref] = 0;
     uint32_t magnitude = 0;
-    for (unsigned a = 0; a < 4; ++a) {
-        uint32_t reliability = signal[a] * reciprocal[a];
-        uint32_t gain = reliability < 8192 ? (reciprocal[a] * reliability) >> 13 : reciprocal[a];
-        re[a] = (re[a] >> 11) * (int32_t)gain;
-        im[a] = (im[a] >> 11) * (int32_t)gain;
+    for (unsigned a = 0; a < 4; ++a)
         magnitude |= abs32(re[a]) | abs32(im[a]);
-    }
     unsigned shrink = 21u - (unsigned)__builtin_clz(magnitude | 2048u);
     int32_t align_i = 0;
     int32_t align_q = 0;

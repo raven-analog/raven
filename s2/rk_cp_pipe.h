@@ -56,6 +56,7 @@ static inline void rk_cp_serve(struct rk_cp_job *job, struct quad_state *fusion,
     }
     if (job->reset) {
         fusion->previous = 0;
+        fusion->blocks = 0;
         for (unsigned a = 0; a < 4; ++a) fusion->weights[a] = 0;
     }
     job->power = quad8_iq_ring(fusion, (const uint32_t *)ring, ring_n, &pos,

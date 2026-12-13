@@ -21,6 +21,29 @@ The stream keeps up only if both stay under the budget.
 **Budget:** 15.36 MS/s, so 1024 samples arrive every 66.7 us, about **40k cycles** at ~600 MHz
 (one 1 ms tick measured about 600k cycles on the AP).
 
+## Maximum-SNR weights
+
+The CP starts with the per-chain envelope estimates. Once it has 32 blocks it can
+also account for noise shared by the four antennas. This adapts the maximum-SNR
+combiner in OpenVRX to a single centred IQ8X4 stream.
+
+Four sample triples per block estimate two complex 4 by 4 covariance matrices.
+R uses the middle samples and Q uses second differences, which emphasise the
+band edges. Both follow the same exponential average. At stride 4 the probes
+use the same signed byte averages as the mixer.
+
+For the row of applied weights w, the CP takes one gradient step per block
+towards the maximum of (w R wᴴ) / (w Q wᴴ). Adding 1/64 of the noise trace to
+each diagonal limits sensitivity to near-singular Q. Both paths use the existing
+phase alignment, Q13 scaling and assembly mixer. A stream reset restarts the
+estimates.
+
+The edges are a noise proxy. A wide or off-centre carrier can leak into Q.
+The original estimator takes over if the projected input power fails to exceed
+the scaled noise power or the fixed-point estimate loses precision. The timing
+measurements below predate this change. Check CP job cycles and overruns on
+hardware before relying on the original timing margin.
+
 ## Root causes found, in order
 
 | # | Symptom | Cause | Fix |

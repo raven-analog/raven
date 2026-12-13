@@ -79,7 +79,8 @@ uint64_t quad8_fm_ring(struct quad_state *state, const uint32_t *ring, unsigned 
 
 
 class QuadState(ctypes.Structure):
-    _fields_ = [("previous", ctypes.c_uint32), ("weights", ctypes.c_uint32 * 4)]
+    _fields_ = [("previous", ctypes.c_uint32), ("weights", ctypes.c_uint32 * 4),
+                ("blocks", ctypes.c_uint32), ("cov", ctypes.c_int32 * 40)]
 
 
 @pytest.fixture(scope="module")
@@ -212,6 +213,57 @@ def test_quad8_fusion_beats_the_best_single_chain(quad_lib):
     gain_db = 10 * math.log10(best / fused)
     print(f"quad8 fusion gain {gain_db:.2f} dB (expected ~{10*math.log10(sum(a*a for a in amps)/amps[0]**2):.2f})")
     assert gain_db > 1.5, (best, fused, gain_db)
+
+
+@pytest.mark.parametrize("stride", [2, 4])
+@pytest.mark.parametrize("shared", [False, True])
+def test_quad8_max_snr(quad_lib, stride, shared):
+    """Compare FM error with the same mixer held in startup (original weights)."""
+    blocks = 192
+    n = blocks * 1024
+    chains, step = _fm_scene(n, [22, 20, 18, 16], noise=4.0, seed=43)
+    if shared:
+        rng = np.random.default_rng(19)
+        common = rng.normal(size=n) + 1j * rng.normal(size=n)
+        chains += 11 * common[:, None] * np.array([1, 1j, -1, 0.5j])
+    rec = _iq8_records(chains)
+    if stride == 4:
+        # A different second sample, with the same carrier and common noise.
+        rng = np.random.default_rng(11)
+        other = chains + rng.normal(size=chains.shape) + 1j * rng.normal(size=chains.shape)
+        rec = np.column_stack((rec.reshape(-1, 2), _iq8_records(other).reshape(-1, 2))).ravel()
+
+    def run(adapt):
+        st = QuadState()
+        pos = ctypes.c_uint(0)
+        fm = np.empty((blocks, 1024), dtype=np.uint8)
+        for row in fm:
+            if not adapt:
+                st.blocks = 0
+            quad_lib.quad8_fm_ring(ctypes.byref(st), _u32p(rec), n, ctypes.byref(pos),
+                                   row.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)), 1024, stride)
+            w = np.array(st.weights, dtype=np.uint32).view(np.int16).astype(int)
+            assert 0 < np.abs(w).sum() <= 8192
+        return fm.ravel()
+
+    original, adapted = run(False), run(True)
+    assert np.array_equal(original[:31 * 1024], adapted[:31 * 1024])
+    gain = 10 * math.log10(_fm_error(original, step, 64 * 1024) / _fm_error(adapted, step, 64 * 1024))
+    print(f"stride {stride}, shared={shared}, FM error improvement {gain:.2f} dB")
+    assert gain > (3.0 if shared else -0.5)
+
+
+def test_quad8_edge_carrier_keeps_original_weights(quad_lib):
+    """An alternating carrier dominates the noise probe. Reject that estimate."""
+    chains, _ = _fm_scene(1024, [24, 16, 18, 22], noise=2.0)
+    chains[::2] *= -1
+    rec = _iq8_records(chains)
+    original, adapted = QuadState(), QuadState()
+    for _ in range(64):
+        original.blocks = 0
+        for st in (original, adapted):
+            quad_lib.quad8_weights(ctypes.byref(st), _u32p(rec), 1024, 2)
+        assert list(adapted.weights) == list(original.weights)
 
 
 def test_quad8_bias_correction_helps_floor_quantised_weak_signal(quad_lib):

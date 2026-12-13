@@ -9,9 +9,15 @@
 
 enum { QUAD_BLOCK = 1024, QUAD_LUT_BITS = 6 };
 
+struct quad_pair {
+    int32_t ri, rq, qi, qq; /* complex input and noise covariance */
+};
+
 struct quad_state {
     uint32_t previous;
     uint32_t weights[4];
+    uint32_t blocks;
+    struct quad_pair cov[10];
 };
 
 /* IQ8X4 (Phase D, g3_1600 only): four chains of native signed 8-bit I/Q, one 8-byte record
