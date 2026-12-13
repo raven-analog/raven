@@ -260,22 +260,22 @@ static void rk_pq_tables(void)
     }
 }
 
-static void rk_pq_luma(int16_t *ycol, int level)
+/* The input has three spare samples on either side for endpoint replication.
+ * Write the filtered row separately so the seven taps need no input copy. */
+static const int16_t *rk_pq_luma(int16_t *s, int16_t *out, int level)
 {
     const int k = (level * RK_PQ_STEPS + RK_PQ_ONE / 2) / RK_PQ_ONE;
-    if (k <= 0) return;
+    if (k <= 0) return s;
     rk_pq_tables();
     const int32_t t0 = g_pq_taps[k][0], t1 = g_pq_taps[k][1], t2 = g_pq_taps[k][2], t3 = g_pq_taps[k][3];
-    int16_t src[CVBS_OUT_W + 6];
-    for (int x = 0; x < CVBS_OUT_W; x++) src[x + 3] = ycol[x];
-    src[0] = src[1] = src[2] = ycol[0];
-    src[CVBS_OUT_W + 3] = src[CVBS_OUT_W + 4] = src[CVBS_OUT_W + 5] = ycol[CVBS_OUT_W - 1];
-    const int16_t *s = src + 3;
+    s[-3] = s[-2] = s[-1] = s[0];
+    s[CVBS_OUT_W] = s[CVBS_OUT_W + 1] = s[CVBS_OUT_W + 2] = s[CVBS_OUT_W - 1];
     for (int x = 0; x < CVBS_OUT_W; x++) {
         int32_t a = t0 * s[x] + t1 * (s[x - 1] + s[x + 1]) + t2 * (s[x - 2] + s[x + 2]) +
                     t3 * (s[x - 3] + s[x + 3]);
-        ycol[x] = (int16_t)((a + 8192) >> 14);
+        out[x] = (int16_t)((a + 8192) >> 14);
     }
+    return out;
 }
 
 /* Colour strength (Q8) for this line: rescue is grey, sharp and a clean signal full colour. */
@@ -920,11 +920,12 @@ static void rk_fx_yuv(const int16_t *ycol, const int32_t *ucol, const int32_t *v
 {
     int x = 0;
 #if RK_NEON
-    const int32x4_t sh = vdupq_n_s32(-m->shift), half = vdupq_n_s32(m->half);
+    /* SRSHL rounds like (acc + half) >> shift, including negative ties. */
+    const int32x4_t sh = vdupq_n_s32(-m->shift);
     const int32x4_t y16 = vdupq_n_s32(16), y235 = vdupq_n_s32(235), c128 = vdupq_n_s32(128);
     const int32x4_t c16 = vdupq_n_s32(16), c240 = vdupq_n_s32(240);
 #define RK_FX_LEVEL(acc, base, lo, hi) \
-    vminq_s32(hi, vmaxq_s32(lo, vaddq_s32(base, vshlq_s32(vaddq_s32(acc, half), sh))))
+    vminq_s32(hi, vmaxq_s32(lo, vaddq_s32(base, vrshlq_s32(acc, sh))))
     for (; x + 8 <= CVBS_OUT_W; x += 8) {
         int16x8_t yy = vld1q_s16(ycol + x);
         int32x4_t al = vmull_n_s16(vget_low_s16(yy), (int16_t)m->ky), ah = vmull_high_n_s16(yy, (int16_t)m->ky);
@@ -964,11 +965,10 @@ static void rk_fx_yuv(const int16_t *ycol, const int32_t *ucol, const int32_t *v
     }
 }
 
-/* One NV12 row: luma as is, each horizontal chroma pair as its rounded mean; an odd row with
+/* Luma goes directly to o->y. Each chroma pair becomes its rounded mean; an odd row with
  * its even partner in g_uv_hist writes the rounded mean of both rows' pairs. */
-static void rk_nv12_row(struct rk_nv12_out *o, const uint8_t *y8, const uint8_t *cb8, const uint8_t *cr8)
+static void rk_nv12_chroma(struct rk_nv12_out *o, const uint8_t *cb8, const uint8_t *cr8)
 {
-    __builtin_memcpy(o->y, y8, CVBS_OUT_W);
     int k = 0;
 #if RK_NEON
     for (; k + 16 <= CVBS_OUT_W / 2; k += 16) {
@@ -1138,9 +1138,9 @@ static unsigned rk_pq_declick(const uint8_t *src, int16_t *dst, int cnt)
 /* Picture: chroma low-pass forward and then backward (zero phase: the colour stays on its pixels
  * instead of trailing ~2 pixels right). The pole is a shift, so the serial loop has no multiply:
  * 1/4 per pass, 1/8 from half the level up. */
-static void rk_pq_chroma(int32_t *ucol, int32_t *vcol, int level)
+static inline __attribute__((always_inline)) void rk_pq_chroma_shift(int32_t *ucol, int32_t *vcol, int sh)
 {
-    const int sh = level >= RK_PQ_ONE / 2 ? 3 : 2, rnd = 1 << (sh - 1);
+    const int rnd = 1 << (sh - 1);
     int32_t uf = 0, vf = 0;
     for (int x = 0; x < CVBS_OUT_W; x++) {
         uf += (ucol[x] - uf + rnd) >> sh;
@@ -1167,7 +1167,7 @@ static struct {
     uint64_t valid;
 } g_pq_vc = { .row = -9 };
 
-static void rk_pq_chroma_vertical(int32_t *ucol, int32_t *vcol, const struct rk_line_rec *r, int level, float inv)
+static void rk_pq_chroma_vertical(const int32_t *ucol, const int32_t *vcol, const struct rk_line_rec *r, int level, float inv)
 {
     const struct rk_cvbs_line *v = &r->v;
     const int follows = (int)v->row == g_pq_vc.row + 1 && v->frames_completed == g_pq_vc.field &&
@@ -1179,19 +1179,20 @@ static void rk_pq_chroma_vertical(int32_t *ucol, int32_t *vcol, const struct rk_
         for (int x = 0; x < CVBS_OUT_W; x++) {
             int du = g_pq_vc.u[x] - ucol[x], dv = g_pq_vc.v[x] - vcol[x];
             int similar = __builtin_abs(du) + __builtin_abs(dv) < limit;
-            ucol[x] += similar ? (du + 2) >> 2 : 0;
-            vcol[x] += similar ? (dv + 2) >> 2 : 0;
+            g_pq_vc.u[x] = ucol[x] + (similar ? (du + 2) >> 2 : 0);
+            g_pq_vc.v[x] = vcol[x] + (similar ? (dv + 2) >> 2 : 0);
         }
     } else if (follows) {
         /* Q14, up to 0.65; |u|, |v| <= 65535, so the product stays in 32 bits */
         const int32_t keep = (int32_t)level * 10650 / RK_PQ_ONE;
         for (int x = 0; x < CVBS_OUT_W; x++) {
-            ucol[x] += ((g_pq_vc.u[x] - ucol[x]) * keep + 8192) >> 14;
-            vcol[x] += ((g_pq_vc.v[x] - vcol[x]) * keep + 8192) >> 14;
+            g_pq_vc.u[x] = ucol[x] + (((g_pq_vc.u[x] - ucol[x]) * keep + 8192) >> 14);
+            g_pq_vc.v[x] = vcol[x] + (((g_pq_vc.v[x] - vcol[x]) * keep + 8192) >> 14);
         }
+    } else {
+        __builtin_memcpy(g_pq_vc.u, ucol, sizeof g_pq_vc.u);
+        __builtin_memcpy(g_pq_vc.v, vcol, sizeof g_pq_vc.v);
     }
-    __builtin_memcpy(g_pq_vc.u, ucol, sizeof g_pq_vc.u);
-    __builtin_memcpy(g_pq_vc.v, vcol, sizeof g_pq_vc.v);
     g_pq_vc.row = (int)v->row;
     g_pq_vc.field = v->frames_completed;
     g_pq_vc.valid = r->valid;
@@ -1631,7 +1632,9 @@ static void rk_line_front(const struct rk_line_rec *r, struct rk_front *f, struc
         int32_t *cp = f->cp, *cq = f->cq;
         rk_fx_chroma_pq(cc, cs, f->ccol, cp, cq);
         if (pq_on) {
-            rk_pq_chroma(cp, cq, level);
+            /* Constant shifts let AArch64 fold the ASR into each dependent ADD. */
+            if (level >= RK_PQ_ONE / 2) rk_pq_chroma_shift(cp, cq, 3);
+            else rk_pq_chroma_shift(cp, cq, 2);
         } else {
             /* the float path's 1-pole chroma LPF (0.70 / 0.30) */
             int32_t pf = 0, qf = 0;
@@ -1649,9 +1652,11 @@ static void rk_line_front(const struct rk_line_rec *r, struct rk_front *f, struc
 static void rk_line_back(fm_cvbs_demod_t *d, const struct rk_line_rec *r, struct rk_front *f, int nv12,
                          uint8_t *ny, uint8_t *nuv)
 {
-    static int16_t ycol[CVBS_OUT_W];
-    static uint8_t y8[CVBS_OUT_W], cb8[CVBS_OUT_W], cr8[CVBS_OUT_W];
-    static int32_t ucol[CVBS_OUT_W], vcol[CVBS_OUT_W];
+    static int16_t padded[CVBS_OUT_W + 16] __attribute__((aligned(16))), filtered[CVBS_OUT_W];
+    int16_t *ycol = padded + 8;
+    static uint8_t packed_y[CVBS_OUT_W], cb8[CVBS_OUT_W], cr8[CVBS_OUT_W];
+    static int32_t rotated_u[CVBS_OUT_W], rotated_v[CVBS_OUT_W];
+    int32_t *ucol = rotated_u, *vcol = rotated_v;
     const int is_pal = r->is_pal;
     const int n = r->line_len;
     const float fs = (float)r->sample_rate_hz;
@@ -1740,15 +1745,19 @@ static void rk_line_back(fm_cvbs_demod_t *d, const struct rk_line_rec *r, struct
         /* PAL: V the right way up (the vertical filters mix rows) */
         rk_fx_rotate(f->cp, f->cq, bc2, bs2, pal_vneg, ucol, vcol);
         if (pq_on) {
+            /* The filtered row is also the history for the next line. */
             rk_pq_chroma_vertical(ucol, vcol, r, pq_level, inv);
+            ucol = g_pq_vc.u;
+            vcol = g_pq_vc.v;
             rk_pq_luma_detail(ycol, f->ccol, f->cc, f->cs, (int16_t)bc2, (int16_t)bs2, ucol, vcol, pal_vneg, pq_level);
         }
     }
-    if (pq_level) rk_pq_luma(ycol, pq_level);
-    rk_fx_yuv(ycol, use_chroma ? ucol : 0, use_chroma ? vcol : 0, &m, y8, cb8, cr8);
+    const int16_t *luma = rk_pq_luma(ycol, filtered, pq_level);
+    uint8_t *y8 = nv12 ? o.y : packed_y;
+    rk_fx_yuv(luma, use_chroma ? ucol : 0, use_chroma ? vcol : 0, &m, y8, cb8, cr8);
     rk_pq_vertical_y(y8, r, pq_level);
     if (nv12) {
-        rk_nv12_row(&o, y8, cb8, cr8);
+        rk_nv12_chroma(&o, cb8, cr8);
     } else {
         for (int x = 0; x < CVBS_OUT_W; x++)
             row[x] = (uint32_t)y8[x] | (uint32_t)cb8[x] << 8 | (uint32_t)cr8[x] << 16;

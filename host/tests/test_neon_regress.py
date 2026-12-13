@@ -190,7 +190,8 @@ def test_two_or_more_decode_workers_give_the_same_rows(tmp_path, pq):
                 assert got["nv12"] == ref["nv12"], (case.name, pq, plan, extra)
 
 
-def test_decoder_writes_the_same_nv12_rows_as_the_packed_path(tmp_path):
+@pytest.mark.parametrize("pq", [0, 1, 2])
+def test_decoder_writes_the_same_nv12_rows_as_the_packed_path(tmp_path, pq):
     """Phase B: with an NV12 target the decoder writes luma and chroma rows straight into the
     field (no packed fb, no copy in the sink). Per field the rows equal what the daemon's sink
     made from the packed rows before Phase B: the same luma bytes, pixel-pair chroma averaged over
@@ -202,6 +203,7 @@ def test_decoder_writes_the_same_nv12_rows_as_the_packed_path(tmp_path):
         gaps = nr.gaps_for(case)
         for plan in ({"split": 0}, {"split": 7, "gaps": gaps}, {"split": 0, "blk": 700, "async": 1},
                      {"split": 7, "gaps": gaps, "async": 2}):
+            plan = {**plan, "pq": pq}
             ref = nr.run_local(exe, case, plan, path)
             got = nr.run_local(exe, case, {**plan, "out": "nv12"}, path)
             assert [f[:2] for f in got["fields"]] == [f[:2] for f in ref["fields"]], (case.name, plan)
