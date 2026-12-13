@@ -891,7 +891,15 @@ static int run_video0_loop(struct menu_start *start, int lock_fd)
     int beam_fd = open(RK_ANALOG_IPC "/beam_racing", O_RDONLY | O_CLOEXEC);
     char beam_setting = '0';
     struct v0_aspect aspect = {0};
-    int use_beam = beam_fd >= 0 && read(beam_fd, &beam_setting, 1) == 1 && beam_setting == '1';
+    /* <ipc>/beam_racing (a test override, 0 or 1) wins over the saved menu setting */
+    int use_beam;
+    if (beam_fd >= 0 && read(beam_fd, &beam_setting, 1) == 1 && (beam_setting == '0' || beam_setting == '1')) {
+        use_beam = beam_setting == '1';
+    } else {
+        rk_conf_t saved;
+        (void)rk_conf_load(&saved);
+        use_beam = saved.low_latency;
+    }
     if (beam_fd >= 0) close(beam_fd);
     int psync_fd = open(RK_ANALOG_IPC "/panel_sync", O_RDONLY | O_CLOEXEC);
     char psync_setting = '1';

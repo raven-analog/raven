@@ -151,7 +151,7 @@ def summarize(snapshots):
             delta(a["usb_windows"], b["usb_windows"]) for a, b in zip(snapshots, snapshots[1:])
         ) / elapsed_s
     timings = {}
-    for stage in ("usb_within", "usb_boundary", "video0_prepare", "video0_push", "video0_return"):
+    for stage in ("usb_within", "usb_boundary", "queue_age", "video0_prepare", "video0_push", "video0_return"):
         count_key, total_key = f"{stage}_intervals", f"{stage}_sum_us"
         if count_key in first and count_key in last and total_key in first and total_key in last:
             count = last[count_key] - first[count_key]
@@ -165,7 +165,7 @@ def summarize(snapshots):
         report["pipeline_timings"] = timings
     for key in ("q13_gate", "direct_field", "native_height", "usb_loan", "low_latency_jobs", "usb_window_blocks",
                 "usb_block_bytes", "s2_persistent_fm", "s2_persistent_failed", "beam_panel_hz_milli", "beam_lead_us",
-                "beam_skew_ppm_x100", "beam_field_ns"):
+                "beam_skew_ppm_x100", "beam_field_ns", "backlog_skip"):
         if key in first and key in last:
             report[key] = sorted({s[key] for s in snapshots if key in s})
     return report

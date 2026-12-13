@@ -467,8 +467,8 @@ static void vm_rx_change(struct view_menu *vm, int dir)
     switch (vm->rx_sel) {
     case RAVEN_RX_LATENCY:
         vm->m.beam = !vm->m.beam;
-        vm->dirty = 1;
-        return;
+        vm->conf.low_latency = vm->m.beam;   /* kept in analog.conf for the next start */
+        break;
     case RAVEN_RX_ASPECT:
         vm->m.aspect = vm->conf.aspect = (vm->conf.aspect + 3 + dir) % 3;
         break;

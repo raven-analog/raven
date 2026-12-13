@@ -78,6 +78,7 @@ typedef struct {
     int aspect;     /* 0 Auto, 1 4:3, 2 16:9 */
     int topbar;     /* RAVEN top bar in the view: 0 off, 1 auto, 2 on (default) */
     int picture;    /* docs/PICTURE-PLAN.md: 0 auto (default), 1 sharp, 2 rescue */
+    int low_latency; /* Receiver > Low latency (beam racing): 0 off (default), 1 on */
 } rk_conf_t;
 
 static inline const char *rk_picture_name(int picture)
@@ -257,6 +258,7 @@ static inline void rk_conf_parse(rk_conf_t *c, const char *text)
     c->aspect = 0;
     c->topbar = 2;
     c->picture = 0;
+    c->low_latency = 0;
     if (!text) return;
 
     const char *b = rk_kv_find(text, "band");
@@ -285,6 +287,7 @@ static inline void rk_conf_parse(rk_conf_t *c, const char *text)
     const char *pq = rk_kv_find(text, "picture");
     if (pq && !strncmp(pq, "sharp", 5)) c->picture = 1;
     else if (pq && !strncmp(pq, "rescue", 6)) c->picture = 2;
+    c->low_latency = rk_kv_int(text, "low_latency", 0) ? 1 : 0;
 }
 
 static inline int rk_conf_load(rk_conf_t *c)
@@ -312,11 +315,11 @@ static inline int rk_conf_save(const rk_conf_t *c)
     const char *std_str = c->std == 2 ? "pal" : (c->std == 1 ? "ntsc" : "auto");
     int len = snprintf(buf, sizeof buf,
         "mode=1\nband=%c\nchannel=%d\nfreq_mhz=%d\nlocked=%d\nrf_assist=%d\nstd=%s\nscan_all=%d\ntopbar=%s\naspect=%s\n"
-        "picture=%s\n",
+        "picture=%s\nlow_latency=%d\n",
         RK_BAND_LETTERS[b], ch, freq, c->locked ? 1 : 0,
         c->rf_assist ? 1 : 0, std_str, c->scan_all ? 1 : 0,
         c->topbar == 0 ? "off" : c->topbar == 1 ? "auto" : "on",
-        c->aspect == 1 ? "4:3" : c->aspect == 2 ? "16:9" : "auto", rk_picture_name(c->picture));
+        c->aspect == 1 ? "4:3" : c->aspect == 2 ? "16:9" : "auto", rk_picture_name(c->picture), c->low_latency ? 1 : 0);
     int rc = (len > 0 && (size_t)len < sizeof buf) ? rk_write_atomic(path, buf, (size_t)len) : -1;
 #ifndef _WIN32
     if (lfd >= 0) close(lfd);

@@ -124,6 +124,19 @@ On the disarmed bench, confirm the highlighted row, actual device type, pairing
 and analog-to-digital recovery for O4 and O4 Pro. Repeat from digital mode and
 exercise a lower stock row. Toggle the option off for the baseline.
 
+### Goggles block queue (latency)
+
+Every 16 KiB block waiting in the daemon's ring before the sync stage takes it is
+about 1.07 ms of delay on the screen. `analog.status` reports, per second,
+`st_queue_age_avg_us` / `st_queue_age_max_us` (USB arrival to the sync stage)
+and `st_queue_blocks_max`; `bench.status` has the totals since start
+(`queue_age_*`, shown by `bench.py` under `pipeline_timings.queue_age`). When
+the decoder falls more than `backlog_skip` blocks behind (default 6, about
+6.4 ms; was 24, about 26 ms) it jumps to the newest third of that as a known
+gap, counted in `st_skipped`. Set `/dev/raven-analog/backlog_skip` (2..40)
+before the analog start to compare 6 with the old 24: watch the queue age,
+`st_skipped` and whether lock or picture suffer.
+
 ### USB request spacing and VIDEO0 buffer returns
 
 With bench telemetry on, compare `usb_window_blocks=64` (default), `128`,
@@ -203,9 +216,10 @@ session.
 
 ### Experimental camera-synchronized beam racing and panel timing
 
-Enable **Receiver → Low latency (beta)** for the current session, or set
-`/dev/raven-analog/beam_racing` to `1` before starting the analog viewer.
-The default is off. Active indicates recent complete stripe output. Cropped
+Enable **Receiver → Low latency (beta)**; the choice is saved as `low_latency=` in
+`analog.conf` and applies at the next start too. `/dev/raven-analog/beam_racing`
+(`0` or `1`, written before the analog viewer starts) overrides the saved choice
+for a test. The default is off. Active indicates recent complete stripe output. Cropped
 means zoom needs whole fields. Fallback means whole fields are in use.
 Toggle off and on to retry. Check fallback after 3 s without acquisition or
 200 ms without a completed field on the armed buffer. Check moving detail

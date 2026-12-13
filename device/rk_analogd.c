@@ -629,8 +629,18 @@ static struct {
     u64 intervals, sum_us, max_us;
 } g_usb_spacing[2]; /* same response, next response */
 #define RENDER_MIN_US 4000u                  /* never drop 50 / 60 Hz fields on wakeup jitter */
-#define SB_SKIP       24u                    /* ~26 ms at 16 KiB: jump past stale work */
-#define SB_KEEP       8u                     /* keep ~8.5 ms to reacquire sync */
+/* Behind by more than g_sb_skip blocks: jump to the newest g_sb_keep (a known gap). Every block
+ * the decoder is behind is delay on the screen, so the limit is low (2026-12-13: was 24 / 8,
+ * ~26 ms / ~8.5 ms at 16 KiB). <ipc>/backlog_skip = 2..40 blocks sets it for A/B tests. */
+#define SB_SKIP_DEFAULT 6u                   /* ~6.4 ms at 16 KiB */
+#define SB_KEEP_DEFAULT 2u                   /* ~2.1 ms */
+static u32 g_sb_skip = SB_SKIP_DEFAULT, g_sb_keep = SB_KEEP_DEFAULT;
+/* Queue delay on the goggles: how long a block waited in g_sring before the sync stage took it,
+ * and how many blocks were waiting then. Max and sum per status second (demod thread writes,
+ * write_status swaps them to 0). */
+static u32 g_q_age_max_us, g_q_blocks_max, g_q_age_n;
+static u64 g_q_age_sum_us;
+static u64 g_q_total_n, g_q_total_sum_us, g_q_total_max_us;   /* since start, for bench.status */
 #define SB_SHED       16u                    /* ~17 ms backlog before shedding a field */
 
 static u8  g_sring[SB_N][SB_BYTES] __attribute__((aligned(8)));
@@ -1544,9 +1554,26 @@ static void demod_main(void)
             wait_worker(&g_sw, w);
             continue;
         }
-        if (w - rd > SB_SKIP) {                   /* behind: on to the newest few (a known gap) */
-            count_work(&st_skipped, w - SB_KEEP - rd);
-            rd = w - SB_KEEP;
+        if (w - rd > g_sb_skip) {                 /* behind: on to the newest few (a known gap) */
+            count_work(&st_skipped, w - g_sb_keep - rd);
+            rd = w - g_sb_keep;
+        }
+        {
+            u32 waiting = w - rd;
+            u64 rx = g_sring_rx_us[rd % SB_N];
+            u64 age = rx ? now_us() - rx : 0u;
+            if (age > 1000000u) age = 1000000u;
+            if ((u32)age > __atomic_load_n(&g_q_age_max_us, __ATOMIC_RELAXED))
+                __atomic_store_n(&g_q_age_max_us, (u32)age, __ATOMIC_RELAXED);
+            if (waiting > __atomic_load_n(&g_q_blocks_max, __ATOMIC_RELAXED))
+                __atomic_store_n(&g_q_blocks_max, waiting, __ATOMIC_RELAXED);
+            __atomic_add_fetch(&g_q_age_sum_us, age, __ATOMIC_RELAXED);
+            __atomic_add_fetch(&g_q_age_n, 1u, __ATOMIC_RELAXED);
+            if (g_bench) {
+                __atomic_store_n(&g_q_total_n, g_q_total_n + 1u, __ATOMIC_RELAXED);
+                __atomic_store_n(&g_q_total_sum_us, g_q_total_sum_us + age, __ATOMIC_RELAXED);
+                if (age > g_q_total_max_us) __atomic_store_n(&g_q_total_max_us, age, __ATOMIC_RELAXED);
+            }
         }
         u64 t0 = now_us();
         u8 *b = g_sring[rd % SB_N];
@@ -2324,6 +2351,12 @@ static void write_bench_status(void)
     p = p_str(p, "\nlow_latency_jobs="); p = p_u64(p, (u64)g_low_latency_jobs);
     p = p_str(p, "\ngap_other="); p = p_u64(p, ld_acq(&st_gap_other));
     p = p_str(p, "\nrx_to_publish_max_since_start_us="); p = p_u64(p, g_bench_latency_max_us);
+    /* goggles queue: USB arrival to the sync stage, per block */
+    p = p_str(p, "\nqueue_age_intervals="); p = p_u64(p, __atomic_load_n(&g_q_total_n, __ATOMIC_RELAXED));
+    p = p_str(p, "\nqueue_age_sum_us="); p = p_u64(p, __atomic_load_n(&g_q_total_sum_us, __ATOMIC_RELAXED));
+    p = p_str(p, "\nqueue_age_max_since_start_us=");
+    p = p_u64(p, __atomic_load_n(&g_q_total_max_us, __ATOMIC_RELAXED));
+    p = p_str(p, "\nbacklog_skip="); p = p_u64(p, g_sb_skip);
     p = p_str(p, "\nrx_to_publish_hist_ms=");
     for (unsigned i = 0; i < RK_BENCH_LATENCY_BINS; i++) {
         if (i) p = p_str(p, ",");
@@ -2434,7 +2467,7 @@ static void write_status(void)
     static u32 last_blocks, last_fields, last_drops, last_resync, last_rx_away, last_gap_overrun;
     static u32 last_gap_away, last_gap_other, last_shed, last_req_err, last_skipped;
     /* Each scan entry can use five frequency digits, a signed 16-bit level and separators. */
-    char buf[2048 + MAX_SCAN * sizeof("65535:-32768,")], *p = buf;
+    char buf[3072 + MAX_SCAN * sizeof("65535:-32768,")], *p = buf;
     p = p_str(p, "mode="); p = p_str(p, S.mode == MODE_ANALOG ? "analog" : (S.mode == MODE_SCANNING ? "scanning" : "digital"));
     p = p_str(p, "\ndemod=");
     p = p_str(p, ldi(&g_quad_failed) ? "unavailable" : "quadversity");
@@ -2519,6 +2552,16 @@ static void write_status(void)
     p = p_str(p, "\nst_demod_pct="); p = p_u64(p, st_demod_us / 10000u);
     p = p_str(p, "\nst_synced="); p = p_u64(p, (u64)g_stream_synced);
     p = p_str(p, "\nst_skipped="); p = p_u64(p, work_delta(&st_skipped, &last_skipped));
+    {   /* goggles queue delay over the last status second (see g_q_age_max_us) */
+        u32 qn = __atomic_exchange_n(&g_q_age_n, 0u, __ATOMIC_RELAXED);
+        u64 qsum = __atomic_exchange_n(&g_q_age_sum_us, 0u, __ATOMIC_RELAXED);
+        p = p_str(p, "\nst_queue_age_avg_us="); p = p_u64(p, qn ? qsum / qn : 0u);
+        p = p_str(p, "\nst_queue_age_max_us=");
+        p = p_u64(p, __atomic_exchange_n(&g_q_age_max_us, 0u, __ATOMIC_RELAXED));
+        p = p_str(p, "\nst_queue_blocks_max=");
+        p = p_u64(p, __atomic_exchange_n(&g_q_blocks_max, 0u, __ATOMIC_RELAXED));
+        p = p_str(p, "\nbacklog_skip="); p = p_u64(p, g_sb_skip);
+    }
     p = p_str(p, "\nagc_state="); p = p_u64(p, S.agc ? S.agc - 1u : 0u);
     p = p_str(p, "\nagc_level="); p = p_u64(p, S.level);
     p = p_str(p, "\ngain_mode="); p = p_str(p, !g_gain_ok ? "unavailable" : g_gain_mode == 1 ? "auto" :
@@ -2809,6 +2852,16 @@ static void load_config_files(void)
     scpy(path, g_ipc_dir); scat(path, "/low_latency_jobs");
     n = read_file(path, t, sizeof(t) - 1);
     if (n > 0) { t[n] = 0; g_low_latency_jobs = parse_u32(t, NULL) != 0; }
+    scpy(path, g_ipc_dir); scat(path, "/backlog_skip");
+    n = read_file(path, t, sizeof(t) - 1);
+    if (n > 0) {
+        t[n] = 0;
+        u32 blocks = parse_u32(t, NULL);
+        if (blocks >= 2u && blocks <= 40u) {
+            g_sb_skip = blocks;
+            g_sb_keep = blocks / 3u ? blocks / 3u : 1u;
+        }
+    }
     scpy(path, g_ipc_dir); scat(path, "/short_blocks");
     n = read_file(path, t, sizeof(t) - 1);
     if (n > 0) { t[n] = 0; g_short_blocks = parse_u32(t, NULL) != 0; }
