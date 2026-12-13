@@ -41,30 +41,37 @@ target PR, not this one. Output names gain
 | The layout gate still accepts a ring whose low pair is dead | host: `test_quad8_layout_gate_is_lane_aware` |
 | The four-lane path is unchanged | the rest of the suite (fusion gain, bias, ring wrap, CP pipe, qemu) is bit-identical |
 
-## Measured: the N3 record is not IQ8X4
+## Measured: the N3 record format depends on how many chains you select
 
-A live N3 capture settles the assumption this kernel was built on, and it is wrong. With the
-stock post-filter word (`0x00103100`) and `ant_mask = 0x0c`, the 8-byte record is **two
-chains of int16 I/Q**, not four int8 chains:
+The N3 dump engine writes 8 bytes per sample whatever you ask for, and the precision it
+uses depends on the number of selected chains. Live captures from one tuning (VTX on R5,
+stock post-filter word `0x00103100`) show both formats:
 
-- bytes 0/2/4/6 carry the four sample bytes (mean |v| 33–41, change rate 99 %);
-- bytes 1/3/5/7 are exactly `0x00`/`0xFF` — the sign extension of the byte before them — for
-  **100 %** of samples, and never exceed |1|. An IQ8X4 Q byte cannot be `sign(I)` 2048 times;
-- the high/low ratio within each "chain" is 64–80× against the gate's 8× threshold, so the
-  low half is not a dead chain: it is chain A at full amplitude;
-- with `ant_mask = 0x04` or `0x08`, bytes 0..3 are live and 4..7 are exactly zero — one
-  chain is 4 B (I int16, Q int16), packed from byte 0, not at a fixed `2a` offset.
+| `ant_mask` | bytes 0..3 | bytes 4..7 | format |
+| --- | --- | --- | --- |
+| `0x04` / `0x08` (one chain) | live, 4 B | zero | one chain, int16 I/Q |
+| `0x0c` (chains 2/3) | live | live | **two chains, int16 I/Q** (dual IQ16) |
+| `0x07` (chains 0/1/2) | zero | chain 2 live, chain 3 zero | 8-bit lanes |
+| `0x0f` (all four) | **exactly zero** | live | **IQ8X4 with chains 0/1 dead** |
 
-`quad8_layout_matches` refuses the real ring in both builds (`why=12` four-lane, `why=14`
-two-lane: "antenna a's I/Q apart", `high=2617`). That refusal is correct: this kernel does
-not apply. On a synthetic genuine IQ8X4 ring with chains 2/3 live the same gate accepts and
-the kernel recovers FM at `corr +1.000`, so the kernel and the gate behave as designed — the
-N3 record layout is the thing that differs.
+In the `0x0c` capture bytes 1/3/5/7 are exactly the sign extension of the byte before them
+for 100 % of samples — that is int16, not IQ8X4. In the `0x0f` capture bytes 0..3 are
+`0x00` for every record and bytes 4..7 carry chains 2/3 at the 8-bit scale.
 
-Consequence for the N3 port: a two-chain combine there needs an **IQ16x2** kernel (two
-complex int16 lanes, 8 B/sample), not `quad8_iq2` on bytes 4..7. The lane-count plumbing
-(estimator over `LANE_FIRST`/`LANE_COUNT`, lane-aware gate) is still the right shape; the
-combine arithmetic and the record decode are not.
+So the assumption holds where it matters: **a capture that selects three or four chains is
+IQ8X4**, and on the N3 the two dead chains arrive as zeros. `quad8_layout_matches` accepts
+the real `0x0f` capture in the two-lane build (`why=0`, `high=348`) and refuses the `0x0c`
+one (`why=8`), which is exactly right. The four-lane build refuses `0x0f` because chains 0/1
+never change — also right.
+
+Two consequences:
+
+- **Today's two-chain N3** is better served by dual IQ16 (`0x0c`, full 16-bit precision)
+  than by IQ8X4 (`0x0f`, 8-bit). This kernel runs on the `0x0f` path; it is the bringup
+  path, not the best-quality path.
+- **If the fourth chain is ever enabled** (see the four-antenna section in the N3 port
+  notes), `0x0f` becomes four live chains at 8-bit and Raven's existing four-lane kernel
+  applies unchanged — this two-lane variant is then only the fallback for two live chains.
 
 ## What the N3 bench says about the pair
 
@@ -81,6 +88,7 @@ Not measured, and not claimed:
 - **Cycles on the CP.** The two-lane kernel does half the MACs and half the loads, but the
   budget (28–36k cycles/1024 on a G3) has to be measured before anything is said about
   headroom.
-- **A user for this kernel.** G3 has four live chains and N3 does not write IQ8X4, so the
-  IQ8X4 two-lane path has no model today. It is kept because the lane-count plumbing is what
-  an IQ16x2 port needs, not because it runs anywhere.
+- **A user for this kernel on a stock unit.** The N3 produces IQ8X4 only when three or four
+  chains are selected, and stock firmware clocks two — so the natural N3 capture is dual
+  IQ16, which this kernel does not read. It applies when the capture uses `ant_mask 0x0f`
+  (measured to work) or when the fourth chain is enabled.
