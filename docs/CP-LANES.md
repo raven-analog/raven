@@ -41,6 +41,31 @@ target PR, not this one. Output names gain
 | The layout gate still accepts a ring whose low pair is dead | host: `test_quad8_layout_gate_is_lane_aware` |
 | The four-lane path is unchanged | the rest of the suite (fusion gain, bias, ring wrap, CP pipe, qemu) is bit-identical |
 
+## Measured: the N3 record is not IQ8X4
+
+A live N3 capture settles the assumption this kernel was built on, and it is wrong. With the
+stock post-filter word (`0x00103100`) and `ant_mask = 0x0c`, the 8-byte record is **two
+chains of int16 I/Q**, not four int8 chains:
+
+- bytes 0/2/4/6 carry the four sample bytes (mean |v| 33–41, change rate 99 %);
+- bytes 1/3/5/7 are exactly `0x00`/`0xFF` — the sign extension of the byte before them — for
+  **100 %** of samples, and never exceed |1|. An IQ8X4 Q byte cannot be `sign(I)` 2048 times;
+- the high/low ratio within each "chain" is 64–80× against the gate's 8× threshold, so the
+  low half is not a dead chain: it is chain A at full amplitude;
+- with `ant_mask = 0x04` or `0x08`, bytes 0..3 are live and 4..7 are exactly zero — one
+  chain is 4 B (I int16, Q int16), packed from byte 0, not at a fixed `2a` offset.
+
+`quad8_layout_matches` refuses the real ring in both builds (`why=12` four-lane, `why=14`
+two-lane: "antenna a's I/Q apart", `high=2617`). That refusal is correct: this kernel does
+not apply. On a synthetic genuine IQ8X4 ring with chains 2/3 live the same gate accepts and
+the kernel recovers FM at `corr +1.000`, so the kernel and the gate behave as designed — the
+N3 record layout is the thing that differs.
+
+Consequence for the N3 port: a two-chain combine there needs an **IQ16x2** kernel (two
+complex int16 lanes, 8 B/sample), not `quad8_iq2` on bytes 4..7. The lane-count plumbing
+(estimator over `LANE_FIRST`/`LANE_COUNT`, lane-aware gate) is still the right shape; the
+combine arithmetic and the record decode are not.
+
 ## What the N3 bench says about the pair
 
 Live on the unit we used for this work (N3 `0900`, VTX on R5 = 5806 MHz, `s2_usb3_ctl
@@ -54,9 +79,8 @@ says the antenna choice must not be left to `auto`: with `--ant auto` the daemon
 Not measured, and not claimed:
 
 - **Cycles on the CP.** The two-lane kernel does half the MACs and half the loads, but the
-  budget (28–36k cycles/1024 on a G3) has to be measured on an N3 before anything is said
-  about headroom.
-- **The record layout on an N3.** This assumes the N3 dump engine writes the same 8-byte
-  IQ8X4 record with two dead lanes. That is the stock post-filter word (`0x00103100`) and
-  the same engine, but nobody has looked at an N3 ring. If it turns out to write two-lane
-  IQ16 instead, `quad8_layout_matches` refuses it and this kernel does not apply.
+  budget (28–36k cycles/1024 on a G3) has to be measured before anything is said about
+  headroom.
+- **A user for this kernel.** G3 has four live chains and N3 does not write IQ8X4, so the
+  IQ8X4 two-lane path has no model today. It is kept because the lane-count plumbing is what
+  an IQ16x2 port needs, not because it runs anywhere.
