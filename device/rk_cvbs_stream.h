@@ -84,6 +84,21 @@ void rk_cvbs_set_nv12_target(int (*target)(const struct rk_cvbs_line *l, uint8_t
  * a field (rk_cvbs_feed returns > 0) drains first, so fb and the sink are complete for it;
  * otherwise call rk_cvbs_decode_drain before touching what the sink writes. */
 int rk_cvbs_decode_async(int mode, void (*wait)(uint32_t *word, uint32_t seen), void (*wake)(uint32_t *word));
+/* Latency (2026-12-13): with mode 2 and a field-end callback set, a completed field no longer
+ * drains the decode thread (the sync thread stalled up to a field there, and the blocks it did
+ * not take meanwhile were skipped). The sync stage queues a field-end record right where the
+ * field ends instead; the decode thread calls field_end(f) when it gets there, after the field's
+ * last line, on its own thread. tag is the value rk_cvbs_set_field_tag gave before the feed
+ * that ended the field. rendered = 0: the field was shed. Other modes: the drain, as before. */
+struct rk_cvbs_field_end {
+    uint32_t frames_completed;
+    unsigned out_h;
+    int rendered;
+    uint64_t tag;
+};
+void rk_cvbs_set_field_end(void (*field_end)(const struct rk_cvbs_field_end *f));
+void rk_cvbs_set_field_tag(uint64_t tag);
+int rk_cvbs_field_async(void);   /* 1 when field ends go to the callback (no drain) */
 void rk_cvbs_decode_drain(void);
 unsigned rk_cvbs_decode_pending(void);
 void rk_cvbs_decode_worker(volatile int *quit);

@@ -555,6 +555,8 @@ struct rk_line_rec {
     uint64_t valid;                /* real samples from here (after a gap) */
     int invert;                    /* the FM sign */
     float glob_span, sync_level, white_level;   /* the envelope when the line ended */
+    int marker;                    /* 1: not a line, a field end (fe) */
+    struct rk_cvbs_field_end fe;
 };
 
 #define RK_LQ_N 384u               /* queued lines: more than a field plus a job (263 + 160) */
@@ -568,6 +570,11 @@ static struct {
     fm_cvbs_demod_t *d;
 } g_lq;
 static struct rk_line_rec g_line_now;   /* the at-once record */
+static void (*g_field_end)(const struct rk_cvbs_field_end *f);
+static uint64_t g_field_tag;
+void rk_cvbs_set_field_end(void (*field_end)(const struct rk_cvbs_field_end *f)) { g_field_end = field_end; }
+void rk_cvbs_set_field_tag(uint64_t tag) { g_field_tag = tag; }
+int rk_cvbs_field_async(void) { return g_field_end && __atomic_load_n(&g_lq.mode, __ATOMIC_SEQ_CST) == 2; }
 
 /* ---- Phase C: the fixed-point pixel stage ----
  *
@@ -1495,7 +1502,12 @@ static void rk_line_finish(fm_cvbs_demod_t *d, struct rk_line_rec *r, int on_syn
 static void rk_lq_run_one(void)
 {
     uint32_t r = __atomic_load_n(&g_lq.r, __ATOMIC_RELAXED);
-    rk_line_finish(g_lq.d, &g_lq.rec[r % RK_LQ_N], g_lq.mode == 1);
+    struct rk_line_rec *rec = &g_lq.rec[r % RK_LQ_N];
+    if (rec->marker) {
+        if (g_field_end) g_field_end(&rec->fe);
+    } else {
+        rk_line_finish(g_lq.d, rec, g_lq.mode == 1);
+    }
     __atomic_store_n(&g_lq.r, r + 1u, __ATOMIC_SEQ_CST);
     if (g_lq.mode == 2 && __atomic_load_n(&g_lq.waiting_r, __ATOMIC_SEQ_CST)) g_lq.wake(&g_lq.r);
 }
@@ -1527,6 +1539,23 @@ static struct rk_line_rec *rk_lq_slot(void)
         if (g_lq.mode == 1) rk_lq_run_one();        /* full: decode the oldest here */
         else rk_lq_sleep_sync(r);
     }
+}
+
+/* A field just completed (frames_completed and last_rendered are set): with async field ends,
+ * queue its field-end record behind its last line (see rk_cvbs_set_field_end). */
+static int g_no_mark;   /* a flush (stop) ends no field the old way either */
+static void rk_field_mark(fm_cvbs_demod_t *d)
+{
+    if (g_no_mark || !rk_cvbs_field_async()) return;
+    struct rk_line_rec *r = rk_lq_slot();
+    r->marker = 1;
+    r->fe.frames_completed = d->frames_completed;
+    r->fe.out_h = (unsigned)d->out_h;
+    r->fe.rendered = g_st.last_rendered;
+    r->fe.tag = g_field_tag;
+    g_lq.d = d;
+    __atomic_store_n(&g_lq.w, g_lq.w + 1u, __ATOMIC_SEQ_CST);
+    if (__atomic_load_n(&g_lq.waiting_w, __ATOMIC_SEQ_CST)) g_lq.wake(&g_lq.w);
 }
 
 /* Phase C2: the sync stage's own window means (rk_fs_mean), from its 3.84 MS/s history. */
@@ -1614,6 +1643,7 @@ static void rk_line_begin_at(fm_cvbs_demod_t *d, int line_len)
     if (d->frames_completed != g_st.par_field) rk_field_parity(d, y);
 
     struct rk_line_rec *r = rk_lq_slot();
+    r->marker = 0;
     r->v.fb = d->fb;
     r->v.row = (unsigned)y;
     r->v.out_h = (unsigned)d->out_h;
@@ -1736,6 +1766,7 @@ static void rk_cvbs_skip(fm_cvbs_demod_t *d, uint32_t n)
                 g_st.last_rendered = 0;
                 g_st.rendered_lines = 0;
             }
+            rk_field_mark(d);
         }
     }
     d->vsync_cooldown = d->vsync_cooldown > lines ? d->vsync_cooldown - lines : 0;
@@ -1969,6 +2000,7 @@ static void rk_fs_event(fm_cvbs_demod_t *d, int32_t thr)
                     g_st.vs_miss++;
                     d->frames_completed++;
                     rk_field_shed();
+                    rk_field_mark(d);
                 }
                 d->hsync_count++;
                 d->hsync_locked = 1;
@@ -2018,6 +2050,7 @@ static void rk_fs_event(fm_cvbs_demod_t *d, int32_t thr)
             if (d->cur_line > 100) {
                 d->frames_completed++;
                 rk_field_shed();
+                rk_field_mark(d);
             }
             d->cur_line = 0;
             d->vsync_cooldown = 180;
@@ -2058,6 +2091,7 @@ static void rk_fs_event(fm_cvbs_demod_t *d, int32_t thr)
             if (g_st.on) g_st.vs_miss++;
             d->frames_completed++;
             rk_field_shed();
+            rk_field_mark(d);
         }
     }
 }
@@ -2298,7 +2332,7 @@ int rk_cvbs_feed(fm_cvbs_demod_t *d, const uint8_t *p, uint32_t n, int begin, ui
         for (uint32_t at = 0; at < n; at += RK_FS_CHUNK)   /* g_fs_q holds RK_FS_CHUNK samples */
             rk_fs_run(d, p + at, n - at < RK_FS_CHUNK ? n - at : RK_FS_CHUNK);
     }
-    if (d->frames_completed != (uint32_t)f0) rk_cvbs_decode_drain();
+    if (d->frames_completed != (uint32_t)f0 && !rk_cvbs_field_async()) rk_cvbs_decode_drain();
     rk_cvbs_feed_released();
     return d->frames_completed - f0;
 }
@@ -2307,7 +2341,9 @@ void rk_cvbs_feed_flush(fm_cvbs_demod_t *d)
 {
     rk_cvbs_decode_drain();
     if (g_st.on) {
+        g_no_mark = 1;
         rk_cvbs_skip(d, g_fs.ntail);   /* the line in progress ends here, as at a gap */
+        g_no_mark = 0;
         rk_fs_reset();
         g_st.hist_valid = g_st.hist_w;
     }

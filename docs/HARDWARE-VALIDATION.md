@@ -137,6 +137,31 @@ gap, counted in `st_skipped`. Set `/dev/raven-analog/backlog_skip` (2..40)
 before the analog start to compare 6 with the old 24: watch the queue age,
 `st_skipped` and whether lock or picture suffer.
 
+### Field end without the drain (latency)
+
+Measured 2026-12-13 (quad on R1): the decoder's skips were not USB bursts (`st_skip_burst`
+~0, skipped runs had arrived over 12-35 ms) but the sync thread stalling at each field end in
+`rk_cvbs_decode_drain`, waiting for the decode thread (73-92 % busy) to finish the field: 35-86
+steps a second over 2 ms, up to 15-40 ms. Now the sync stage queues a field-end record behind
+the field's last line and the decode thread publishes the field when it gets there
+(`rk_cvbs_set_field_end`, `field_done` in `rk_analogd.c`). The next field is shed when more
+than `shed_lines` (default 160, ~10 ms) lines wait for the decode thread, which bounds the
+delay that queue can add.
+
+`analog.status` per second: `st_skip_events`, `st_skip_burst` (skips after a burst of
+arrivals), `st_skip_span_max_us`, `st_iter_slow` (sync steps over 2 ms), `st_iter_max_us`,
+`st_rx_gap3` (USB arrival gaps over 3 ms), `st_rx_gap_max_us`. A/B: `<ipc>/sync_field_end`
+= 1 restores the drain, `<ipc>/shed_lines` = 0 turns the line-based shedding off.
+
+| 60 s bench, quad on R1 | USB -> VIDEO0 p50/p95/p99 | fields/s | skipped blocks/min |
+|---|---|---|---|
+| v0.1.05 | 9 / 19 / 25 ms | 59.7 | 3128 |
+| + scaler threads | 8 / 17 / 22 ms | 59.5 | 5093 |
+| + async field end, no line shedding | 6 / 18 / 36 ms | 59.0 | 822 |
+| + shed_lines 120 | 6 / 14 / 21 ms | 57.7 | 297 |
+| + shed_lines 160 (default) | 6 / 14 / 24 ms | 58.7 | 446 |
+| + shed_lines 200 | 6 / 16 / 26 ms | 59.1 | 436 |
+
 ### Scaler threads (latency)
 
 The cubic scaler takes ~5 ms of A53 time per whole field (1620 output rows of 1920 bytes;

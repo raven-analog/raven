@@ -641,6 +641,14 @@ static u32 g_sb_skip = SB_SKIP_DEFAULT, g_sb_keep = SB_KEEP_DEFAULT;
 static u32 g_q_age_max_us, g_q_blocks_max, g_q_age_n;
 static u64 g_q_age_sum_us;
 static u64 g_q_total_n, g_q_total_sum_us, g_q_total_max_us;   /* since start, for bench.status */
+/* Why the decoder skips (per status second, swapped to 0 by write_status):
+ * skip events, how many of them came after a burst (the waiting blocks arrived within half
+ * their real-time span), the longest arrival span of a skipped run; decoder iterations over
+ * 2 ms and the longest; USB arrival gaps over 3 ms and the longest. */
+static u32 g_sk_events, g_sk_burst, g_sk_span_max_us, g_it_slow, g_it_max_us, g_rx_gap3, g_rx_gap_max_us;
+static u64 g_rx_last_us;
+static void max_u32(u32 *v, u64 x) { if (x > 0xffffffffu) x = 0xffffffffu;
+    if ((u32)x > __atomic_load_n(v, __ATOMIC_RELAXED)) __atomic_store_n(v, (u32)x, __ATOMIC_RELAXED); }
 #define SB_SHED       16u                    /* ~17 ms backlog before shedding a field */
 
 static u8  g_sring[SB_N][SB_BYTES] __attribute__((aligned(8)));
@@ -713,6 +721,12 @@ static int g_stream_synced;
 /* <ipc>/low_latency_jobs = 1: the reader wakes the demod thread with a futex instead of the demod
  * thread polling every 250 us (the name is from the job queue that C4 removed) */
 static int g_low_latency_jobs = 1;
+/* <ipc>/sync_field_end = 1: the old field end (the sync thread drains the decode thread), A/B */
+static int g_sync_field_end;
+/* <ipc>/shed_lines = N: shed the next field when more than N lines wait for the decode thread
+ * (0 = off, the old behaviour). ~63.6 us a line: 160 = ~10 ms (measured 2026-12-13: 120 sheds
+ * ~2 fields/s, 200 lets p99 grow; 160 is between). */
+static u32 g_shed_lines = 160u;
 
 static inline void st_rel(u32 *p, u32 v) { __atomic_store_n(p, v, __ATOMIC_RELEASE); }
 static inline int ldi(const int *p) { return __atomic_load_n(p, __ATOMIC_ACQUIRE); }
@@ -921,13 +935,13 @@ static void scale_decoded_line(const struct rk_cvbs_line *l)
 }
 
 /* Fill the rows this field missed (see above), hold the field as the next one's source. */
-static int finish_direct_field(const fm_cvbs_demod_t *d)
+static int finish_direct_field(unsigned out_h)
 {
     int slot = begin_direct_field();
     if (slot < 0) return -1;
     struct rk_nv12_pixels *pixels = direct_field_pixels((unsigned)slot);
     const struct rk_nv12_pixels *prev = g_field_prev >= 0 ? direct_field_pixels((unsigned)g_field_prev) : 0;
-    unsigned height = (unsigned)d->out_h;
+    unsigned height = out_h;
     if (height > sizeof(g_field_written)) height = sizeof(g_field_written);
     for (unsigned row = 0; row < height; row++) {
         if (g_field_written[row]) continue;
@@ -1300,6 +1314,14 @@ static int stream_request(struct cap_reader *reader, u32 req_no, int *next)
             }
             g_usb_last_block_us = received;
         }
+        if (received) {
+            if (g_rx_last_us) {
+                u64 gap = received - g_rx_last_us;
+                if (gap > 3000u) __atomic_add_fetch(&g_rx_gap3, 1u, __ATOMIC_RELAXED);
+                max_u32(&g_rx_gap_max_us, gap);
+            }
+            g_rx_last_us = received;
+        }
         if (save) {
             g_sreq[w % SB_N] = req_no;
             g_sring_rx_us[w % SB_N] = received;
@@ -1449,32 +1471,50 @@ static void wake_main_loop(void)
     }
 }
 
-/* After a run of the sync stage: count it and hand a finished field to the display. f > 0: the
- * run drained the decode thread (otherwise the sink may be running). */
+/* A field is complete and every one of its lines decoded: hand it to the display. Runs where
+ * the sink runs (the decode thread with async field ends, else the sync thread after the drain).
+ * The counters it writes (st_fields, st_shed, g_canvas_no_slot) have this one writer. */
+static void field_done(u32 frames_completed, unsigned out_h, int rendered, u64 rx_us)
+{
+    if (g_beam_growing && frames_completed != g_beam_source_frame) beam_break_field();
+    if (!rendered) {
+        count_work(&st_shed, 1u);   /* field completed but was not decoded: keep the last full field */
+        return;
+    }
+    count_work(&st_fields, 1u);
+    if (g_field_height != (int)out_h) reset_scaled_field((int)out_h);
+    int nx = finish_direct_field(out_h);
+    if (nx >= 0) {
+        u32 seq = ld_acq(&g_disp_seq) + 1u;
+        if (!seq) seq = 1u;
+        g_disp_slot_seq[nx] = seq;
+        g_disp_slot_height[nx] = out_h;
+        g_disp_slot_vshift[nx] = g_field_vshift;
+        g_disp_rx_us[nx] = rx_us;
+        unsigned old = __atomic_exchange_n(&g_canvas_ready, (unsigned)nx + 1u, __ATOMIC_SEQ_CST);
+        rk_canvas_release_slot(g_canvas_reserved, old);
+        st_rel(&g_disp_seq, seq);
+        wake_main_loop();
+    } else {
+        count_work(&g_canvas_no_slot, 1u);
+    }
+}
+
+static void field_end_async(const struct rk_cvbs_field_end *f)
+{
+    field_done(f->frames_completed, f->out_h, f->rendered, f->tag);
+}
+
+/* After a run of the sync stage: count it. Without async field ends, f > 0 means the run drained
+ * the decode thread, and the finished field goes to the display here. */
 static void demod_publish(int f, u32 blocks, u64 rx_us)
 {
-    if (f > 0 && g_beam_growing && g_demod.frames_completed != g_beam_source_frame) beam_break_field();
     count_work(&st_blocks, blocks);
-    if (f > 0 && !rk_cvbs_last_rendered()) {
-        count_work(&st_shed, (u32)f);   /* field completed but was not decoded: keep the last full field */
-    } else if (f > 0) {
-        count_work(&st_fields, (u32)f);
-        if (g_field_height != g_demod.out_h) reset_scaled_field(g_demod.out_h);
-        int nx = finish_direct_field(&g_demod);
-        if (nx >= 0) {
-            u32 seq = ld_acq(&g_disp_seq) + 1u;
-            if (!seq) seq = 1u;
-            g_disp_slot_seq[nx] = seq;
-            g_disp_slot_height[nx] = (u32)g_demod.out_h;
-            g_disp_slot_vshift[nx] = g_field_vshift;
-            g_disp_rx_us[nx] = rx_us;
-            unsigned old = __atomic_exchange_n(&g_canvas_ready, (unsigned)nx + 1u, __ATOMIC_SEQ_CST);
-            rk_canvas_release_slot(g_canvas_reserved, old);
-            st_rel(&g_disp_seq, seq);
-            wake_main_loop();
-        } else {
-            count_work(&g_canvas_no_slot, 1u);
-        }
+    if (f > 0 && !rk_cvbs_field_async()) {
+        if (!rk_cvbs_last_rendered())
+            for (int i = 0; i < f; i++) field_done(g_demod.frames_completed, (unsigned)g_demod.out_h, 0, rx_us);
+        else
+            field_done(g_demod.frames_completed, (unsigned)g_demod.out_h, 1, rx_us);
     }
     sti(&g_stream_synced, rk_cvbs_stream_synced());
 }
@@ -1555,6 +1595,11 @@ static void demod_main(void)
             continue;
         }
         if (w - rd > g_sb_skip) {                 /* behind: on to the newest few (a known gap) */
+            u64 first_rx = g_sring_rx_us[rd % SB_N], last_rx = g_sring_rx_us[(w - 1u) % SB_N];
+            u64 span = first_rx && last_rx >= first_rx ? last_rx - first_rx : 0u;
+            __atomic_add_fetch(&g_sk_events, 1u, __ATOMIC_RELAXED);
+            if (span * 2u < (u64)(w - rd - 1u) * 1064u) __atomic_add_fetch(&g_sk_burst, 1u, __ATOMIC_RELAXED);
+            max_u32(&g_sk_span_max_us, span);
             count_work(&st_skipped, w - g_sb_keep - rd);
             rd = w - g_sb_keep;
         }
@@ -1639,14 +1684,24 @@ static void demod_main(void)
         if (begin) rk_beam_rate_reset(&g_beam_rate);
         if (begin || gap) beam_break_field();
         g_demod.enable_color = (int)S.color;
-        rk_cvbs_set_load(ld_acq(&g_sw) - rd > SB_SHED);
+        /* shed the next field when the blocks or the decode thread's lines are behind: every
+         * queued line is delay on the screen (2026-12-13: with async field ends the decode
+         * thread's queue, up to 384 lines, is where a backlog builds) */
+        rk_cvbs_set_load(ld_acq(&g_sw) - rd > SB_SHED ||
+                         (g_shed_lines && rk_cvbs_decode_pending() > g_shed_lines));
         count_work(&g_prep_blocks, 1u);
         g_feed_slot[fed % FEED_FIFO] = slot;
+        rk_cvbs_set_field_tag(rx_us);
         int f = rk_cvbs_feed(&g_demod, b + SB_HDR, ns, begin, gap);
         fed++;
         pend_begin = 0;
         pend_gap = 0;
         demod_publish(f, 1u, rx_us);
+        {
+            u64 it = now_us() - t0;
+            if (it > 2000u) __atomic_add_fetch(&g_it_slow, 1u, __ATOMIC_RELAXED);
+            max_u32(&g_it_max_us, it);
+        }
         st_demod_us += now_us() - t0;
         if (g_bench && (fed & 31u) == 0u) bench_update_cpu(&g_bench_demod_cpu_us);
     }
@@ -2561,6 +2616,13 @@ static void write_status(void)
         p = p_str(p, "\nst_queue_blocks_max=");
         p = p_u64(p, __atomic_exchange_n(&g_q_blocks_max, 0u, __ATOMIC_RELAXED));
         p = p_str(p, "\nbacklog_skip="); p = p_u64(p, g_sb_skip);
+        p = p_str(p, "\nst_skip_events="); p = p_u64(p, __atomic_exchange_n(&g_sk_events, 0u, __ATOMIC_RELAXED));
+        p = p_str(p, "\nst_skip_burst="); p = p_u64(p, __atomic_exchange_n(&g_sk_burst, 0u, __ATOMIC_RELAXED));
+        p = p_str(p, "\nst_skip_span_max_us="); p = p_u64(p, __atomic_exchange_n(&g_sk_span_max_us, 0u, __ATOMIC_RELAXED));
+        p = p_str(p, "\nst_iter_slow="); p = p_u64(p, __atomic_exchange_n(&g_it_slow, 0u, __ATOMIC_RELAXED));
+        p = p_str(p, "\nst_iter_max_us="); p = p_u64(p, __atomic_exchange_n(&g_it_max_us, 0u, __ATOMIC_RELAXED));
+        p = p_str(p, "\nst_rx_gap3="); p = p_u64(p, __atomic_exchange_n(&g_rx_gap3, 0u, __ATOMIC_RELAXED));
+        p = p_str(p, "\nst_rx_gap_max_us="); p = p_u64(p, __atomic_exchange_n(&g_rx_gap_max_us, 0u, __ATOMIC_RELAXED));
     }
     p = p_str(p, "\nagc_state="); p = p_u64(p, S.agc ? S.agc - 1u : 0u);
     p = p_str(p, "\nagc_level="); p = p_u64(p, S.level);
@@ -2852,6 +2914,12 @@ static void load_config_files(void)
     scpy(path, g_ipc_dir); scat(path, "/low_latency_jobs");
     n = read_file(path, t, sizeof(t) - 1);
     if (n > 0) { t[n] = 0; g_low_latency_jobs = parse_u32(t, NULL) != 0; }
+    scpy(path, g_ipc_dir); scat(path, "/sync_field_end");
+    n = read_file(path, t, sizeof(t) - 1);
+    if (n > 0) { t[n] = 0; g_sync_field_end = parse_u32(t, NULL) != 0; }
+    scpy(path, g_ipc_dir); scat(path, "/shed_lines");
+    n = read_file(path, t, sizeof(t) - 1);
+    if (n > 0) { t[n] = 0; u32 v = parse_u32(t, NULL); if (v <= 380u) g_shed_lines = v; }
     scpy(path, g_ipc_dir); scat(path, "/backlog_skip");
     n = read_file(path, t, sizeof(t) - 1);
     if (n > 0) {
@@ -2982,6 +3050,7 @@ int c_main(int argc, char **argv)
     rk_cvbs_set_line_sink(scale_decoded_line);
     rk_cvbs_set_nv12_target(nv12_line_target);
     load_config_files();
+    if (!g_sync_field_end) rk_cvbs_set_field_end(field_end_async);
     if (!g_cfg_have) out_str("warning: no l1c.cfg yet - RF commands wait for l1c.cfg\n");
 
     (void)sc6(SYS_pipe2, (u64)g_wake_fd, O_NONBLOCK | O_CLOEXEC, 0, 0, 0, 0);
