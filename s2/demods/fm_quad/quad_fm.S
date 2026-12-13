@@ -44,6 +44,63 @@
     str.w \cur, [r1], #4
 .endm
 
+// Two-lane variant (RK_QUAD_LANES == 2): chains 2/3 only, i.e. the high 32-bit word of each
+// 8-byte record. Same arithmetic and packing as sample8 with lanes 0/1 dropped, so the output
+// equals quad8_iq with the low pair's weight at zero (host- and qemu-arm-tested). `lanes`
+// points at quad8_lanes()' third entry: r4 = wI2|wI3, r5 = wQ2|wQ3, [sp] = the bias term.
+.macro sample8_hi cur, avg=0
+    .if \avg
+    ldr r11, [r0, #12]
+    ldr r9, [r0, #4]
+    adds r0, #16
+    shadd8 r9, r9, r11
+    .else
+    ldr r9, [r0, #4]
+    adds r0, #8
+    .endif
+    sxtb16 r11, r9
+    sxtb16 r9, r9, ror #8
+    smuad \cur, r11, r4
+    smuad r10, r11, r5
+    smlad r10, r9, r4, r10
+    smuad r11, r9, r5
+    subs r2, r2, #1
+    sub.w \cur, \cur, r11
+    ldr r11, [sp]
+    lsl.w r10, r10, #10
+    pkhtb \cur, r10, \cur, asr #6
+    qadd16 \cur, \cur, r11
+    str.w \cur, [r1], #4
+.endm
+
+.macro kernel_iq2 name, avg
+.p2align 3
+.global \name
+.type \name, %function
+.thumb_func
+\name:
+    cmp r2, #0
+    beq .Lempty2\@
+    push.w {r4-r11, lr}
+    ldr r8, [r3, #8]
+    sub sp, #8
+    str r8, [sp]
+    ldr r12, [sp, #44]
+    ldm r3, {r4-r5}
+.Lloop2\@:
+    pld [r0, #(96 + 96 * \avg)]
+    sample8_hi r3, \avg
+    bne .Lloop2\@
+    str r3, [r12]
+    add sp, #8
+    pop.w {r4-r11, pc}
+.Lempty2\@:
+    bx lr
+.size \name, .-\name
+.endm
+kernel_iq2 quad8_iq2, 0
+kernel_iq2 quad8_iq2_avg, 1
+
 .text
 // quad8_iq(rec r0, out r1, n r2, lanes r3, previous [sp]); n > 0 any count. Writes n combined
 // samples (Im << 16 | Re, int16), 4 bytes each; one sample a turn keeps the code small (ITCM).

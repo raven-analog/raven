@@ -21,6 +21,19 @@ struct quad_state {
  * quad8_layout_matches is the gate that rejects anything else seen so far (IQ16 words). */
 enum { QUAD8_RECORD_BYTES = 8 };
 
+/* Live receive chains this build combines. G3 has all four RXDFE chains; the N3 radio we
+ * measured (za530_lite) only ticks RXDFE2/3, so a 2-lane build combines the high lane pair
+ * (chains 2/3, bytes 4..7 of the record) and skips the low one. The estimator still runs on
+ * four lanes; quad8_weights zeroes the inactive pair so quad8_lanes' bias term is the same
+ * whether the kernel reads two lanes or four. Host-tested for bit equality against the
+ * four-lane kernel with those lanes zeroed; cycles are not measured on an N3 yet. */
+#ifndef RK_QUAD_LANES
+#define RK_QUAD_LANES 4
+#endif
+#if RK_QUAD_LANES != 2 && RK_QUAD_LANES != 4
+#error "RK_QUAD_LANES must be 2 or 4"
+#endif
+
 uint32_t quad8_weights(struct quad_state *state, const uint32_t *rec,
                        unsigned samples, unsigned stride_words);
 
@@ -46,6 +59,11 @@ uint64_t quad8_iq_ring(struct quad_state *state, const uint32_t *ring, unsigned 
                        unsigned *position, uint32_t *out, unsigned samples, unsigned stride_words);
 void quad8_iq(const uint32_t *rec, uint32_t *out, unsigned n, const uint32_t lanes[5], uint32_t *previous);
 void quad8_iq_avg(const uint32_t *rec, uint32_t *out, unsigned n, const uint32_t lanes[5], uint32_t *previous);
+/* RK_QUAD_LANES == 2: combine chains 2/3 only. `lanes` points at quad8_lanes()' third entry
+ * ({wI2|wI3, wQ2|wQ3, bias}), so pass `lanes + 2`. Same output as quad8_iq with the low pair
+ * zeroed, with half the MACs. */
+void quad8_iq2(const uint32_t *rec, uint32_t *out, unsigned n, const uint32_t lanes[3], uint32_t *previous);
+void quad8_iq2_avg(const uint32_t *rec, uint32_t *out, unsigned n, const uint32_t lanes[3], uint32_t *previous);
 /* Demodulate packed I/Q into FM_S8. fm may start at iq for in-place conversion.
  * Carry previous across calls and reset it to zero after a discontinuity. */
 void quad_iq16_phase(const uint32_t *iq, uint8_t *fm, unsigned n, uint32_t *previous);

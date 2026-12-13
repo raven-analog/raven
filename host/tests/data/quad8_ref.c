@@ -60,6 +60,27 @@ static uint32_t combine(uint32_t w0, uint32_t w1, const uint32_t l[5])
     return qadd16(((im << 10) & 0xffff0000u) | ((uint32_t)((int32_t)re >> 6) & 0xffffu), l[4]);
 }
 
+/* The two-lane variant (quad8_iq2): the same combine with the low pair dropped. */
+static uint32_t combine2(uint32_t w1, const uint32_t l[3])
+{
+    uint32_t i23 = sxtb16(w1), q23 = sxtb16(w1 >> 8 | w1 << 24);
+    uint32_t re = smuad(i23, l[0]) - smuad(q23, l[1]);
+    uint32_t im = smuad(i23, l[1]) + smuad(q23, l[0]);
+    return qadd16(((im << 10) & 0xffff0000u) | ((uint32_t)((int32_t)re >> 6) & 0xffffu), l[2]);
+}
+
+static void run_iq2(const uint32_t *rec, uint32_t *out, unsigned n, const uint32_t l[3],
+                    uint32_t *previous, int avg)
+{
+    uint32_t cur = *previous;
+    for (unsigned k = 0; k < n; ++k) {
+        const uint32_t *r = rec + k * (avg ? 4u : 2u);
+        uint32_t w1 = avg ? shadd8_ref(r[1], r[3]) : r[1];
+        out[k] = cur = combine2(w1, l);
+    }
+    *previous = cur;
+}
+
 static void run_iq(const uint32_t *rec, uint32_t *out, unsigned n, const uint32_t l[5],
                    uint32_t *previous, int avg)
 {
@@ -88,7 +109,27 @@ uint8_t quad8_phase_ref(uint32_t cur, uint32_t prev)
     return phase(cur, prev);
 }
 
+void quad8_iq2_ref(const uint32_t *rec, uint32_t *out, unsigned n, const uint32_t l[3], uint32_t *p)
+{
+    run_iq2(rec, out, n, l, p, 0);
+}
+
+void quad8_iq2_avg_ref(const uint32_t *rec, uint32_t *out, unsigned n, const uint32_t l[3], uint32_t *p)
+{
+    run_iq2(rec, out, n, l, p, 1);
+}
+
 #ifndef QUAD8_REF_ONLY
+void quad8_iq2(const uint32_t *rec, uint32_t *out, unsigned n, const uint32_t l[3], uint32_t *p)
+{
+    run_iq2(rec, out, n, l, p, 0);
+}
+
+void quad8_iq2_avg(const uint32_t *rec, uint32_t *out, unsigned n, const uint32_t l[3], uint32_t *p)
+{
+    run_iq2(rec, out, n, l, p, 1);
+}
+
 void quad8_iq(const uint32_t *rec, uint32_t *out, unsigned n, const uint32_t l[5], uint32_t *p)
 {
     run_iq(rec, out, n, l, p, 0);

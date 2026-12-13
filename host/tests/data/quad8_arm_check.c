@@ -10,6 +10,8 @@
 #include "quad.h"
 void quad8_iq_ref(const uint32_t*,uint32_t*,unsigned,const uint32_t*,uint32_t*);
 void quad8_iq_avg_ref(const uint32_t*,uint32_t*,unsigned,const uint32_t*,uint32_t*);
+void quad8_iq2_ref(const uint32_t*,uint32_t*,unsigned,const uint32_t*,uint32_t*);
+void quad8_iq2_avg_ref(const uint32_t*,uint32_t*,unsigned,const uint32_t*,uint32_t*);
 uint8_t quad8_phase_ref(uint32_t,uint32_t);
 static uint32_t iqa[4096], iqb[4096];
 static uint8_t c3[4096];
@@ -69,6 +71,17 @@ int main(void){
         pr=before;
         if(memcmp(a,b,1024u)||pv!=pr){ bad++; printf("serial path mismatch trial %d\n",trial); break; }
       }
+    }
+    { /* RK_QUAD_LANES == 2: chains 2/3 only, `lanes + 2` as the kernel argument.
+         Must equal the scalar model, and the four-lane kernel with the low pair at zero. */
+      w[0] = w[1] = 0;
+      quad8_lanes(w, lanes);
+      uint32_t p3 = 0x11112222u, p4 = p3, p5 = 0x11112222u;
+      if(avg){ quad8_iq2_avg(rec,iqa,n,lanes+2,&p3); quad8_iq2_avg_ref(rec,iqb,n,lanes+2,&p4); }
+      else   { quad8_iq2(rec,iqa,n,lanes+2,&p3); quad8_iq2_ref(rec,iqb,n,lanes+2,&p4); }
+      if(memcmp(iqa,iqb,n*4)||p3!=p4){ bad++; printf("iq2 mismatch trial %d avg %d\n",trial,avg); }
+      if(avg) quad8_iq_avg(rec,iqb,n,lanes,&p5); else quad8_iq(rec,iqb,n,lanes,&p5);
+      if(memcmp(iqa,iqb,n*4)||p3!=p5){ bad++; printf("iq2 != iq with lanes 0/1 off, trial %d\n",trial); }
     }
   }
   printf("bad=%d\n",bad); return bad!=0;

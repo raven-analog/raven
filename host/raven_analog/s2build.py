@@ -80,12 +80,18 @@ class Elf:
 
 # ---- build --------------------------------------------------------------------------------------
 
-def build(verbose: bool = True, out: Path | None = None, defines: list[str] | None = None) -> Path:
-    """The AP hook. defines: extra -D flags on top of HOOK_DEFINES (tests)."""
+def build(verbose: bool = True, out: Path | None = None, defines: list[str] | None = None,
+          lanes: int | None = None) -> Path:
+    """The AP hook. defines: extra -D flags on top of HOOK_DEFINES (tests).
+
+    lanes: live receive chains to combine; default from the profile (4 on the G3, 2 on N3)."""
     prof = profiles.load(PROFILE)
+    lanes = prof.lanes if lanes is None else lanes
     BUILD.mkdir(parents=True, exist_ok=True)
     cc, target = toolchain()
     flags = HOOK_DEFINES + [d for d in defines or [] if d.split("=")[0] not in HOOK_DEFINES]
+    if lanes != 4:
+        flags.append(f"RK_QUAD_LANES={lanes}")   # flags get the -D prefix below
     with tempfile.TemporaryDirectory(prefix="rk_s2_") as tmp:
         t = Path(tmp)
         (t / "profile_gen.h").write_text(prof.header(), newline="\n")
@@ -119,21 +125,24 @@ def build(verbose: bool = True, out: Path | None = None, defines: list[str] | No
     if errors:
         raise SystemExit("build rejected:\n  " + "\n  ".join(errors))
 
-    out = out or BUILD / f"rk_s2_hook_{PROFILE}_fm_quad.bin"
+    out = out or BUILD / f"rk_s2_hook_{PROFILE}{'_l2' if lanes == 2 else ''}_fm_quad.bin"
     out.write_bytes(binary)
     out.with_suffix(".elf").write_bytes(elf_bytes)
-    print(f"built {out} ({len(binary)} B of {HOOK_ITCM[1]}, entry 0x{ENTRY:x}, profile {PROFILE})")
+    print(f"built {out} ({len(binary)} B of {HOOK_ITCM[1]}, entry 0x{ENTRY:x}, profile {PROFILE}"
+          + (f", {lanes} lanes)" if lanes != 4 else ")"))
     return out
 
 
-def build_cp_fusion() -> Path:
+def build_cp_fusion(lanes: int | None = None) -> Path:
     """The CP image (QuadFusion's combining). The loader owns mailbox initialization before CP boot."""
     BUILD.mkdir(parents=True, exist_ok=True)
+    lanes = profiles.load(PROFILE).lanes if lanes is None else lanes
     cc, target = toolchain()
-    out = BUILD / f"rk_cp_fusion_{PROFILE}.bin"
+    out = BUILD / f"rk_cp_fusion_{PROFILE}{'_l2' if lanes == 2 else ''}.bin"
     elf_path = out.with_suffix(".elf")
     subprocess.run([*cc, *target, "-mthumb", "-Os", "-ffreestanding", "-fno-builtin",
-                    "-nostdlib", "-Wall", "-Wextra", "-DRK_QUAD_FUSION_ONLY", f"-I{S2}", f"-I{QUAD}",
+                    "-nostdlib", "-Wall", "-Wextra", "-DRK_QUAD_FUSION_ONLY",
+                    *([f"-DRK_QUAD_LANES={lanes}"] if lanes != 4 else []), f"-I{S2}", f"-I{QUAD}",
                     "-T", str(S2 / "rk_cp_fusion.ld"), "-Wl,-e,rk_cp_idle", "-o", str(elf_path),
                     str(S2 / "rk_cp_fusion.c"), str(QUAD / "quad.c"), str(QUAD / "quad_fm.S")],
                    check=True)
@@ -151,11 +160,13 @@ def main(argv: list[str]) -> int:
     ap = argparse.ArgumentParser(prog="raven_analog.s2build", description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("what", choices=["hook", "cp-fusion"])
+    ap.add_argument("--lanes", type=int, choices=(2, 4), default=None,
+                    help="live receive chains to combine (default: from the profile)")
     a = ap.parse_args(argv)
     if a.what == "hook":
-        build()
+        build(lanes=a.lanes)
     else:
-        build_cp_fusion()
+        build_cp_fusion(lanes=a.lanes)
     return 0
 
 

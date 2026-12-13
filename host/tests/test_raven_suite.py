@@ -32,7 +32,7 @@ TEST_DATA = Path(__file__).resolve().parent / "data"
 QUAD8_REF = TEST_DATA / "quad8_ref.c"
 
 
-def _compile_quad_lib(tmp: Path) -> ctypes.CDLL:
+def _compile_quad_lib(tmp: Path, defines: tuple[str, ...] = ()) -> ctypes.CDLL:
     angle_c = tmp / "quad_angle.c"
     with angle_c.open("w", encoding="utf-8") as f:
         subprocess.run([sys.executable, str(S2_QUAD / "gen_angle.py")], stdout=f, check=True)
@@ -69,7 +69,7 @@ uint64_t quad8_fm_ring(struct quad_state *state, const uint32_t *ring, unsigned 
     subprocess.run(
         [
             sys.executable, "-m", "ziglang", "cc",
-            "-shared", "-O2", "-DQUAD8_BIAS_TUNABLE", f"-I{S2_QUAD}",
+            "-shared", "-O2", "-DQUAD8_BIAS_TUNABLE", *defines, f"-I{S2_QUAD}",
             "-o", str(out_dll),
             str(S2_QUAD / "quad.c"), str(angle_c), str(ring_c), str(QUAD8_REF),
         ],
@@ -1308,3 +1308,63 @@ int main(void)
     subprocess.run([sys.executable, "-m", "ziglang", "cc", "-target", target, "-O2",
                     f"-I{ROOT / 's2'}", str(source), "-o", str(exe)], check=True)
     subprocess.run([str(exe)], check=True)
+
+
+def test_quad8_two_lane_build_ignores_the_dead_pair(tmp_path, quad_lib):
+    """RK_QUAD_LANES=2 (N3: only RXDFE2/3 tick). The dead pair must not reach the estimator or
+    the kernel: replacing chains 0/1 with strong junk changes nothing, while the four-lane build
+    follows them. Chains 2/3 decode in both."""
+    lib2 = _compile_quad_lib(tmp_path, ("-DRK_QUAD_LANES=2",))
+    lib2.quad8_fm_ring.argtypes = [
+        ctypes.POINTER(QuadState), ctypes.POINTER(ctypes.c_uint32), ctypes.c_uint,
+        ctypes.POINTER(ctypes.c_uint), ctypes.POINTER(ctypes.c_uint8), ctypes.c_uint, ctypes.c_uint,
+    ]
+    lib2.quad8_fm_ring.restype = ctypes.c_uint64
+    u8p = ctypes.POINTER(ctypes.c_uint8)
+
+    n = 8192
+    chains, step = _fm_scene(n, [26.0, 18.0, 24.0, 16.0], noise=8.0, seed=41)
+
+    def run(lib, ch):
+        rec = _iq8_records(ch)
+        st = QuadState()
+        pos = ctypes.c_uint(0)
+        fm = np.zeros(n, dtype=np.uint8)
+        lib.quad8_fm_ring(ctypes.byref(st), _u32p(rec), n, ctypes.byref(pos),
+                          fm.ctypes.data_as(u8p), n, 2)
+        return fm.tobytes(), list(st.weights), _fm_error(fm, step)
+
+    quiet = chains.copy()
+    quiet[:, 0] = 0
+    quiet[:, 1] = 0
+    junk = chains.copy()
+    junk[:, 0] = 40 * np.exp(1j * np.arange(n) * 0.9)
+    junk[:, 1] = 40 * np.exp(1j * np.arange(n) * 1.7)
+
+    fm_quiet, w_quiet, err_quiet = run(lib2, quiet)
+    fm_junk, w_junk, err_junk = run(lib2, junk)
+    assert (fm_quiet, w_quiet) == (fm_junk, w_junk)      # chains 0/1 are invisible
+    assert w_quiet[0] == w_quiet[1] == 0
+    assert w_junk[2] or w_junk[3]                        # and the live pair is combined
+    assert err_junk < 400, err_junk                      # the picture still decodes
+
+    fm4, w4, _ = run(quad_lib, junk)
+    assert w4[0] or w4[1]                                # the four-lane build does use them
+    assert fm4 != fm_junk                                # so its output differs
+
+
+def test_quad8_layout_gate_is_lane_aware(tmp_path, quad_lib):
+    """A dead low pair is refused by the four-lane gate and accepted by the two-lane build,
+    which is the state an N3 ring is in (only RXDFE2/3 tick)."""
+    lib2 = _compile_quad_lib(tmp_path, ("-DRK_QUAD_LANES=2",))
+    lib2.quad8_layout_matches.argtypes = [ctypes.POINTER(ctypes.c_uint32), ctypes.c_uint]
+    lib2.quad8_layout_matches.restype = ctypes.c_int
+
+    chains, _ = _fm_scene(512, [22.0, 18.0, 20.0, 16.0], noise=6.0, seed=13)
+    dead = chains.copy()
+    dead[:, 0] = 0
+    dead[:, 1] = 0
+    rec = _iq8_records(dead)
+
+    assert quad_lib.quad8_layout_matches(_u32p(rec), 2) == 0
+    assert lib2.quad8_layout_matches(_u32p(rec), 2) == 1

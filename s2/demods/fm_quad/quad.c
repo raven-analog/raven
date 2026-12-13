@@ -53,13 +53,22 @@ static uint32_t root(uint32_t value)
 
 enum { QUAD_POINTS = 32 };
 
+/* Which chains the estimator may use. RK_QUAD_LANES == 2 (N3: only RXDFE2/3 tick) keeps the
+ * four-lane record layout but estimates and combines chains 2/3 only, so a dead pair can never
+ * become the phase reference. */
+#if RK_QUAD_LANES == 2
+enum { LANE_FIRST = 2, LANE_COUNT = 2 };
+#else
+enum { LANE_FIRST = 0, LANE_COUNT = 4 };
+#endif
+
 static uint32_t quad_weights_probes(struct quad_state *state, uint32_t probes[QUAD_POINTS][4],
                                     uint32_t peak_input);
 
 static uint32_t quad_seed(struct quad_state *state)
 {
     if (!(state->weights[0] | state->weights[1] | state->weights[2] | state->weights[3]))
-        state->weights[0] = 8192;
+        state->weights[LANE_FIRST] = 8192;
     return 0;
 }
 
@@ -84,7 +93,7 @@ uint32_t quad8_weights(struct quad_state *state, const uint32_t *rec,
     unsigned step = interval * stride_words;
     const uint32_t *sample = rec + (interval / 2) * stride_words;
     for (unsigned k = 0; k < POINTS; ++k) {
-        for (unsigned a = 0; a < 4; ++a) {
+        for (unsigned a = LANE_FIRST; a < LANE_FIRST + LANE_COUNT; ++a) {
             uint32_t word = sample[k * step + (a >> 1)] >> (16u * (a & 1u));
             int32_t i = (int32_t)(int8_t)word * 256 + quad8_bias_q8;
             int32_t q = (int32_t)(int8_t)(word >> 8) * 256 + quad8_bias_q8;
@@ -92,7 +101,13 @@ uint32_t quad8_weights(struct quad_state *state, const uint32_t *rec,
             peak_input |= (uint32_t)((i ^ (i >> 31)) | (q ^ (q >> 31)));
         }
     }
-    return quad_weights_probes(state, probes, peak_input);
+    uint32_t level = quad_weights_probes(state, probes, peak_input);
+#if RK_QUAD_LANES == 2
+    /* Chains 0/1 are dead on this radio and never entered the estimate; keep them at zero so
+     * quad8_lanes' bias term is the two-lane sum. */
+    state->weights[0] = state->weights[1] = 0;
+#endif
+    return level;
 }
 
 
@@ -106,7 +121,7 @@ static uint32_t quad_weights_probes(struct quad_state *state, uint32_t probes[QU
     uint32_t power[4] = {0};
     uint32_t fourth[4] = {0};
     for (unsigned k = 0; k < POINTS; ++k) {
-        for (unsigned a = 0; a < 4; ++a) {
+        for (unsigned a = LANE_FIRST; a < LANE_FIRST + LANE_COUNT; ++a) {
             uint32_t word = probes[k][a];
             int32_t i = (int32_t)((uint32_t)i_part(word) << gain_shift) >> 21;
             int32_t q = (int32_t)((uint32_t)q_part(word) << gain_shift) >> 21;
@@ -118,10 +133,10 @@ static uint32_t quad_weights_probes(struct quad_state *state, uint32_t probes[QU
         }
     }
 
-    unsigned ref = 0;
+    unsigned ref = LANE_FIRST;
     uint32_t best = 0;
     uint32_t signal[4], reciprocal[4];
-    for (unsigned a = 0; a < 4; ++a) {
+    for (unsigned a = LANE_FIRST; a < LANE_FIRST + LANE_COUNT; ++a) {
         uint32_t m2 = power[a] / POINTS;
         uint32_t m4 = fourth[a] / POINTS;
         uint32_t discriminant = 2 * m2 * m2;
@@ -137,9 +152,9 @@ static uint32_t quad_weights_probes(struct quad_state *state, uint32_t probes[QU
             ref = a;
         }
     }
-    unsigned level_ref = best ? ref : 0;
+    unsigned level_ref = best ? ref : LANE_FIRST;
     if (!best)
-        for (unsigned a = 1; a < 4; ++a)
+        for (unsigned a = LANE_FIRST + 1; a < LANE_FIRST + LANE_COUNT; ++a)
             if (power[a] > power[level_ref])
                 level_ref = a;
     unsigned level_shift = 2 * (gain_shift - 16u);
@@ -154,7 +169,7 @@ static uint32_t quad_weights_probes(struct quad_state *state, uint32_t probes[QU
     int32_t im[4] = {0, 0, 0, 0};
     for (unsigned k = 0; k < POINTS; ++k) {
         uint32_t anchor = probes[k][ref];
-        for (unsigned a = 0; a < 4; ++a) {
+        for (unsigned a = LANE_FIRST; a < LANE_FIRST + LANE_COUNT; ++a) {
             re[a] += dot(probes[k][a], anchor);
             im[a] += cross(probes[k][a], anchor);
         }
@@ -165,7 +180,7 @@ static uint32_t quad_weights_probes(struct quad_state *state, uint32_t probes[QU
     re[ref] = (int32_t)(signal[ref] << 14); /* POINTS(32) << 9 */
     im[ref] = 0;
     uint32_t magnitude = 0;
-    for (unsigned a = 0; a < 4; ++a) {
+    for (unsigned a = LANE_FIRST; a < LANE_FIRST + LANE_COUNT; ++a) {
         uint32_t reliability = signal[a] * reciprocal[a];
         uint32_t gain = reliability < 8192 ? (reciprocal[a] * reliability) >> 13 : reciprocal[a];
         re[a] = (re[a] >> 11) * (int32_t)gain;
@@ -175,7 +190,7 @@ static uint32_t quad_weights_probes(struct quad_state *state, uint32_t probes[QU
     unsigned shrink = 21u - (unsigned)__builtin_clz(magnitude | 2048u);
     int32_t align_i = 0;
     int32_t align_q = 0;
-    for (unsigned a = 0; a < 4; ++a) {
+    for (unsigned a = LANE_FIRST; a < LANE_FIRST + LANE_COUNT; ++a) {
         re[a] >>= shrink;
         im[a] >>= shrink;
         uint32_t candidate = pack(re[a], im[a]);
@@ -193,7 +208,7 @@ static uint32_t quad_weights_probes(struct quad_state *state, uint32_t probes[QU
 
     // Keep the output phase consistent as the strongest antenna changes.
     uint32_t norm = 0;
-    for (unsigned a = 0; a < 4; ++a) {
+    for (unsigned a = LANE_FIRST; a < LANE_FIRST + LANE_COUNT; ++a) {
         int32_t real = re[a];
         int32_t imag = im[a];
         re[a] = (real * align_i - imag * align_q) >> 11;
@@ -205,7 +220,7 @@ static uint32_t quad_weights_probes(struct quad_state *state, uint32_t probes[QU
 
     // Truncate magnitudes before restoring sign so sum(abs(weights)) <= 8192.
     uint32_t scale = (8192u << 16) / norm;
-    for (unsigned a = 0; a < 4; ++a) {
+    for (unsigned a = LANE_FIRST; a < LANE_FIRST + LANE_COUNT; ++a) {
         int32_t real = (int32_t)((abs32(re[a]) * scale) >> 16);
         int32_t imag = (int32_t)((abs32(im[a]) * scale) >> 16);
         state->weights[a] = pack(re[a] < 0 ? -real : real, im[a] < 0 ? -imag : imag);
@@ -249,10 +264,17 @@ uint64_t quad8_iq_ring(struct quad_state *state, const uint32_t *ring, unsigned 
         const uint32_t *rec = ring + pos * stride_words;
         uint32_t level = quad8_weights(state, rec, count, stride_words);
         quad8_lanes(state->weights, lanes);
+#if RK_QUAD_LANES == 2
+        if (stride_words == 4)
+            quad8_iq2_avg(rec, out + done, count, lanes + 2, &state->previous);
+        else
+            quad8_iq2(rec, out + done, count, lanes + 2, &state->previous);
+#else
         if (stride_words == 4)
             quad8_iq_avg(rec, out + done, count, lanes, &state->previous);
         else
             quad8_iq(rec, out + done, count, lanes, &state->previous);
+#endif
         power += (uint64_t)level * (count / 4u);
         done += count;
         pos += count;
@@ -351,7 +373,7 @@ int quad8_layout_matches(const uint32_t *words, unsigned stride)
     for (unsigned b = 0; b < 8; ++b)
         if (magnitude[b] > high) high = magnitude[b];
     quad8_layout_high = high;
-    for (unsigned b = 0; b < 8; ++b) {
+    for (unsigned b = 2u * LANE_FIRST; b < 2u * (LANE_FIRST + LANE_COUNT); ++b) {
         quad8_layout_why = 3u + b;
         if (changes[b] < 8)
             return 0;
@@ -359,18 +381,25 @@ int quad8_layout_matches(const uint32_t *words, unsigned stride)
     quad8_layout_why = 11u;
     if (high < QUAD_LAYOUT_RECORDS)
         return 0;
-    for (unsigned a = 0; a < 4; ++a) {
+    for (unsigned a = LANE_FIRST; a < LANE_FIRST + LANE_COUNT; ++a) {
         uint32_t i_mag = magnitude[2 * a], q_mag = magnitude[2 * a + 1];
         uint32_t lo = i_mag < q_mag ? i_mag : q_mag, hi = i_mag < q_mag ? q_mag : i_mag;
         quad8_layout_why = 12u + a;
         if (hi >= 4u * QUAD_LAYOUT_RECORDS && lo * 8u < hi)
             return 0;
     }
+#if RK_QUAD_LANES == 2
+    /* Only chains 2/3 are combined; a dead pair that repeats itself is not a reason to refuse. */
+    quad8_layout_why = 16u + 5u;
+    if (identical[5] >= 60)
+        return 0;
+#else
     for (unsigned pair = 0; pair < 6; ++pair) {
         quad8_layout_why = 16u + pair;
         if (identical[pair] >= 60)
             return 0;
     }
+#endif
     quad8_layout_why = 0u;
     return 1;
 }

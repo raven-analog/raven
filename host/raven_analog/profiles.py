@@ -60,6 +60,14 @@ class Profile:
     def product(self) -> str:
         return self.data.get("product", "")
 
+    @property
+    def lanes(self) -> int:
+        """Live receive chains this radio has: 4 on the G3, 2 on the N3 (za530_lite)."""
+        lanes = int(self.data.get("lanes", 4))
+        if lanes not in (2, 4):
+            raise ValueError(f"profile {self.id}: lanes must be 2 or 4, not {lanes}")
+        return lanes
+
     def ap(self, name: str) -> int | None:
         return _h(self.data.get("ap", {}).get(name))
 
