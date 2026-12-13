@@ -41,6 +41,16 @@ target PR, not this one. Output names gain
 | The layout gate still accepts a ring whose low pair is dead | host: `test_quad8_layout_gate_is_lane_aware` |
 | The four-lane path is unchanged | the rest of the suite (fusion gain, bias, ring wrap, CP pipe, qemu) is bit-identical |
 
+## What the N3 bench says about the pair
+
+Live on the unit we used for this work (N3 `0900`, VTX on R5 = 5806 MHz, `s2_usb3_ctl
+antsurvey`): `ANT2` alone reads `rms 15,249`, `ANT3` alone `311`, and the `0x0c` pair
+`27` on both lanes at that instant. That is a **strong asymmetry**, not a dead pair: the
+2026-12-08 matrix on the same model had both lanes live under `0x0c` (`rms 65.1 / 57.1`),
+so the pair capture works and per-lane weights are what a two-lane combine needs. It also
+says the antenna choice must not be left to `auto`: with `--ant auto` the daemon produced
+`cvbs=0`, with `--ant ant2` the same channel decoded (`cvbs=1`, 20 frames, `-39 dBm`).
+
 Not measured, and not claimed:
 
 - **Cycles on the CP.** The two-lane kernel does half the MACs and half the loads, but the
