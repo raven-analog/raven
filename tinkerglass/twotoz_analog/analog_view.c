@@ -901,6 +901,12 @@ static int run_video0_loop(struct menu_start *start, int lock_fd)
         use_beam = saved.low_latency;
     }
     if (beam_fd >= 0) close(beam_fd);
+    int threads_fd = open(RK_ANALOG_IPC "/scale_threads", O_RDONLY | O_CLOEXEC);
+    char threads_setting = '2';
+    if (threads_fd >= 0) {
+        v0_scale_one_thread = read(threads_fd, &threads_setting, 1) == 1 && threads_setting == '1';
+        close(threads_fd);
+    }
     int psync_fd = open(RK_ANALOG_IPC "/panel_sync", O_RDONLY | O_CLOEXEC);
     char psync_setting = '1';
     int allow_panel_sync =

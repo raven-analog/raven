@@ -137,6 +137,17 @@ gap, counted in `st_skipped`. Set `/dev/raven-analog/backlog_skip` (2..40)
 before the analog start to compare 6 with the old 24: watch the queue age,
 `st_skipped` and whether lock or picture suffer.
 
+### Scaler threads (latency)
+
+The cubic scaler takes ~5 ms of A53 time per whole field (1620 output rows of 1920 bytes;
+measured 2026-12-13 into cached memory, ~7 ms live into VIDEO0). It is pure delay before
+the field reaches the screen, so whole fields are split by output row over the viewer and
+one helper thread (`video0_plane.h`, `v0_scale_nv12_rows`); beam stripes stay on one
+thread. The output is bit-identical to one thread (36 width, height, field-shift and
+sharpening combinations compared on the goggles). Measured: ~5.3 -> ~3.0 ms in the
+benchmark, ~7.0 -> ~4.5 ms live (`scale_avg_us` in `view.stats`). Write `1` to
+`/dev/raven-analog/scale_threads` before the analog start for the one-thread baseline.
+
 ### USB request spacing and VIDEO0 buffer returns
 
 With bench telemetry on, compare `usb_window_blocks=64` (default), `128`,
