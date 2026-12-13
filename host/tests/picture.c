@@ -131,6 +131,44 @@ static void check_parity(void)
     assert(fabs(sum * 5 / 4 - 0.5) < 0.1);
 }
 
+/* A repeated phase may have an overlay on either row, both or neither.
+ * Rendering one output row per call disables reuse and gives the reference. */
+static int overlay_active(void *ctx, unsigned y, unsigned uv)
+{
+    (void)ctx;
+    return ((y + uv) % 4) < 2;
+}
+
+static void overlay_blend(void *ctx, unsigned y, unsigned uv, uint8_t *row)
+{
+    (void)ctx;
+    row[801] ^= (uint8_t)(y + uv + 1);
+}
+
+static void check_repeated_rows(void)
+{
+    for (unsigned y = 0; y < 240; y++)
+        for (unsigned x = 0; x < 640; x++) src[y][x] = (uint8_t)(y*17 + x*31);
+    for (unsigned uv = 0; uv <= 1; uv++) {
+        unsigned top = 72 >> uv, bottom = 216 >> uv;
+        v0_filter_init(&filter, uv ? 1440 : 1920);
+        for (int shift = -1; shift <= 1; shift++) {
+            v0_vshift = shift;
+            v0_resample(&filter, *src, 240 >> uv, 16 >> uv, 48 >> uv, top, bottom,
+                        uv, *dst, 1936, NULL, overlay_active, overlay_blend);
+            for (unsigned y = top; y < bottom; y++) {
+                uint8_t expected[1920];
+                memcpy(expected, dst[y], sizeof expected);
+                memset(dst[y], 0, sizeof expected);
+                v0_resample(&filter, *src, 240 >> uv, 16 >> uv, 48 >> uv, y, y+1,
+                            uv, *dst, 1936, NULL, overlay_active, overlay_blend);
+                assert(memcmp(expected, dst[y], sizeof expected) == 0);
+            }
+        }
+    }
+    v0_vshift = 0;
+}
+
 static void check_detail(void)
 {
     uint8_t in[640], out[640];
@@ -152,6 +190,7 @@ static void check_detail(void)
 int main(void)
 {
     check_detail();
+    check_repeated_rows();
     check_parity();
     check_aspect(240);
     check_aspect(288);

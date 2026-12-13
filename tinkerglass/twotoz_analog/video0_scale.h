@@ -233,11 +233,25 @@ static inline void v0_resample(const struct v0_filter *f, const uint8_t *src,
     const unsigned d_floor = 3u + pq / 32u, d_cap = 12u * (128u - pq) / 128u;
     const int shift = uv ? 0 : v0_vshift < -3 ? -3 : v0_vshift > 3 ? 3 : v0_vshift;
     unsigned panel = 1080 >> uv, pad = (1920 - f->width) / 2;
+    uint8_t scratch[1920] __attribute__((aligned(64)));
+    int cached_q = -1;
+    int next_q = (int)(((2*top+1)*height*2 + panel/2) / panel) - 2 - shift;
     for (unsigned y = top; y < bottom; ++y) {
         /* Centre aligned, clamp to published stripe boundaries. */
-        int q = (int)(((2*y+1)*height*2 + panel/2) / panel) - 2 - shift;
+        int q = next_q;
+        next_q = (int)(((2*y+3)*height*2 + panel/2) / panel) - 2 - shift;
         if (q < (int)first*4) q = first*4;
         if (q > (int)(end-1)*4) q = (end-1)*4;
+        uint8_t *target = dst + y*stride;
+        const int overlay = active && active(ctx, y, uv);
+        if (q == cached_q) {
+            if (overlay) {
+                blend(ctx, y, uv, scratch);
+                cached_q = -1;
+            }
+            memcpy(target, scratch, 1920);
+            continue;
+        }
         unsigned a = (unsigned)q / 4, rows[4];
         for (unsigned k = 0; k < 4; ++k) {
             int i = (int)a - 1 + (int)k;
@@ -257,9 +271,11 @@ static inline void v0_resample(const struct v0_filter *f, const uint8_t *src,
             v0_horizontal(f, line, cache[i&3], uv);
             tag[i&3] = i;
         }
-        uint8_t scratch[1920] __attribute__((aligned(64)));
-        uint8_t *target = dst + y*stride;
-        uint8_t *row = active && active(ctx, y, uv) ? scratch : target;
+        /* At 240 -> 1080 some output rows share a cubic phase. Reuse
+         * only unblended pixels, never read back the VIDEO0 destination. */
+        const int repeat = next_q == q && (q & 3) && !overlay && y + 1 < bottom;
+        cached_q = repeat ? q : -1;
+        uint8_t *row = overlay || repeat ? scratch : target;
         if (pad) {
             memset(row, uv ? 128 : 16, pad);
             memset(row+1920-pad, uv ? 128 : 16, pad);
@@ -267,7 +283,7 @@ static inline void v0_resample(const struct v0_filter *f, const uint8_t *src,
         v0_vertical(cache[rows[0]&3], cache[rows[1]&3], cache[rows[2]&3], cache[rows[3]&3],
                     q & 3, row+pad, f->width);
         if (row == scratch) {
-            blend(ctx, y, uv, row);
+            if (overlay) blend(ctx, y, uv, row);
             memcpy(target, row, 1920);
         }
     }
