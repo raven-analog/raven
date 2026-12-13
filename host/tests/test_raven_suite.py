@@ -100,6 +100,13 @@ def quad_lib():
         lib.quad8_stride_from_rate.restype = ctypes.c_uint
         lib.quad8_stride_from_cycles.argtypes = [ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32]
         lib.quad8_stride_from_cycles.restype = ctypes.c_uint
+        lib.quad16_iq_ring.argtypes = [
+            ctypes.POINTER(QuadState), u32p, ctypes.c_uint,
+            ctypes.POINTER(ctypes.c_uint), u32p, ctypes.c_uint, ctypes.c_uint,
+        ]
+        lib.quad16_iq_ring.restype = ctypes.c_uint64
+        lib.quad8_phase_ref.argtypes = [ctypes.c_uint32, ctypes.c_uint32]
+        lib.quad8_phase_ref.restype = ctypes.c_uint8
         yield lib
 
 
@@ -1308,3 +1315,48 @@ int main(void)
     subprocess.run([sys.executable, "-m", "ziglang", "cc", "-target", target, "-O2",
                     f"-I{ROOT / 's2'}", str(source), "-o", str(exe)], check=True)
     subprocess.run([str(exe)], check=True)
+
+
+def test_quad16_two_chain_combine_recovers_fm(quad_lib):
+    """IQ16x2 (N3): the record is two native int16 chains. The combine must recover the same
+    FM the four-lane path does, and beat a single chain on a two-chain scene."""
+    n = 16384
+    rng = np.random.default_rng(7)
+    t = np.arange(n)
+    step = 0.35 * np.sin(2 * np.pi * t / 97.0) + 0.1 * np.sin(2 * np.pi * t / 13.0)
+    phi = np.cumsum(step)
+    off = rng.uniform(-np.pi, np.pi, 2)
+    clean = np.stack([amp * np.exp(1j * (phi + off[a])) for a, amp in enumerate((900.0, 700.0))], axis=1)
+    noisy = clean + 60.0 * (rng.standard_normal((n, 2)) + 1j * rng.standard_normal((n, 2)))
+    i16 = np.clip(noisy.real, -32768, 32767).astype(np.int32)
+    q16 = np.clip(noisy.imag, -32768, 32767).astype(np.int32)
+    rec = np.empty((n, 2), dtype=np.uint32)
+    rec[:, 0] = (i16[:, 0] & 0xffff) | (q16[:, 0].astype(np.uint32) << 16)
+    rec[:, 1] = (i16[:, 1] & 0xffff) | (q16[:, 1].astype(np.uint32) << 16)
+    rec = np.ascontiguousarray(rec).reshape(-1)
+
+    st = QuadState()
+    pos = ctypes.c_uint(0)
+    iq = np.zeros(n, dtype=np.uint32)
+    quad_lib.quad16_iq_ring(ctypes.byref(st), _u32p(rec), n, ctypes.byref(pos), _u32p(iq), n, 2)
+
+    fm = np.zeros(n, dtype=np.uint8)
+    prev = 0
+    for k in range(n):
+        fm[k] = quad_lib.quad8_phase_ref(int(iq[k]), prev)
+        prev = int(iq[k])
+    fused = _fm_error(fm, step)
+
+    # one chain on its own, for scale
+    single = np.zeros(n, dtype=np.uint32)
+    single[:] = rec[0::2]
+    prev = 0
+    for k in range(n):
+        fm[k] = quad_lib.quad8_phase_ref(int(single[k]), prev)
+        prev = int(single[k])
+    alone = _fm_error(fm, step)
+
+    print(f"IQ16x2 FM error: fused {fused:.1f}, single chain {alone:.1f}")
+    assert fused < alone
+    assert fused < 150, fused
+    assert st.weights[0] and st.weights[1]

@@ -54,12 +54,13 @@ static uint32_t root(uint32_t value)
 enum { QUAD_POINTS = 32 };
 
 static uint32_t quad_weights_probes(struct quad_state *state, uint32_t probes[QUAD_POINTS][4],
-                                    uint32_t peak_input);
+                                    uint32_t peak_input, unsigned first, unsigned count);
 
-static uint32_t quad_seed(struct quad_state *state)
+/* Seed `first` when every weight is still zero (a fresh block). */
+static uint32_t quad_seed(struct quad_state *state, unsigned first)
 {
     if (!(state->weights[0] | state->weights[1] | state->weights[2] | state->weights[3]))
-        state->weights[0] = 8192;
+        state->weights[first] = 8192;
     return 0;
 }
 
@@ -76,7 +77,7 @@ uint32_t quad8_weights(struct quad_state *state, const uint32_t *rec,
 {
     enum { POINTS = QUAD_POINTS };
     if (samples < POINTS)
-        return quad_seed(state);
+        return quad_seed(state, 0u);
 
     uint32_t probes[POINTS][4];
     uint32_t peak_input = 0;
@@ -92,12 +93,12 @@ uint32_t quad8_weights(struct quad_state *state, const uint32_t *rec,
             peak_input |= (uint32_t)((i ^ (i >> 31)) | (q ^ (q >> 31)));
         }
     }
-    return quad_weights_probes(state, probes, peak_input);
+    return quad_weights_probes(state, probes, peak_input, 0u, 4u);
 }
 
 
 static uint32_t quad_weights_probes(struct quad_state *state, uint32_t probes[QUAD_POINTS][4],
-                                    uint32_t peak_input)
+                                    uint32_t peak_input, unsigned first, unsigned count)
 {
     enum { POINTS = QUAD_POINTS };
     // Normalize sparsely sampled input before estimating envelope statistics.
@@ -106,7 +107,7 @@ static uint32_t quad_weights_probes(struct quad_state *state, uint32_t probes[QU
     uint32_t power[4] = {0};
     uint32_t fourth[4] = {0};
     for (unsigned k = 0; k < POINTS; ++k) {
-        for (unsigned a = 0; a < 4; ++a) {
+        for (unsigned a = first; a < first + count; ++a) {
             uint32_t word = probes[k][a];
             int32_t i = (int32_t)((uint32_t)i_part(word) << gain_shift) >> 21;
             int32_t q = (int32_t)((uint32_t)q_part(word) << gain_shift) >> 21;
@@ -118,10 +119,10 @@ static uint32_t quad_weights_probes(struct quad_state *state, uint32_t probes[QU
         }
     }
 
-    unsigned ref = 0;
+    unsigned ref = first;
     uint32_t best = 0;
     uint32_t signal[4], reciprocal[4];
-    for (unsigned a = 0; a < 4; ++a) {
+    for (unsigned a = first; a < first + count; ++a) {
         uint32_t m2 = power[a] / POINTS;
         uint32_t m4 = fourth[a] / POINTS;
         uint32_t discriminant = 2 * m2 * m2;
@@ -137,16 +138,16 @@ static uint32_t quad_weights_probes(struct quad_state *state, uint32_t probes[QU
             ref = a;
         }
     }
-    unsigned level_ref = best ? ref : 0;
+    unsigned level_ref = best ? ref : first;
     if (!best)
-        for (unsigned a = 1; a < 4; ++a)
+        for (unsigned a = first + 1; a < first + count; ++a)
             if (power[a] > power[level_ref])
                 level_ref = a;
     unsigned level_shift = 2 * (gain_shift - 16u);
     uint32_t level = ((power[level_ref] / POINTS) << 19) >> level_shift;
 
     if (!best) {
-        quad_seed(state);
+        quad_seed(state, first);
         return level;
     }
 
@@ -154,7 +155,7 @@ static uint32_t quad_weights_probes(struct quad_state *state, uint32_t probes[QU
     int32_t im[4] = {0, 0, 0, 0};
     for (unsigned k = 0; k < POINTS; ++k) {
         uint32_t anchor = probes[k][ref];
-        for (unsigned a = 0; a < 4; ++a) {
+        for (unsigned a = first; a < first + count; ++a) {
             re[a] += dot(probes[k][a], anchor);
             im[a] += cross(probes[k][a], anchor);
         }
@@ -165,7 +166,7 @@ static uint32_t quad_weights_probes(struct quad_state *state, uint32_t probes[QU
     re[ref] = (int32_t)(signal[ref] << 14); /* POINTS(32) << 9 */
     im[ref] = 0;
     uint32_t magnitude = 0;
-    for (unsigned a = 0; a < 4; ++a) {
+    for (unsigned a = first; a < first + count; ++a) {
         uint32_t reliability = signal[a] * reciprocal[a];
         uint32_t gain = reliability < 8192 ? (reciprocal[a] * reliability) >> 13 : reciprocal[a];
         re[a] = (re[a] >> 11) * (int32_t)gain;
@@ -175,7 +176,7 @@ static uint32_t quad_weights_probes(struct quad_state *state, uint32_t probes[QU
     unsigned shrink = 21u - (unsigned)__builtin_clz(magnitude | 2048u);
     int32_t align_i = 0;
     int32_t align_q = 0;
-    for (unsigned a = 0; a < 4; ++a) {
+    for (unsigned a = first; a < first + count; ++a) {
         re[a] >>= shrink;
         im[a] >>= shrink;
         uint32_t candidate = pack(re[a], im[a]);
@@ -193,7 +194,7 @@ static uint32_t quad_weights_probes(struct quad_state *state, uint32_t probes[QU
 
     // Keep the output phase consistent as the strongest antenna changes.
     uint32_t norm = 0;
-    for (unsigned a = 0; a < 4; ++a) {
+    for (unsigned a = first; a < first + count; ++a) {
         int32_t real = re[a];
         int32_t imag = im[a];
         re[a] = (real * align_i - imag * align_q) >> 11;
@@ -205,7 +206,7 @@ static uint32_t quad_weights_probes(struct quad_state *state, uint32_t probes[QU
 
     // Truncate magnitudes before restoring sign so sum(abs(weights)) <= 8192.
     uint32_t scale = (8192u << 16) / norm;
-    for (unsigned a = 0; a < 4; ++a) {
+    for (unsigned a = first; a < first + count; ++a) {
         int32_t real = (int32_t)((abs32(re[a]) * scale) >> 16);
         int32_t imag = (int32_t)((abs32(im[a]) * scale) >> 16);
         state->weights[a] = pack(re[a] < 0 ? -real : real, im[a] < 0 ? -imag : imag);
@@ -253,6 +254,89 @@ uint64_t quad8_iq_ring(struct quad_state *state, const uint32_t *ring, unsigned 
             quad8_iq_avg(rec, out + done, count, lanes, &state->previous);
         else
             quad8_iq(rec, out + done, count, lanes, &state->previous);
+        power += (uint64_t)level * (count / 4u);
+        done += count;
+        pos += count;
+        if (pos == ring_n)
+            pos = 0;
+    }
+    *position = pos;
+    return power;
+}
+
+
+/* ---- IQ16x2 (N3): two native 16-bit lanes ---------------------------------------------
+ * The record is [I0:s16, Q0:s16, I1:s16, Q1:s16] per sample instant, which is exactly two
+ * packed I/Q words, so the estimator and the combine can run on the words the engine wrote:
+ * no byte unpacking and no bias correction (the >>4 truncation the IQ8X4 path corrects does
+ * not exist here). Weights are normalised by the same estimator, so sum|w| <= 8192 still
+ * bounds the products; >> 14 puts the result on the int16 scale quad_iq16_phase expects. */
+uint32_t quad16_weights(struct quad_state *state, const uint32_t *rec,
+                        unsigned samples, unsigned stride_words)
+{
+    enum { POINTS = QUAD_POINTS };
+    if (samples < POINTS)
+        return quad_seed(state, 0u);
+
+    uint32_t probes[POINTS][4] = {{0}};
+    uint32_t peak_input = 0;
+    unsigned interval = samples / POINTS;
+    unsigned step = interval * stride_words;
+    const uint32_t *sample = rec + (interval / 2) * stride_words;
+    for (unsigned k = 0; k < POINTS; ++k) {
+        for (unsigned a = 0; a < 2; ++a) {
+            uint32_t word = sample[k * step + a];          /* I low16, Q high16 */
+            int32_t i = (int32_t)(int16_t)word;
+            int32_t q = (int32_t)(int16_t)(word >> 16);
+            probes[k][a] = word;
+            peak_input |= (uint32_t)((i ^ (i >> 31)) | (q ^ (q >> 31)));
+        }
+    }
+    return quad_weights_probes(state, probes, peak_input, 0u, 2u);
+}
+
+void quad16_lanes(const uint32_t weights[4], uint32_t lanes[3])
+{
+    uint32_t lo = weights[0], hi = weights[1];
+    lanes[0] = (lo & 0xffffu) | (hi << 16);           /* wI0, wI1 */
+    lanes[1] = (lo >> 16) | (hi & 0xffff0000u);       /* wQ0, wQ1 */
+    lanes[2] = 0;                                     /* no byte-bias term on native int16 */
+}
+
+void quad16_iq(const uint32_t *rec, uint32_t *out, unsigned n, const uint32_t lanes[3],
+               uint32_t *previous, unsigned stride_words)
+{
+    uint32_t cur = *previous;
+    for (unsigned k = 0; k < n; ++k) {
+        uint32_t w0 = rec[k * stride_words], w1 = rec[k * stride_words + 1];
+        uint32_t i01 = (w0 & 0xffffu) | (w1 << 16);
+        uint32_t q01 = (w0 >> 16) | (w1 & 0xffff0000u);
+        int32_t re = dot(i01, lanes[0]) - dot(q01, lanes[1]);
+        int32_t im = dot(i01, lanes[1]) + dot(q01, lanes[0]);
+        re >>= 14;
+        im >>= 14;
+        if (re > 32767) re = 32767; else if (re < -32768) re = -32768;
+        if (im > 32767) im = 32767; else if (im < -32768) im = -32768;
+        cur = (uint32_t)(uint16_t)re | ((uint32_t)(uint16_t)im << 16);
+        out[k] = cur;
+    }
+    *previous = cur;
+}
+
+uint64_t quad16_iq_ring(struct quad_state *state, const uint32_t *ring, unsigned ring_n,
+                        unsigned *position, uint32_t *out, unsigned samples, unsigned stride_words)
+{
+    unsigned pos = *position;
+    uint64_t power = 0;
+    uint32_t lanes[3];
+    for (unsigned done = 0; done < samples;) {
+        unsigned count = samples - done;
+        if (count > QUAD_BLOCK) count = QUAD_BLOCK;
+        if (count > ring_n - pos) count = ring_n - pos;
+        const uint32_t *rec = ring + pos * stride_words;
+        uint32_t level = quad16_weights(state, rec, count, stride_words);
+        quad16_lanes(state->weights, lanes);
+        quad16_iq(rec, out + done, count, lanes, &state->previous, stride_words);
         power += (uint64_t)level * (count / 4u);
         done += count;
         pos += count;

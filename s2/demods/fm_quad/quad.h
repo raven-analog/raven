@@ -50,6 +50,23 @@ void quad8_iq_avg(const uint32_t *rec, uint32_t *out, unsigned n, const uint32_t
  * Carry previous across calls and reset it to zero after a discontinuity. */
 void quad_iq16_phase(const uint32_t *iq, uint8_t *fm, unsigned n, uint32_t *previous);
 unsigned quad8_stride_from_rate(uint32_t bytes, unsigned ms);
+
+/* ---- IQ16x2: the N3's two-chain record ------------------------------------------------
+ * The N3 dump engine writes 16-bit lanes whatever the chain count: with two chains the
+ * 8-byte record is [I0:s16, Q0:s16, I1:s16, Q1:s16] (little endian). The IQ8X4 kernel does
+ * not apply. These entry points take the same packed words (Im << 16 | Re) and produce the
+ * same output format, so quad_iq16_phase consumes the result unchanged.
+ *
+ * Scaling: |I|,|Q| <= 2^15 and sum|w| <= 8192 bound the products by 2^28; >> 14 puts the
+ * combined sample on the same int16 scale the IQ8X4 path produces (|x| <= 2^7, >> 6).
+ * Weights are estimated by the same envelope-moment estimator, over the two native lanes. */
+uint32_t quad16_weights(struct quad_state *state, const uint32_t *rec,
+                        unsigned samples, unsigned stride_words);
+void quad16_lanes(const uint32_t weights[4], uint32_t lanes[3]);
+uint64_t quad16_iq_ring(struct quad_state *state, const uint32_t *ring, unsigned ring_n,
+                        unsigned *position, uint32_t *out, unsigned samples, unsigned stride_words);
+void quad16_iq(const uint32_t *rec, uint32_t *out, unsigned n, const uint32_t lanes[3],
+               uint32_t *previous, unsigned stride_words);
 unsigned quad8_stride_from_cycles(uint32_t bytes, uint32_t cycles, uint32_t cpt);
 enum { QUAD_LAYOUT_RECORDS = 64 };
 int quad8_layout_matches(const uint32_t *buffer, unsigned stride_words);
