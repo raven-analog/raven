@@ -490,3 +490,71 @@ taking the stream from ~640 blocks/s with ~60 Hz 6 ms dropouts (`st_gap_overrun 
 | `pq_snr_cdb` (auto) | 4.3–4.5 dB | **9.18 dB** (`gain_db = 15`, `clicks = 1441`) |
 | 51-ch `search all` scan | locked / hung | **5.0 s** (`R5 5806 MHz -50 dBm hit=2`) |
 | Continuous soak | stalled | **>129 s** (`usb=1, link=1, 0 overruns`) |
+
+## Lessons from OpenN3Display (2026-12-14)
+
+Source: `nitinbngowda/OpenN3Display` commit `016d653` (2026-12-12), `docs/ANALOG_RESEARCH.md`
+§10-12 and `device/analog-sdr/` (the hooks and daemon there are GPL-3.0, after AnalG3N v10 and
+free-visor; the app is MIT). No code was copied: only addresses and measurements, credited here.
+Evidence level of everything in this section: **reported by another implementation**, on their
+N3 `0900` bench unit, unless a line says otherwise.
+
+### What it confirms
+
+- **Two chains.** `za530_lite` clocks only `RXDFE2`/`RXDFE3` (`0x04`/`0x08`). Four-lane
+  QuadFusion cannot work on the N3; ours fuses the two live chains (profile `lanes: 2`,
+  chains 0/1 at zero weight). Their dual-antenna MRC on the CP reaches 60 fps, like ours.
+- **The CP idle branch** (`wfi; b` at `0x70003bc6`, free CP ITCM `0x7006c000..0x7006ffff`) and
+  the **USB TX pool** symbols (`0x279df` / `0x27aaf`, `f_bulk` write `0xb138`) match our profile.
+- **The RFIC gain LUT** sits at SHARERAM `0x73002e34` (pointer `0x71273d84`): inside the
+  `fast_table_min..max` range of our profile. They write G3's RFIC shadows `0x71273e20/24`
+  nowhere on N3; neither may we.
+
+### The 6 ms seizes: a second explanation, same result
+
+They traced the ~60 Hz 6-7 ms RX cut-outs to the Eagle DSP RX-config IPC `0xc44b`, built at
+L1C2 `0x730528ba` and sent at `0x73052e1e` (`bl 0x7305bbf8`): byte `[r0+0x17] = 2` arms the
+O4 frame detector, which seizes the RX DMA 32-60 times a second next to a strong VTX. Their
+fix is a 48-byte RAM stub that zeroes that byte while analog runs. Our fix (search hold case 3
+at `0x73029de4`, above) keeps the window open at the state machine instead and measured
+1805/1805 ticks continuous, so we do **not** take the stub. If seizes come back at close
+range, the `0xc44b` byte is the next place to look.
+
+### Negative results (do not repeat on N3 `0900`)
+
+| Tried | Result |
+| --- | --- |
+| NOP the IPC call at `0x73052e1e` | periodic amplitude drop-outs, `hsync = 0 %` |
+| `l1c_bllk` seize gate `0x71042104` forced (`beq` -> `b`, G3's `0x710419e8`) | H-sync lost, snow at -43 dB |
+| Drop `0xc44b`, or send 1 in 8 | Eagle DSP asserts: it wants a monotonic SFN (`[r0+0x10]/[r0+0x12]`) |
+| Change `0xc44b` fields `+0x1a/+0x40/+0x44/+0x4c` | no effect on the seizes |
+| Branch at `0x73029e54` at boot | skips counters streaming needs |
+| Patch L1C2 `0x73029e74`/`0x73029ebc` at runtime | stale M7 I-cache across retunes: patch in the LK window only |
+
+`host/tests/test_n3_lessons.py` refuses a profile that patches any of these sites.
+
+### The quiet window
+
+They first used `0x731d8000..0x733bffff` (1.95 MiB), saw horizontal stripes at the ring's wrap
+period and found stock's live RXDFE buffer at `0x73202000..0x7323bfff`; the `0xc44b` message
+also hands stock four DMA buffers `0x7320f000 + k*0x1e000` (up to `0x73287000`). Both sit below
+our window `0x73340000..0x733bffff`. Their note that `0x73371000..` holds "live Ch0 data" was
+taken while their own 1.95 MiB ring covered that range, so it does not contradict our window
+analysis. The test checks our rings stay clear of every stock range they reported.
+
+### Stock recovery
+
+On N3 `/proc` is mounted `hidepid=2`: `pidof dji_sdrs_agent` sees nothing, `getprop
+init.svc.dji_sdrs_agent` does. Their revert (agent off, `gpio0` reset, agent on) restores O4
+in RAM, without a power cycle. `stock_recovery.h` now runs that sequence on N3 as well
+(host-tested with a mock device; not yet verified on actual Raven hardware).
+
+### Not taken, and why
+
+- **Circle-fit DC tracking**: they turned it off by default on N3 because its tight radius gate
+  mistook the carrier droop in the 27 us broad V-sync pulses (-5.5 MHz, on the 10 MHz filter
+  skirt) for a DC step and wiped the V-sync. We do not use a circle fit (`dc_slow` is a slow
+  mean); keep it that way.
+- **Pausing `dji_gfsk_agent`** during analog: they give no measured reason. Not taken.
+- **AGC hysteresis** (`2.5 s` cooldown): our loop already turns up only after a 6 dB margin,
+  never within `GAIN_HOLD` of a clip, and turns down at 4 dB.
