@@ -344,7 +344,7 @@ static pid_t start_installed_receiver(struct menu_start *start)
     }
     if (lstat(RK_ANALOG_IPC, &ipc) < 0 || !S_ISDIR(ipc.st_mode) ||
         lstat(ANALOG_CONFIG, &config) < 0 || !S_ISREG(config.st_mode) ||
-        config.st_size != sizeof SP_G3_1600_CFG) {
+        config.st_size != sizeof SP_CFG) {
         write_view_status("starting", "Loading Sparrow2 analog firmware...");
         if (sparrow_prepare_on_device(RK_ANALOG_IPC, ANALOG_CONFIG, ANALOG_LOG) < 0) {
             snprintf(receiver_error, sizeof receiver_error, "Sparrow2 load failed. %s",
@@ -359,7 +359,7 @@ static pid_t start_installed_receiver(struct menu_start *start)
         return -1;
     }
     if (lstat(ANALOG_CONFIG, &config) < 0 || !S_ISREG(config.st_mode) ||
-        config.st_uid != owner || config.st_size != sizeof SP_G3_1600_CFG) {
+        config.st_uid != owner || config.st_size != sizeof SP_CFG) {
         snprintf(receiver_error, sizeof receiver_error, "Missing or invalid Sparrow2 configuration.");
         return -1;
     }
