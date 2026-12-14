@@ -48,6 +48,10 @@ TARGETS = {
     "n3_0900": ("e3t_zv300", "01.00.0900", "29024", "n3", 2),
 }
 STANDALONE_PROFILE = "g3_1600"
+# A profile is packaged when its firmware is a confirmed port ("supported") or a bring-up the
+# owner has chosen to ship with caveats ("bringup", e.g. N3 0900: installable, boot-start off,
+# the web flasher shows a bring-up banner). "unported"/"upstream" are never packaged.
+PACKAGED_STATUS = {"supported", "bringup"}
 
 API = 28
 ALLOWED_NEEDED = {"libc.so", "libdl.so", "libm.so", "liblog.so"}
@@ -421,6 +425,14 @@ def prepare_mod(tmp: Path, profile: str) -> Path:
         dst.parent.mkdir(parents=True, exist_ok=True)
         data = src.read_bytes()
         dst.write_bytes(data if b"\0" in data[:8000] else data.replace(b"\r\n", b"\n"))
+    # The viewer and daemon compile against the target profile's generated headers, not the
+    # committed g3_1600 copies sync just laid down: regenerate them in place. For g3_1600 this
+    # is byte-for-byte the committed s2/rk_cp_gen.h and s2/rk_load_gen.h.
+    from . import profiles
+    prof = profiles.load(profile)
+    s2dst = mod_dir / "receiver" / "s2"
+    (s2dst / "rk_cp_gen.h").write_text(prof.cp_header(), newline="\n")
+    (s2dst / "rk_load_gen.h").write_text(prof.load_header(), newline="\n")
     receiver_images(mod_dir / "assets", profile)
     return mod_dir
 
@@ -454,8 +466,10 @@ def validate_viewer(viewer: bytes, profile: str) -> None:
 def build(out: Path, channel: str | None = None, log=print, *, profile=STANDALONE_PROFILE) -> Package:
     metadata = target(profile)
     fw = metadata["firmware"][0]
-    if firmware()["firmware"].get(fw, {}).get("status") != "supported":
-        raise BuildError(f"{profile} has no supported standalone runtime. Use check-profile instead.")
+    fw_status = firmware()["firmware"].get(fw, {}).get("status")
+    if fw_status not in PACKAGED_STATUS:
+        raise BuildError(f"{profile} firmware status {fw_status!r} is not packaged "
+                         f"({', '.join(sorted(PACKAGED_STATUS))}). Use check-profile instead.")
     if not gen(check=True):
         raise BuildError(f"{HEADER.relative_to(REPO)} is out of date: run `python -m raven_analog.standalone gen`")
     tc = Toolchain.find()
@@ -465,9 +479,11 @@ def build(out: Path, channel: str | None = None, log=print, *, profile=STANDALON
     if not re.fullmatch(r"[A-Za-z0-9._-]{1,40}", version):
         raise BuildError(f"mod version {version!r} is not a valid index token")
     git = _git("rev-parse", "--short=7", "HEAD") or "nogit"
-    assets = {a for a in manifest["assets"] if a.endswith(".bin")}
-    if assets != {f"assets/{name}" for name in image_names(profile)}:
-        raise BuildError(f"manifest assets mismatch for {profile}")
+    # One shell builds either goggles: drop whatever .bin the mod shell lists (its tryout default
+    # is g3_1600) and package the two receiver images for the target profile instead.
+    manifest["assets"] = [a for a in manifest.get("assets", []) if not a.endswith(".bin")]
+    manifest["assets"] += [f"assets/{name}" for name in image_names(profile)]
+    manifest["firmware"] = metadata["firmware"]
     work = out / f"standalone-build-{profile}"
     shutil.rmtree(work, ignore_errors=True)
     stage = work / "files"
@@ -553,6 +569,7 @@ def build(out: Path, channel: str | None = None, log=print, *, profile=STANDALON
         "mod_version": version,
         "core": f"raven-runtime {version}",
         **metadata,
+        "status": fw_status,
         "version_dir": f"v{version}-{vid}",
         "standalone": {"size": len(zbytes), "sha256": zsha},
     }

@@ -849,6 +849,25 @@ def test_g3_cp_header_matches_frozen_constants():
         assert m[k] == v, (k, hex(m[k]), hex(v))
     assert (ROOT / "s2" / "rk_cp_gen.h").read_text(encoding="utf-8") == p.cp_header()
     assert (ROOT / "s2" / "rk_cp_fusion.ld").read_text(encoding="utf-8") == p.cp_linker_script()
+    # the on-device loader header, too: s2/rk_load_gen.h is the g3_1600 default
+    assert (ROOT / "s2" / "rk_load_gen.h").read_text(encoding="utf-8") == p.load_header()
+
+
+def test_load_header_is_profile_data_only():
+    """The on-device loader header is built from the profile JSON: the G3 CMD_SET_CFG blob equals
+    cfg_blob(), the image names name the profile, and the N3 header differs from the G3 one."""
+    sys.path.insert(0, str(ROOT / "host"))
+    from raven_analog import profiles
+
+    g3 = profiles.load("g3_1600")
+    h = g3.load_header()
+    assert '"rk_s2_hook_g3_1600_fm_quad.bin"' in h and '"rk_cp_fusion_g3_1600.bin"' in h
+    # the generated CFG bytes are exactly the CMD_SET_CFG blob
+    cfg = ", ".join(f"0x{b:02x}" for b in g3.cfg_blob())
+    assert "{ %s }" % cfg in h
+    n3 = profiles.load("n3_0900").load_header()
+    assert "n3_0900" in n3 and n3 != h
+    assert "0x00000890u" in n3 and "0x00000898u" in h   # the N3 and G3 do_system_init slots differ
 
 
 def test_cp_fusion_builds_for_each_profile(tmp_path):

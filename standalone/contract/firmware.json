@@ -1,5 +1,5 @@
 {
-  "$comment": "Firmware Raven's standalone runtime knows (from tinkerglass' contract/firmware.json at 8c953eb). The web flasher ships one installable package per supported firmware: G3 01.00.1600 (ported) and N3 01.00.0900 (bring-up).",
+  "$comment": "Firmware Raven's standalone runtime knows (from tinkerglass' contract/firmware.json at 8c953eb). The web flasher ships one installable package per packaged firmware: G3 01.00.1600 (ported) and N3 01.00.0900 (bring-up: installable with caveats, boot-start off). Only a `supported` or `bringup` firmware is packaged.",
   "latest": "01.00.1600",
   "$comment_selinux": "Physical addresses of the kernel's selinux_state, all tried on any firmware: the enforce byte (address + selinux_enforce_offset) is written only where the 32-bit word is one of selinux_signature (initialized, enforcing or permissive), so a wrong address writes nothing and one found on a new kernel is simply added.",
   "selinux_state": [
@@ -19,7 +19,7 @@
       "boot_start_note": "init never reads an rc from writable storage, but upgrade_test's saved-command hook runs a fixed line from /cache/upgrade_test on every normal boot; that line sets ctl.loadrc, which makes init parse /vendor/raven/boot.rc. Boot start stays off until `tgd arm`."
     },
     "01.00.0900": {
-      "$comment": "N3 (e3t_zv300, build 29024; the stock N3 reports no ro.dji.build.version, so `build` carries the incremental). status `bringup`, not `supported`: the receiver is bringing up on the bench (s2/profiles/n3_0900.json) but the on-goggles loader (tinkerglass/twotoz_analog/sparrow_load.h: the CMD_SET_CFG blob, band-4 and LK register writes, image names) is still G3-only, so no installable standalone package is built yet. Needs the loader ported to N3 from the profile, then hardware verification. check-profile still builds the N3 receiver images for a diagnostic.",
+      "$comment": "N3 (e3t_zv300, build 29024; the stock N3 reports no ro.dji.build.version, so `build` carries the incremental). status `bringup`, not `supported`: the receiver and the on-goggles loader are now both profile-driven (sparrow_load.h takes the CMD_SET_CFG blob, band-4/LK register writes and image names from the generated rk_load_gen.h, all from s2/profiles/n3_0900.json), so an installable standalone package is built and the web flasher offers it with a bring-up banner and boot-start off. `bringup` not `supported` because no analog picture has been confirmed on an N3 yet: the package is built and source-code verified from the live RAM bring-up addresses, but the full on-goggles install path (LK bringup, SELinux permissive at the N3 kernel address) is not hardware-verified. Promote to `supported` once a picture is confirmed on an N3.",
       "status": "bringup",
       "build": "29024",
       "boot_start": false,

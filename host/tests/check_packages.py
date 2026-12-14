@@ -2,9 +2,9 @@
 """CI integration check. Run with the Android NDK and the receiver toolchain.
 
 Builds the receiver for both release profiles (G3 01.00.1600 and N3 01.00.0900) and checks their
-images are distinct. Only a profile whose firmware is `supported` in contract/firmware.json is
-packaged into an installable standalone zip; N3 0900 is `bringup` (its on-goggles loader is not
-ported yet), so only its receiver images are built, for a diagnostic."""
+images are distinct, then packages every profile whose firmware is packaged (`supported` or
+`bringup`) in contract/firmware.json into an installable standalone zip. Both the G3 (ported) and
+the N3 (bring-up, boot-start off) package build here."""
 import hashlib
 import json
 import sys
@@ -48,11 +48,11 @@ def main(out: Path) -> None:
     hashes = [img["sha256"] for imgs in images.values() for img in imgs.values()]
     assert len(set(hashes)) == len(hashes) == 2 * len(PROFILES)
 
-    # package only the profiles whose firmware is supported; build after the isolated checks so the
-    # shipped bytes are compared to a separate, independent build of the same receiver
+    # package every profile whose firmware is packaged (supported or bring-up); build after the
+    # isolated checks so the shipped bytes are compared to a separate, independent build
     fw = sa.firmware()["firmware"]
-    packaged = [p for p in PROFILES if fw.get(sa.target(p)["firmware"][0], {}).get("status") == "supported"]
-    assert "g3_1600" in packaged
+    packaged = [p for p in PROFILES if fw.get(sa.target(p)["firmware"][0], {}).get("status") in sa.PACKAGED_STATUS]
+    assert "g3_1600" in packaged and "n3_0900" in packaged
     for profile in packaged:
         verify_package(out, profile, images[profile])
 

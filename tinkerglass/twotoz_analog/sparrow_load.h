@@ -1,8 +1,10 @@
 /*
- * sparrow_load.h — On-device Sparrow2 coprocessor hook loader for DJI Goggles 3
- * (fw 01.00.1600, build 38460). Prepares /dev/raven-analog/l1c.cfg, band4, and
- * loads ../assets/rk_s2_hook_g3_1600_fm_quad.bin into Sparrow2 RAM without
- * requiring a PC or ADB bringup.
+ * sparrow_load.h — On-device Sparrow2 coprocessor hook loader. Prepares
+ * /dev/raven-analog/l1c.cfg, band4, and loads the profile's hook image
+ * (RK_LOAD_HOOK_IMAGE) into Sparrow2 RAM without requiring a PC or ADB bringup.
+ * Every firmware-specific value (image names, CMD_SET_CFG blob, band-4 patch, LK
+ * tbb bytes, do_system_init slot) comes from the generated rk_load_gen.h, built
+ * for the target profile (g3_1600 / n3_0900) by raven_analog.profiles.
  *
  * Bootloader sequence adapted from Tinkerglass mods/analog/view/load.c
  * (AGPL-3.0-or-later) and OpenDJI sdr/s2_ap_bringup.py (MIT).
@@ -29,6 +31,7 @@
 #include <unistd.h>
 #include <stddef.h>
 #include "rk_cp_fusion.h"
+#include <rk_load_gen.h>
 
 #define SP_AGENT      "dji.sdrs_agent_service"
 #define SP_AGENT_SVC  "init.svc.dji_sdrs_agent"
@@ -44,18 +47,13 @@
 #define SP_HOOK_AT    0x51000u
 #define SP_HOOK_MAX   0x6000u
 #define SP_HOOK_MIN   1024u
-#define SP_START_SLOT 0x898u
-#define SP_START_WORD 0x0000a625u
+#define SP_START_SLOT RK_LOAD_OMC_SLOT
+#define SP_START_WORD RK_LOAD_OMC_WORD
 #define SP_DOWNLOAD   0x61128000u
-#define SP_LK_AP      0x6110bcc9u
+#define SP_LK_AP      RK_LOAD_LK_AP
 
-/* 60-byte g3_1600 CMD_SET_CFG blob (matches s2/profiles/g3_1600.json) */
-static const uint8_t SP_G3_1600_CFG[60] = {
-    0x52,0x4b,0x43,0x46,0x02,0x00,0x00,0x00,0x80,0x27,0x20,0x71,0x34,0x36,0x20,0x71,
-    0x7c,0x8f,0x24,0x71,0xb0,0x6a,0x28,0x71,0xb8,0x6a,0x28,0x71,0xbc,0x6a,0x28,0x71,
-    0xc4,0x6a,0x28,0x71,0xc8,0x6a,0x28,0x71,0x00,0x0a,0x04,0x00,0x01,0x00,0x56,0x08,
-    0x05,0x00,0x00,0x00,0x00,0x0a,0x04,0x00,0x56,0x08,0x05,0x00
-};
+/* The profile's CMD_SET_CFG blob (generated from s2/profiles/<id>.json, see rk_load_gen.h). */
+static const uint8_t SP_CFG[] = RK_LOAD_CFG;
 
 static const struct { const char *part, *file; } SP_STAGE[] = {
     { "modem-pub_key",         SP_FW   "bootarea.img" },
@@ -72,20 +70,9 @@ static const struct { const char *part, *file; } SP_STAGE[] = {
     { "modem-sparrow-ap",      SP_FW   "ap.img" },
 };
 
-static const uint32_t SP_LK_DATA[] = {
-    0x6110bcca, 0x6110bccb, 0x6110bccc, 0x6110bccd, 0x6110bcce, 0x6110bcd0, 0x6110bcd1
-};
+static const uint32_t SP_LK_DATA[] = RK_LOAD_LK_BOOT;
 
-static const struct { uint32_t addr, stock, ours; } SP_BAND4[] = {
-    { 0x71047078, 0x09ea08ec, 0x00000000 },
-    { 0x71047084, 0x0a8009eb, 0x0adf08ec },
-    { 0x71047088, 0x00575d3c, 0x00537924 },
-    { 0x71047090, 0x0ab30a81, 0x00000000 },
-    { 0x710493f4, 0x08ec0888, 0x00000888 },
-    { 0x710493f8, 0x0a8109eb, 0x000008ec },
-    { 0x71049408, 0x009600ff, 0x01f40000 },
-    { 0x7104940c, 0x02270032, 0x02270000 },
-};
+static const struct { uint32_t addr, stock, ours; } SP_BAND4[] = RK_LOAD_BAND4;
 #define SP_BAND4_N (sizeof SP_BAND4 / sizeof *SP_BAND4)
 
 static char sp_error[128];
@@ -339,7 +326,7 @@ static int sp_write_ipc_file(const char *path, const void *buf, size_t len)
     return rc;
 }
 
-/* Prepare /dev/raven-analog and load rk_s2_hook_g3_1600_fm_quad.bin into Sparrow2 RAM.
+/* Prepare /dev/raven-analog and load the profile's hook (RK_LOAD_HOOK_IMAGE) into Sparrow2 RAM.
  * Returns 0 on success, -1 on failure (reason logged to /dev/raven-analog/rk_analogd.log). */
 static int sparrow_prepare_on_device(const char *ipc_dir, const char *cfg_path, const char *log_path)
 {
@@ -363,7 +350,7 @@ static int sparrow_prepare_on_device(const char *ipc_dir, const char *cfg_path, 
         return -1;
     }
     hook_path[n] = 0;
-    /* .../mods/twotoz_analog/bin/analog_view -> .../assets/rk_s2_hook_g3_1600_fm_quad.bin (an asset under tinkerglass) */
+    /* .../mods/twotoz_analog/bin/analog_view -> .../assets/<RK_LOAD_HOOK_IMAGE> (an asset under tinkerglass) */
     char *bin_slash = strrchr(hook_path, '/');
     if (bin_slash) *bin_slash = 0;
     char *mod_slash = strrchr(hook_path, '/');
@@ -372,7 +359,7 @@ static int sparrow_prepare_on_device(const char *ipc_dir, const char *cfg_path, 
         return -1;
     }
     snprintf(mod_slash, sizeof hook_path - (size_t)(mod_slash - hook_path),
-             "/assets/rk_s2_hook_g3_1600_fm_quad.bin");
+             "/assets/" RK_LOAD_HOOK_IMAGE);
 
     size_t hook_n = 0;
     uint8_t *hook = sp_slurp(logf, hook_path, SP_HOOK_MAX, &hook_n);
@@ -409,7 +396,7 @@ static int sparrow_prepare_on_device(const char *ipc_dir, const char *cfg_path, 
     if (rc < 0) { sp_log(logf, "no LK console prompt"); goto out; }
     rc = -1;
 
-    if (sp_console(logf, tty, o, sizeof o, "mb 0x%x 0x57", SP_LK_AP) < 0) goto out;
+    if (sp_console(logf, tty, o, sizeof o, "mb 0x%x 0x%02x", SP_LK_AP, (unsigned)RK_LOAD_LK_AP_VAL) < 0) goto out;
     for (size_t i = 0; i < sizeof SP_STAGE / sizeof *SP_STAGE; i++) {
         if (sp_fb_file(logf, fd, SP_STAGE[i].part, SP_STAGE[i].file) < 0) goto out;
     }
@@ -449,7 +436,7 @@ static int sparrow_prepare_on_device(const char *ipc_dir, const char *cfg_path, 
         sp_log(logf, "CP image skipped (rk_no_cp)");
     } else {
         char cp_path[512];
-        snprintf(cp_path, sizeof cp_path, "%.*s/assets/rk_cp_fusion_g3_1600.bin",
+        snprintf(cp_path, sizeof cp_path, "%.*s/assets/" RK_LOAD_CP_IMAGE,
                  (int)(mod_slash - hook_path), hook_path);
         size_t cp_n = 0;
         uint8_t *cp = sp_slurp(logf, cp_path, 0x1b00u, &cp_n);
@@ -509,7 +496,7 @@ static int sparrow_prepare_on_device(const char *ipc_dir, const char *cfg_path, 
         goto out;
     }
     for (size_t i = 0; i < sizeof SP_LK_DATA / sizeof *SP_LK_DATA; i++) {
-        if (sp_console(logf, tty, o, sizeof o, "mb 0x%x 0x06", SP_LK_DATA[i]) < 0) goto out;
+        if (sp_console(logf, tty, o, sizeof o, "mb 0x%x 0x%02x", SP_LK_DATA[i], (unsigned)RK_LOAD_LK_BOOT_VAL) < 0) goto out;
     }
     if (sp_fb_file(logf, fd, "modem-sparrow-dsp", SP_FW "dsp.img") < 0) goto out;
 
@@ -527,7 +514,7 @@ static int sparrow_prepare_on_device(const char *ipc_dir, const char *cfg_path, 
     {
         char band4_path[256];
         snprintf(band4_path, sizeof band4_path, "%s/band4", ipc_dir);
-        if (sp_write_ipc_file(cfg_path, SP_G3_1600_CFG, sizeof SP_G3_1600_CFG) < 0 ||
+        if (sp_write_ipc_file(cfg_path, SP_CFG, sizeof SP_CFG) < 0 ||
             sp_write_ipc_file(band4_path, "expanded\n", 9) < 0) {
             sp_log(logf, "cannot write %s or band4", cfg_path);
             goto out;
