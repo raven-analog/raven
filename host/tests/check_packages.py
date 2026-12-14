@@ -32,8 +32,14 @@ def verify_package(out: Path, profile: str, images: dict) -> None:
         for path in binaries:
             assert hashlib.sha256(archive.read(path)).hexdigest() == images[Path(path).name]["sha256"]
         viewer = archive.read(f"{root}/bin/analog_view")
-        assert b"/dev/raven-analog" in viewer
-        assert b"/data/raven/run/raven-analog" not in viewer
+        # The N3 bins are built with -DRK_N3, so their receiver IPC is the writable /data run root
+        # (the flasher's RAM-daemon route runs from /data); the G3 keeps the historical /dev path.
+        if profile == "n3_0900":
+            assert b"/data/raven/run/raven-analog" in viewer
+            assert b"/dev/raven-analog" not in viewer
+        else:
+            assert b"/dev/raven-analog" in viewer
+            assert b"/data/raven/run/raven-analog" not in viewer
 
 
 def main(out: Path) -> None:
