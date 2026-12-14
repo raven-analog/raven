@@ -53,18 +53,23 @@ python -m raven_analog.standalone build     # needs the Android NDK and `pip ins
 ```
 
 Two profiles: `g3_1600` (G3 01.00.1600, the default) and `n3_0900` (N3 01.00.0900, its
-only firmware). Pass `--profile`. Only a profile whose firmware is `supported` in
+only firmware). Pass `--profile`. A profile whose firmware is `supported` or `bringup` in
 `contract/firmware.json` is packaged into an installable standalone zip. **G3 is
-`supported`; N3 0900 is `bringup`**, so `build --profile n3_0900` is refused for now: the
-on-goggles loader (`tinkerglass/twotoz_analog/sparrow_load.h` — the `CMD_SET_CFG` blob,
-band-4 and LK register writes, and image names) is still G3-only and must be ported to N3
-from the profile, then verified on hardware, before the N3 package ships. When it does,
-boot start stays unavailable on N3 (the G3 boot hook is unverified there) — a RAM trial or
-a non-persistent install only — and SELinux-permissive is unverified on the N3 kernel (a
-graceful failure, never a brick). Until then, `check-profile --profile n3_0900` builds the
-N3 receiver offline and writes a diagnostic report (image sizes and hashes) to
-`build/checks/`, without packaging. The N3 bench UI uses `-DRK_N3` for its run directory
-and longer menu timeouts.
+`supported`; N3 0900 is `bringup`**: both build, with the receiver and the on-goggles loader
+(`tinkerglass/twotoz_analog/sparrow_load.h`) both driven from the profile. The two packages
+install by different routes, because the N3's SELinux policy is far stricter (see
+`docs/N3-PORT.md`):
+
+- **G3** installs a version tree under `/vendor/raven` (`tgd commit`), with boot start.
+- **N3** cannot: `/vendor` is not writable for any reachable domain, the staged `tgd` is not
+  executable, and there is no runtime SELinux-permissive toggle. So the N3 package installs
+  **nothing in `/vendor`** — the flasher runs it as a non-persistent RAM-daemon trial from
+  `/data` instead (the `ram` block in the release entry, `ram_descriptor` in
+  `host/raven_analog/standalone.py`): it launches `analog_view` straight from `/data` under the
+  root ADB shell, which loads the hook, starts `rk_analogd` and draws `VIDEO0`. No `/vendor`
+  write, no SELinux toggle, nothing to brick; a power cycle returns the goggles to stock. Boot
+  start is unavailable. The N3 bins are built with `-DRK_N3` so their IPC is the writable
+  `/data/raven/run` root (`/dev/raven-analog` is read-only there).
 
 Standalone output in `build/`, per profile `<p>` (`g3_1600` or `n3_0900`):
 
@@ -76,6 +81,8 @@ CI builds both on every push (artifact `raven-standalone`); `.github/workflows/r
 attaches them to a published GitHub release, which is where the flasher finds them.
 
 ## Install, as the flasher does it
+
+### G3 (version tree in `/vendor/raven`)
 
 1. ADB on (DUML enable), SELinux permissive (fw 01.00.1600's known addresses).
 2. Checks: firmware 01.00.1600, no tinkerglass (`/vendor/tinkerglass`) or natartos
@@ -91,3 +98,19 @@ Uninstall: `/vendor/raven/current/bin/tgd uninstall` (`--purge` also removes cha
 
 Recovery is tinkerglass': hold BACK while powering on (one stock boot), two starts that never get
 healthy pause boot start, and a firmware update stops it.
+
+### N3 (RAM-daemon trial from `/data`, no `/vendor`)
+
+Everything runs under the root ADB shell (`u:r:su:s0`); SELinux is never toggled.
+
+1. ADB on, check the firmware (01.00.0900) and that no RAM trial of ours is already running.
+2. Stage the `ram` block's `push` paths from the package (`mods/twotoz_analog/`, `lib/ui/`) onto
+   `/data/raven/ram`; `mkdir -p /data/raven/run`.
+3. `chmod 755` the staged `analog_view` and `rk_analogd`; launch
+   `TG_UI_FONTS=/data/raven/ram/lib/ui setsid /data/raven/ram/mods/twotoz_analog/bin/analog_view …`
+   detached. It loads the hook, starts `rk_analogd` and draws `VIDEO0`; its own 5D UI drives
+   scan/channel.
+4. Watch the receiver come up through its IPC (`/data/raven/run/raven-analog/analog.status`).
+
+Uninstall / leave RAM: `analog_view stop` (stock digital restored), kill the processes, then
+`rm -rf /data/raven`. A power cycle alone also returns the goggles to fully stock.

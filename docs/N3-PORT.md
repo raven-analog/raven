@@ -410,26 +410,55 @@ one. `rk_analogd --ipc` accepts any absolute directory (the tmpfs requirement is
 bringup therefore only needs the N3 `l1c.cfg` (and `band4`) pre-placed; the view launches
 the daemon against the already-running hook.
 
-### Standalone runtime / VIDEO0 on N3 — install is blocked by SELinux (2026-12-13)
+### Standalone runtime / VIDEO0 on N3 — the /vendor install is blocked by SELinux (2026-12-13)
 
 The standalone package now builds (with NDK r27c: `raven-0.1.01-*-standalone.zip`, 875 KB,
 `tgd` + `loader.so` + `core.display/menu/background` + the mod + `rk_analogd`). The
 `rk_analogd` unit in `mod.json` needed `receiver/s2` on the include path.
 
-Installing it on the N3 0900 from the bench does **not** work as the G3 flasher does it:
+Installing it on the N3 0900 the way the G3 flasher does — a version tree under `/vendor/raven`,
+`tgd commit`, SELinux made permissive first — does **not** work:
 
 - `/vendor` is `ro`; a `mount -o remount,rw /vendor` succeeds from the `dji_services`
   context (the `dji_blackbox` RCE), but `mkdir /vendor/raven` is then denied by SELinux
-  (`vendor_file` is not writable for that domain);
+  (`vendor_file` is not writable for that domain), and `u:r:su:s0` (the root ADB shell) is
+  denied the `vendor_file` write as well (and `lsetxattr security.selinux`);
 - `tgd` in `/data/raven/stage/files/bin` is not executable by `dji_services`
-  (`shell_data_file` → `execute_no_trans` denied);
-- SELinux is **Enforcing** and `setenforce 0` is denied even as `dji_services`; the G3
-  flasher's "SELinux permissive (fw 1600 known addresses)" step has no N3 0900 equivalent
-  here.
+  (`shell_data_file` → `execute_no_trans` denied), and `su:s0` is denied `execute_no_trans`
+  on anything in `/vendor`, so even a committed `tgd`/`tgd status` could not be run there;
+- SELinux is **Enforcing** and `setenforce 0` is denied even as `dji_services`; the N3 0900
+  kernel also returns `EPERM` on every System-RAM `/dev/mem` access from every domain, so the
+  G3 flasher's signature-guarded devmem "permissive" step (`standalone/runtime/tgd/selinux.c`,
+  fw 1600 known addresses) has no N3 0900 equivalent. There is no runtime permissive toggle.
 
-So the standalone/VIDEO0 path is not yet testable on this unit; the PC-bringup daemon path
-(`rk_analogd --ipc /data/local/tmp/raven-analog`) is, and it produced the picture above.
-`/vendor` was remounted back to `ro` after the attempt.
+Confirmed live on an N3 0900 by an independent audit of the flasher (`raven-webflasher` PRs
+#20–#29), which reached the same three walls.
+
+#### The N3 route: a non-persistent RAM-daemon trial, no /vendor, no SELinux toggle (2026-12-14)
+
+So on the N3 the flasher does **not** install the `dji_glasses` UI mod at all — that half needs
+its `loader.so`/`core.*.so` where `dji_services` can `dlopen` them, i.e. flat files in `/vendor`,
+the one thing the policy allows there. Instead it runs the receiver exactly as the proven bench
+bringup does, but driven over ADB from the browser:
+
+- stage the receiver bins and the UI fonts from the package onto a `/data` root the flasher owns
+  (`/data/raven/ram`, fonts via `TG_UI_FONTS`), under the root ADB shell (`u:r:su:s0`);
+- launch `mods/twotoz_analog/bin/analog_view` from there. It loads the Sparrow2 hook on-device
+  (`sparrow_load.h`), starts `rk_analogd` next to it and draws native `VIDEO0` itself; its own 5D
+  UI drives scan/channel (no DJI Select-Aircraft entry on the N3). The daemon, hook image and
+  logo resolve relative to `/proc/self/exe`, so the tree runs from `/data` with no `/vendor`
+  reference;
+- the receiver IPC is the writable `/data/raven/run/raven-analog` — the N3 package is built with
+  `-DRK_N3` (`analog_conf.h`), because `/dev/raven-analog` is a read-only devtmpfs on the N3;
+- teardown needs no SELinux toggle: `analog_view stop` (stock digital restored), kill the
+  processes, `rm -rf /data/raven`.
+
+The release entry for an N3 profile carries this as a `ram` block (`ram_descriptor` in
+`host/raven_analog/standalone.py`). Nothing is written to `/vendor` and SELinux is never toggled,
+so there is no brick path; after a power cycle the goggles are fully stock. Evidence level: the
+daemon + `analog_view` on native `VIDEO0` is **verified on N3 hardware** (PC-assisted bench,
+`rk_analogd --ipc /data/local/tmp/raven-analog`); the flasher-driven launch and staging are
+**host-tested**, not yet verified end to end on hardware.
 
 ## Zero-overrun continuous streaming, dual-site search hold & cal alignment (2026-12-13)
 

@@ -185,6 +185,34 @@ def preload_path(mod_id: str) -> str:
     return f"core/{dir_name(mod_id)}.so" if mod_id.startswith("core.") else f"mods/{mod_id}/{mod_id}.so"
 
 
+def ram_descriptor(d: dict, root: str) -> dict:
+    """How the web flasher runs the N3 package as a non-persistent RAM-daemon trial.
+
+    The N3's Enforcing policy denies the /vendor install the G3 flasher does (no mkdir in
+    /vendor/raven, dji_services cannot exec the staged tgd, and setenforce/devmem are both denied),
+    so the flasher never writes /vendor and never toggles SELinux on the N3. It stages the receiver
+    bins and the UI fonts from the package onto a /data root it owns and launches analog_view from
+    there under the root ADB shell (u:r:su:s0): analog_view loads the Sparrow2 hook on-device,
+    starts rk_analogd next to it and draws native VIDEO0 itself. The daemon, hook image and logo
+    resolve relative to the launched binary (/proc/self/exe), and the fonts through TG_UI_FONTS, so
+    the whole tree runs from `root` with no reference to /vendor. Teardown needs no SELinux toggle:
+    stop analog_view, kill the processes and remove `data_root`.
+
+    All paths are relative to `root` except run_root/ipc/data_root, which are absolute (the N3 bins
+    are built with -DRK_N3, so their IPC is the writable /data run root, not /dev/raven-analog)."""
+    return {
+        "root": "/data/raven/ram",
+        "data_root": d["paths"]["data_root"],
+        "run_root": d["paths"]["run"],
+        "ipc": f'{d["paths"]["run"]}/raven-analog',
+        "push": [f"{root}/", f'{d["files"]["ui_fonts"]}/'],
+        "entry": f"{root}/bin/analog_view",
+        "daemon": f"{root}/bin/rk_analogd",
+        "fonts": d["files"]["ui_fonts"],
+        "args": [],
+    }
+
+
 def menu_text(manifests: list[dict]) -> str:
     """The launch table core.menu reads: id, priority, label, subtitle, icon, run, args. Raven's
     launch-only core.menu shows none of these in DJI's menus; the ANALOG entry starts them."""
@@ -518,12 +546,17 @@ def build(out: Path, channel: str | None = None, log=print, *, profile=STANDALON
     mod_dir = prepare_mod(work / "mod", profile)
     root = mod_root(MOD)
     pre = manifest["build"]["preload"]
+    # The N3 receiver bins put their IPC on the writable /data/raven/run root (analog_conf.h);
+    # without -DRK_N3 they fall back to /dev/raven-analog, which is a read-only devtmpfs on the N3.
+    # The flasher's N3 RAM-daemon route launches analog_view straight from /data, so this path has
+    # to resolve to the data run root there.
+    model_cflags = ["-DRK_N3"] if metadata["model"] == "N3" else []
     b.compile("lib", preload_path(MOD), _glob(mod_dir, pre["src"]),
-              cflags=[*pre.get("cflags", []), *[x for i in pre.get("include", []) for x in ("-I", mod_dir / i)]],
+              cflags=[*pre.get("cflags", []), *model_cflags, *[x for i in pre.get("include", []) for x in ("-I", mod_dir / i)]],
               libs=["dl", *pre.get("libs", [])])
     for name, unit in manifest["build"]["bins"].items():
         srcs = _glob(mod_dir, unit["src"])
-        cflags = [*unit.get("cflags", []), *[x for i in unit.get("include", []) for x in ("-I", mod_dir / i)]]
+        cflags = [*unit.get("cflags", []), *model_cflags, *[x for i in unit.get("include", []) for x in ("-I", mod_dir / i)]]
         libs = list(unit.get("libs", []))
         if "ui" in unit.get("use", []):
             srcs += [ui / "ui.c", ui / "draw.c", common / "tgc.c"]
@@ -573,6 +606,8 @@ def build(out: Path, channel: str | None = None, log=print, *, profile=STANDALON
         "version_dir": f"v{version}-{vid}",
         "standalone": {"size": len(zbytes), "sha256": zsha},
     }
+    if metadata["model"] == "N3":
+        entry["ram"] = ram_descriptor(d, root)
     epath = out / f"{pid}.json"
     epath.write_text(json.dumps(entry, indent=2) + "\n", encoding="utf-8")
     shutil.rmtree(work, ignore_errors=True)

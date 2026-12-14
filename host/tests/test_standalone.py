@@ -174,6 +174,27 @@ def test_release_profiles_are_distinct(tmp_path):
     assert not list(tmp_path.iterdir())
 
 
+def test_n3_ram_descriptor_runs_from_data_without_vendor():
+    """The N3 release entry's RAM-daemon descriptor keeps the whole trial on /data: nothing it
+    names touches /vendor, the launched binary and daemon sit in the mod's bin dir, and the IPC and
+    run roots are the writable /data run root the N3 bins are built for (-DRK_N3)."""
+    d = sa.device()
+    root = sa.mod_root(sa.MOD)
+    ram = sa.ram_descriptor(d, root)
+    assert ram["entry"] == f"{root}/bin/analog_view"
+    assert ram["daemon"] == f"{root}/bin/rk_analogd"
+    assert ram["fonts"] == d["files"]["ui_fonts"]
+    assert ram["run_root"] == d["paths"]["run"] and ram["run_root"].startswith("/data/raven")
+    assert ram["ipc"].startswith(ram["run_root"] + "/")
+    assert ram["data_root"] == d["paths"]["data_root"]
+    assert ram["root"].startswith("/data/") and ram["data_root"].startswith("/data/")
+    # every file prefix the flasher uploads is inside the package tree, none under /vendor
+    assert ram["push"] and all(not p.startswith("/") for p in ram["push"])
+    assert f"{root}/" in ram["push"]
+    for v in (ram["entry"], ram["daemon"], ram["fonts"], *ram["push"]):
+        assert "/vendor" not in v
+
+
 def test_wrong_profile_data_is_rejected(monkeypatch):
     from raven_analog import profiles
     n3 = profiles.load("n3_0900")
