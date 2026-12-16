@@ -75,7 +75,7 @@ struct rk_beam_ring {
     uint32_t reader_slot;           /* 1-based NV12 slot pinned by beam consumer (0 = none) */
     uint32_t slot_gen[RK_BEAM_CANVAS_SLOTS]; /* bumped whenever daemon reserves a slot */
     uint32_t shown, misses, reset;
-    uint32_t late_stripes, panel_syncs, panel_hz_milli;
+    uint32_t late_stripes, incomplete_fields, panel_syncs, panel_hz_milli;
     int32_t  lead_us;
     uint32_t field_ns, warm_ppm_x100;
     int32_t  skew_ppm_x100;
@@ -169,6 +169,13 @@ static inline int rk_beam_can_write_lead(const struct rk_beam_clock *clock, uint
     uint64_t deadline = rk_beam_row_time(clock, edge, first);
     return now >= previous_end + RK_BEAM_AFTER_US &&
            now + min_lead_us <= deadline;
+}
+
+static inline uint32_t rk_beam_required_lead_us(uint32_t measured_cost_us)
+{
+    uint32_t cost = measured_cost_us > 1200u ? 1200u : measured_cost_us;
+    uint32_t need = RK_BEAM_POST_FLUSH_LEAD_US + cost + 100u;
+    return need > RK_BEAM_ACTIVE_LEAD_US ? need : RK_BEAM_ACTIVE_LEAD_US;
 }
 
 static inline int rk_beam_can_write(const struct rk_beam_clock *clock, uint64_t edge,
