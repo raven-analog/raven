@@ -13,6 +13,7 @@
 #ifndef RK_JIT_H
 #define RK_JIT_H
 
+#include <stddef.h>
 #include <stdint.h>
 #include "rk_beam.h"
 
