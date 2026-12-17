@@ -13,14 +13,15 @@
 #include <stdint.h>
 
 enum {
-    RK_SD_MODE_BASELINE = 0,   /* Exact quad_iq16_phase reference */
-    RK_SD_MODE_NL_TRACK = 1,   /* Causal piecewise-linear phase-error limiter */
-    RK_SD_MODE_CLICK    = 2,   /* Upstream phase-domain FM click suppressor */
-    RK_SD_MODE_CONF     = 3,   /* Confidence-aware weak-signal phase tracker (clz-based) */
-    RK_SD_MODE_COMBINED = 4,   /* Combined confidence + nonlinear + click protection */
-    RK_SD_MODE_PAIR_IMP = 5,   /* Causal paired opposite-sign phase-impulse repair */
-    RK_SD_MODE_SMART    = 6,   /* Conf-gated 3-tap IQ smoother + pair impulse + combined */
-    RK_SD_MODE_CHAN_IMP = 7,   /* Static 5-tap pre-FM IQ channel FIR + pair impulse + combined */
+    RK_SD_MODE_BASELINE  = 0,  /* Production ASM reference (quad_iq16_phase) */
+    RK_SD_MODE_NL_TRACK  = 1,  /* Causal piecewise-linear phase-error limiter */
+    RK_SD_MODE_CLICK     = 2,  /* Upstream phase-domain FM click suppressor */
+    RK_SD_MODE_CONF      = 3,  /* Confidence-aware weak-signal phase tracker (clz-based) */
+    RK_SD_MODE_COMBINED  = 4,  /* Combined confidence + nonlinear + click protection */
+    RK_SD_MODE_PAIR_IMP  = 5,  /* Causal paired opposite-sign phase-impulse repair */
+    RK_SD_MODE_SMART     = 6,  /* Gated 3-tap IQ smoother + pair impulse + combined */
+    RK_SD_MODE_CHAN_IMP  = 7,  /* Static 5-tap pre-FM IQ channel FIR + pair impulse + combined */
+    RK_SD_MODE_PAIR_COMB = 8,  /* Mode 6 with IQ smoothing bypassed (pair impulse + combined) */
 };
 
 /* Calibrated for 15.36 MS/s FM_S8 (127 codes = pi rad = 7.68 MHz instantaneous freq). */
@@ -271,7 +272,9 @@ static inline void rk_smartdemod_run(const uint32_t *iq16, uint8_t *fm_out, uint
         uint8_t hist_len = st->hist_len;
         const int use_fir3_gated = (mode == RK_SD_MODE_SMART);
         const int use_fir5_static = (mode == RK_SD_MODE_CHAN_IMP);
-        const int use_combined = (mode == RK_SD_MODE_SMART || mode == RK_SD_MODE_CHAN_IMP);
+        const int use_combined = (mode == RK_SD_MODE_SMART ||
+                                  mode == RK_SD_MODE_CHAN_IMP ||
+                                  mode == RK_SD_MODE_PAIR_COMB);
 
         for (uint32_t i = 0; i < count; i++) {
             uint32_t cur = iq16[i];

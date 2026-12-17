@@ -122,10 +122,10 @@ def _sinad_and_chroma(fm_s8: np.ndarray, f_luma: float, f_chroma: float) -> tupl
 
 
 def test_smartdemod_streaming_chunk_invariance(sd_lib):
-    """All 8 SmartDemod modes must produce bit-identical output across arbitrary block boundaries."""
+    """All 9 SmartDemod modes must produce bit-identical output across arbitrary block boundaries."""
     iq, _ = _synth_fm_iq(4096, cn_db=10.0, f_off=600_000.0, fade_null=True, seed=7)
     splits = [1, 3, 7, 13, 31, 64, 129, 257, 513]
-    for mode in (0, 1, 2, 3, 4, 5, 6, 7):
+    for mode in range(9):
         whole = _run_mode(sd_lib, iq, mode)
         chunked = _run_mode(sd_lib, iq, mode, chunks=splits)
         assert np.array_equal(whole, chunked), f"mode {mode} broke across chunk boundaries"
@@ -133,11 +133,11 @@ def test_smartdemod_streaming_chunk_invariance(sd_lib):
 
 def test_smartdemod_clean_signal_transparency(sd_lib):
     """On clean strong PAL/NTSC signals (including +1 MHz carrier offset), lossless SmartDemod
-    candidates (1..6) must preserve luma SINAD and colour subcarrier SNR within 0.15 dB."""
+    candidates (1..6, 8) must preserve luma SINAD and colour subcarrier SNR within 0.15 dB."""
     for f_chroma in (4_433_618.75, 3_579_545.45):
         iq, _ = _synth_fm_iq(32768, cn_db=28.0, f_chroma=f_chroma, f_off=1_000_000.0, seed=11)
         base_l, base_c, _ = _sinad_and_chroma(_run_mode(sd_lib, iq, 0), 250_000.0, f_chroma)
-        for mode in (1, 2, 3, 4, 5, 6):
+        for mode in (1, 2, 3, 4, 5, 6, 8):
             l_db, c_db, _ = _sinad_and_chroma(_run_mode(sd_lib, iq, mode), 250_000.0, f_chroma)
             assert l_db >= base_l - 0.15, f"mode {mode} degraded clean luma SINAD ({l_db:.2f} vs {base_l:.2f})"
             assert c_db >= base_c - 0.15, f"mode {mode} degraded clean chroma SNR ({c_db:.2f} vs {base_c:.2f})"
@@ -181,43 +181,40 @@ def test_smartdemod_paired_impulse_and_edge_preservation(sd_lib):
 
 def test_smartdemod_weak_signal_and_click_sweep(sd_lib):
     """Compare baseline vs all SmartDemod candidates across threshold C/N (6..12 dB) + multipath dips.
-    Smart (conf-gated IQ + pair_imp + combined) must beat combined on multipath SINAD & chroma."""
+    Isolates IQ smoothing benefit by comparing mode 8 (no IQ filter), mode 6 (gated 3-tap IQ), and
+    mode 7 (static 5-tap IQ) on the exact same pair_imp + combined correction stack."""
     names = {0: "baseline", 1: "nl_track", 2: "click", 3: "conf", 4: "combined",
-             5: "pair_imp", 6: "smart", 7: "chan_imp"}
+             5: "pair_imp", 8: "pair_comb", 6: "smart", 7: "chan_imp"}
+    order = (0, 1, 2, 3, 4, 5, 8, 6, 7)
     for cn_db in (6.0, 8.0, 10.0, 12.0):
         iq, _ = _synth_fm_iq(32768, cn_db=cn_db, fade_null=(cn_db <= 8.0), seed=int(cn_db * 10))
-        res = {}
-        for mode in (0, 1, 2, 3, 4, 5, 6, 7):
-            res[mode] = _sinad_and_chroma(_run_mode(sd_lib, iq, mode), 250_000.0, 4_433_618.75)
+        res = {m: _sinad_and_chroma(_run_mode(sd_lib, iq, m), 250_000.0, 4_433_618.75) for m in order}
         print(f"\nC/N={cn_db:4.1f} dB:")
-        for mode in (0, 1, 2, 3, 4, 5, 6, 7):
-            l_db, c_db, clk = res[mode]
-            print(f"  {names[mode]:8s}: luma_SINAD={l_db:5.2f} dB  chroma_SNR={c_db:5.2f} dB  clicks={clk}")
+        for m in order:
+            l_db, c_db, clk = res[m]
+            print(f"  {names[m]:9s}: luma_SINAD={l_db:5.2f} dB  chroma_SNR={c_db:5.2f} dB  clicks={clk}")
         if cn_db <= 8.0:
-            # At threshold with multipath nulls, click/combined/smart must eliminate extreme clicks
-            assert res[2][2] < res[0][2], f"click mode did not reduce clicks at {cn_db} dB"
-            assert res[4][2] < res[0][2], f"combined mode did not reduce clicks at {cn_db} dB"
-            assert res[6][2] < res[0][2], f"smart mode did not reduce clicks at {cn_db} dB"
-            assert res[5][2] < res[0][2], f"pair_imp mode did not reduce clicks at {cn_db} dB"
-            assert res[4][0] >= res[0][0] - 0.1, f"combined degraded threshold luma SINAD at {cn_db} dB"
-            # Full SmartDemod (mode 6) should outperform combined (mode 4) in multipath threshold fade
-            assert res[6][0] > res[4][0], f"smart did not beat combined luma SINAD at {cn_db} dB"
-            assert res[6][1] > res[4][1], f"smart did not beat combined chroma SNR at {cn_db} dB"
+            # At threshold with multipath nulls, click/combined/pair_comb/smart must eliminate clicks
+            assert res[2][2] < res[0][2] and res[4][2] < res[0][2]
+            assert res[8][2] < res[0][2] and res[6][2] < res[0][2] and res[5][2] < res[0][2]
+            assert res[4][0] >= res[0][0] - 0.1
+            assert res[8][0] >= res[4][0] and res[8][1] > res[4][1], "pair_comb must improve on combined"
+            assert res[6][0] > res[4][0] and res[6][1] > res[4][1], "smart must beat combined in fade"
 
 
 def test_smartdemod_host_throughput(sd_lib):
-    """Sanity benchmark confirming all candidates sustain >15.36 MS/s real-time budget easily."""
+    """Host reference sanity benchmark (not a Cortex-M7 cycle measurement)."""
     import time
     iq, _ = _synth_fm_iq(65536, cn_db=8.0, fade_null=True, seed=55)
     iq_big = np.tile(iq, 16)  # 1,048,576 samples
     n = len(iq_big)
     out = np.zeros(n, dtype=np.uint8)
     st = (ctypes.c_uint8 * sd_lib.sd_state_size())()
-    for mode, name in ((0, "baseline"), (4, "combined"), (5, "pair_imp"), (6, "smart")):
+    for mode, name in ((0, "baseline"), (4, "combined"), (5, "pair_imp"), (8, "pair_comb"), (6, "smart")):
         t0 = time.perf_counter()
         sd_lib.sd_run(iq_big.ctypes.data_as(ctypes.c_void_p), out.ctypes.data_as(ctypes.c_void_p),
                       ctypes.c_uint32(n), ctypes.c_int(mode), st, ctypes.c_int(1))
         dt = time.perf_counter() - t0
         msps = n / dt / 1e6
-        print(f"throughput {name:8s}: {msps:6.1f} MS/s ({dt * 1e3:5.2f} ms / 1M samples)")
+        print(f"throughput {name:9s}: {msps:6.1f} MS/s ({dt * 1e3:5.2f} ms / 1M samples)")
         assert msps > 20.0, f"{name} too slow on host ({msps:.1f} MS/s)"
