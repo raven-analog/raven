@@ -13,7 +13,7 @@
 #include <stdint.h>
 
 #define RK_BEAM_WIDTH              640u
-#define RK_BEAM_ROWS               8u
+#define RK_BEAM_ROWS               16u
 #define RK_BEAM_SLOTS              32u
 #define RK_BEAM_CANVAS_SLOTS       5u
 #define RK_BEAM_PANEL_W            1920u

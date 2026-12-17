@@ -913,8 +913,8 @@ int main(void)
     assert(rk_fm_block_bytes(rk_fm_block_mode(caps_old, 2)) == 16384u);
     assert(rk_fm_block_bytes(rk_fm_block_mode(0u, 2)) == 32768u);
 
-    /* 2. 8-row beam stripes (512 us PAL) & 0.1.07.1 headroom bounds */
-    assert(RK_BEAM_ROWS == 8u);
+    /* 2. 16-row beam stripes (900 blocks/s PAL/NTSC) & 0.1.07.1 headroom bounds */
+    assert(RK_BEAM_ROWS == 16u);
     assert(RK_BEAM_SLOTS == 32u);
     assert(RK_BEAM_MIN_LEAD_US == 1600u);
     assert(RK_BEAM_ACTIVE_LEAD_US == 600u);
