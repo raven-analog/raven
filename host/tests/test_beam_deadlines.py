@@ -364,6 +364,44 @@ int main(void) {
     assert(beam.pacer.aim_lead_us > initial_aim);
     assert(beam.deadline_misses > before_misses);
 
+    /* --- Case 6: Large +10ms offset with PLL locked triggers clean fast resync instead of 80s slew,
+     *     while moderate +3.5ms offset stays blink-free and lets media0_pll slew smoothly --- */
+    struct rk_beam_pacer p = {0};
+    rk_beam_pacer_init(&p);
+    rk_beam_pacer_set_pll(&p, 1);
+    p.phase_aligned = 1u;
+    struct rk_beam_clock clk = { .edge_us = 2000000u, .period_us = 20000u, .total_rows = 1280u, .blank_rows = 16u };
+    uint64_t r0_off = rk_beam_row_time(&clk, 0u, 0u);
+
+    /* 3.5 ms offset: <= RK_BEAM_PLL_RESYNC_MAX_US (5 ms) -> stays blink-free across 5 windows */
+    for (unsigned w = 0u; w < 5u; w++) {
+        for (unsigned f = 0u; f < RK_BEAM_WINDOW_FIELDS; f++) {
+            rk_beam_pacer_begin_field(&p);
+            uint64_t scan_t = clk.edge_us + (uint64_t)(w * 30u + f + 1u) * clk.period_us + r0_off;
+            rk_beam_pacer_observe_row(&p, &clk, 0u, scan_t - 3500u);
+            rk_beam_pacer_finish_field(&p, clk.period_us);
+        }
+        assert(!p.need_phase_sync && p.pll_trim_ppm > 0.0);
+    }
+
+    /* +10 ms offset: > RK_BEAM_PLL_RESYNC_MAX_US -> triggers single phase_sync within 2 windows (~1.2s) */
+    for (unsigned w = 0u; w < 2u; w++) {
+        for (unsigned f = 0u; f < RK_BEAM_WINDOW_FIELDS; f++) {
+            rk_beam_pacer_begin_field(&p);
+            uint64_t scan_t = clk.edge_us + (uint64_t)(w * 30u + f + 1u) * clk.period_us + r0_off;
+            rk_beam_pacer_observe_row(&p, &clk, 0u, scan_t - 10000u);
+            rk_beam_pacer_finish_field(&p, clk.period_us);
+        }
+    }
+    assert(p.need_phase_sync == 1u);
+    uint64_t cam_ready = clk.edge_us + clk.period_us + r0_off - 10000u;
+    clk.edge_us += p.phase_shift_us;
+    rk_beam_pacer_mark_synced(&p);
+    /* Resulting lead after shift lands right near aim (~1600 us) */
+    rk_beam_pacer_begin_field(&p);
+    int32_t post_lead = rk_beam_pacer_observe_row(&p, &clk, 0u, cam_ready);
+    assert(post_lead >= 1400 && post_lead <= 1800);
+
     return 0;
 }
 """,

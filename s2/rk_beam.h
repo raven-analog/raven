@@ -49,6 +49,7 @@
 #define RK_BEAM_ADAPT_DOWN_WINDOWS 20u
 #define RK_BEAM_HEALTHY_MIN_US     250
 #define RK_BEAM_HEALTHY_MAX_US     6500
+#define RK_BEAM_PLL_RESYNC_MAX_US  5000
 #define RK_BEAM_INIT_OK_MIN_US     1000
 #define RK_BEAM_INIT_OK_MAX_US     4500
 #define RK_BEAM_BAD_WINDOWS_MAX    3u
@@ -741,7 +742,7 @@ static inline int rk_beam_pacer_finish_field(struct rk_beam_pacer *p, uint32_t p
         p->pll_trim_ppm = trim;
     }
 
-    if (third >= RK_BEAM_HEALTHY_MIN_US && third <= RK_BEAM_HEALTHY_MAX_US) {
+    if (third >= RK_BEAM_HEALTHY_MIN_US && third <= RK_BEAM_PLL_RESYNC_MAX_US) {
         p->bad_windows = 0u;
         p->good_windows++;
         if (p->good_windows >= RK_BEAM_LONG_WINDOWS)
@@ -750,13 +751,13 @@ static inline int rk_beam_pacer_finish_field(struct rk_beam_pacer *p, uint32_t p
     }
 
     p->bad_windows++;
-    if (p->bad_windows < RK_BEAM_BAD_WINDOWS_MAX) return 1;
+    if (p->bad_windows < (third > RK_BEAM_HEALTHY_MAX_US ? 2u : RK_BEAM_BAD_WINDOWS_MAX)) return 1;
     p->bad_windows = 0u;
 
-    /* With media0_pll trimming the clock walks the phase back by itself: never blink the
-     * panel (phase sync) or fall back across [-800 .. +11500] us; only recover if scanout
-     * genuinely fell > 0.8 ms behind or > 11.5 ms away for 3 windows. */
-    if (p->pll_locked && third > -800 && third < 11500) return 1;
+    /* Within [-800 .. +RK_BEAM_PLL_RESYNC_MAX_US] (5.0 ms) media0_pll smoothly walks phase
+     * back within seconds without blinking the panel. Larger offsets (+6..+10 ms) would
+     * take 40-100s at 100 ppm, so re-align cleanly once via a single phase sync. */
+    if (p->pll_locked && third > -800 && third <= RK_BEAM_PLL_RESYNC_MAX_US) return 1;
 
     if (p->syncs_used < RK_BEAM_MAX_PANEL_SYNCS) {
         aim = p->aim_lead_us > 0 ? p->aim_lead_us : RK_BEAM_AIM_LEAD_US;
