@@ -66,6 +66,7 @@ typedef struct {
     int aspect, topbar, scan_all, std_setting; /* std_setting 0 auto */
     int beam, beam_state;                     /* session only, see raven_beam_state */
     int picture;                               /* 0 auto, 1 sharp, 2 rescue */
+    int rf_bw;                                 /* 0: 10 MHz Rescue, 1: 20 MHz, 2: Auto */
     /* band tables (analog_conf.h RK_BAND_*) */
     int nbands;
     const char *band_letters;
@@ -97,7 +98,8 @@ enum raven_row {
 };
 enum raven_beam_state { RAVEN_SYNCING, RAVEN_ACTIVE, RAVEN_FALLBACK, RAVEN_CROPPED };
 enum raven_rx_row {
-    RAVEN_RX_STD, RAVEN_RX_PICTURE, RAVEN_RX_LATENCY, RAVEN_RX_ASPECT, RAVEN_RX_DIAG, RAVEN_RX_ABOUT, RAVEN_RX_COUNT
+    RAVEN_RX_STD, RAVEN_RX_PICTURE, RAVEN_RX_RF_BW, RAVEN_RX_LATENCY, RAVEN_RX_ASPECT,
+    RAVEN_RX_DIAG, RAVEN_RX_ABOUT, RAVEN_RX_COUNT
 };
 
 /* Load mod/assets/raven_logo.rgba (NC01). 0 ok; without it the header draws the name as text. */

@@ -38,6 +38,7 @@ typedef unsigned long      size_t;
 #include "../s2/rk_canvas.h"
 #include "rk_sync_probe.h"
 #include "../s2/rk_cp_fusion.h"
+#include "../s2/rk_bw_ctrl.h"
 
 #define RK_VERSION "1.0.0"
 
@@ -722,6 +723,9 @@ static u32 g_s2_bench_modes;
  * `set-search-hold 0` turns it off. g_search_held: the hook confirmed the hold. */
 static int g_search_hold_cfg = 1, g_dc_slow_cfg = 1;
 static u32 g_bw_cur;              /* the code the last tune sent, 0 before the first */
+static int g_bw20_cap;            /* the hook advertises RK_FM_CAP_BW20 (qualified profile) */
+static struct rk_bw_ctrl g_bw_ctrl;
+static u32 g_bw_want_apply;       /* pending target BW from 1s auto tick (0 none) */
 static int g_search_held;
 /* Fast gain (hook RK_FAST_GAIN, rk_fast_gain.h, after upstream tinkerglass PR #125): with the
  * search held and the gain on auto, the hook writes the radio chips' gain registers itself, block
@@ -2230,15 +2234,50 @@ static void dc_cal_set(u32 slow)
     (void)s2_cmd(CMD_DC_CAL, slow ? 1u : 0u, 0, 0, 0, NULL, 0, &rsp, &rb, 1, 1000);
 }
 
+/* Switch active RF bandwidth (4 = 10 MHz Rescue, 5 = 20 MHz) cleanly mid-stream without
+ * leaking stale samples or frozen video frames across the transition. */
+static int apply_bw(u32 target_bw)
+{
+    if (target_bw != RK_BW_CODE_10M && target_bw != RK_BW_CODE_20M) return -1;
+    if (target_bw == RK_BW_CODE_20M && !g_bw20_cap) target_bw = RK_BW_CODE_10M;
+    if (target_bw == g_bw_cur) return 0;
+    if (s2_ensure() != 0) return -1;
+    if (pause_video() != 0) return -6;
+    search_hold_set(0);
+    struct odji_rsp rsp;
+    u32 rb = 0u;
+    if (s2_cmd(CMD_SET_BW, target_bw, 0, 0, 0, NULL, 0, &rsp, &rb, 4, 3000) != 0 || rsp.status) {
+        if (g_search_hold_cfg) search_hold_set(1);
+        return -3;
+    }
+    g_bw_cur = target_bw;
+    dc_cal_set(1);
+    gain_reset_loop();
+    if (g_gain_ok && !g_gain_state) {
+        int g0 = gain_initial();
+        if (gain_write_idle(g0) == 0) sti(&g_gain_want, g0);
+    }
+    search_hold_set(1);
+    if (g_gain_ok && g_gain_state) {
+        int g0 = gain_initial();
+        if (gain_write_idle(g0) == 0) sti(&g_gain_want, g0);
+    }
+    reset_video();
+    return 0;
+}
+
 static int tune_to(u32 mhz)
 {
     u32 nf = mhz_to_nf(mhz);
     if (!nf) return -2;
     if (pause_video() != 0) return -6;
     if (s2_ensure() != 0) return -1;
+    u32 caps = hook_caps();
+    g_bw20_cap = (caps & RK_FM_CAP_BW20) != 0u;
+    (void)rk_bw_ctrl_set_mode(&g_bw_ctrl, g_bw_ctrl.mode, g_bw20_cap, now_ms());
     struct odji_rsp rsp;
     u32 rb = 0, res[2] = { 0, 0 };
-    const u32 bw = 4u; /* 10 MHz */
+    const u32 bw = rk_bw_ctrl_target(&g_bw_ctrl);
     if (s2_cmd(CMD_SET_BW, bw, 0, 0, 0, NULL, 0, &rsp, &rb, 4, 3000) != 0 || rsp.status) return -3;
     if (bw != g_bw_cur) sti(&g_search_held, 0);   /* the hook let a held window go */
     g_bw_cur = bw;
@@ -2246,7 +2285,7 @@ static int tune_to(u32 mhz)
      * CMD_TUNE_5G, so the stock search cannot overwrite the slots between the tune write and
      * the lock. G3 keeps its post-tune order (the gain write there opens the held window). */
     if (!g_gain_ok) g_gain_ok = gain_check();
-    sti(&g_search_hold_cap, (hook_caps() & RK_FM_CAP_SEARCH_HOLD) != 0u);
+    sti(&g_search_hold_cap, (caps & RK_FM_CAP_SEARCH_HOLD) != 0u);
     if (g_gain_ok && !g_gain_state) search_hold_set(1);
     if (s2_cmd(CMD_TUNE_5G, nf, 0, 0, 0, NULL, 0, &rsp, res, sizeof(res), 3000) != 0) return -4;
     if (rsp.status != 0) return -5;
@@ -3035,15 +3074,20 @@ static void write_status(void)
     p = p_str(p, "\nst_usb_empty="); p = p_u64(p, work_delta(&g_rx_empty, &last_empty));
     p = p_str(p, "\nst_prep_blocks="); p = p_u64(p, work_delta(&g_prep_blocks, &last_prep));   /* fed */
     p = p_str(p, "\nrx_to_publish_us="); p = p_u64(p, g_rx_to_publish_us);
-    p = p_str(p, "\nst_drops="); p = p_u64(p, work_delta(&st_drops, &last_drops));
+    u32 d_drops = work_delta(&st_drops, &last_drops);
+    u32 d_gap_ov = work_delta(&st_gap_overrun, &last_gap_overrun);
+    p = p_str(p, "\nst_drops="); p = p_u64(p, d_drops);
     p = p_str(p, "\nst_resync="); p = p_u64(p, work_delta(&st_resync, &last_resync));
     p = p_str(p, "\nst_rx_away="); p = p_u64(p, work_delta(&st_rx_away, &last_rx_away));
-    p = p_str(p, "\nst_gap_overrun="); p = p_u64(p, work_delta(&st_gap_overrun, &last_gap_overrun));
+    p = p_str(p, "\nst_gap_overrun="); p = p_u64(p, d_gap_ov);
     p = p_str(p, "\nst_gap_away="); p = p_u64(p, work_delta(&st_gap_away, &last_gap_away));
     p = p_str(p, "\nst_gap_other="); p = p_u64(p, work_delta(&st_gap_other, &last_gap_other));
     p = p_str(p, "\nantenna_policy=quadfusion");
-    p = p_str(p, "\nbw_mhz="); p = p_u64(p, g_bw_cur == 4u ? 10u : 0u);
-    p = p_str(p, "\nbw_cfg_mhz=10");
+    p = p_str(p, "\nbw_mhz="); p = p_u64(p, g_bw_cur == RK_BW_CODE_20M ? 20u : (g_bw_cur == RK_BW_CODE_10M ? 10u : 0u));
+    p = p_str(p, "\nbw_cfg="); p = p_str(p, rk_bw_mode_name(g_bw_ctrl.mode));
+    p = p_str(p, "\nbw_cap_20="); p = p_u64(p, (u64)(g_bw20_cap ? 1u : 0u));
+    p = p_str(p, "\nbw_trips="); p = p_u64(p, g_bw_ctrl.trips);
+    p = p_str(p, "\nbw_cfg_mhz="); p = p_u64(p, rk_bw_ctrl_target(&g_bw_ctrl) == RK_BW_CODE_20M ? 20u : 10u);
     p = p_str(p, "\nsearch_hold="); p = p_u64(p, (u64)g_search_hold_cfg);
     p = p_str(p, "\nsearch_held="); p = p_u64(p, (u64)ldi(&g_search_held));
     p = p_str(p, "\nfast_gain="); p = p_str(p, !g_fast_gain_cfg ? "off" : !ldi(&g_fast_gain_cap) ? "unsupported" :
@@ -3056,7 +3100,12 @@ static void write_status(void)
     p = p_str(p, "\nst_shed="); p = p_u64(p, work_delta(&st_shed, &last_shed));
     p = p_str(p, "\nst_backlog_max_us="); p = p_u64(p, __atomic_exchange_n(&g_backlog_max_us, 0u, __ATOMIC_RELAXED));
     p = p_str(p, "\nst_line_ns="); p = p_u64(p, rk_cvbs_decode_line_ns());
-    p = p_str(p, "\nst_req_err="); p = p_u64(p, work_delta(&st_req_err, &last_req_err));
+    u32 d_req_err = work_delta(&st_req_err, &last_req_err);
+    p = p_str(p, "\nst_req_err="); p = p_u64(p, d_req_err);
+    if (S.live && S.mode == MODE_ANALOG && g_threads_up) {
+        u32 next_bw = rk_bw_ctrl_tick(&g_bw_ctrl, now_ms(), (int)S.locked, S.dbm, d_drops, d_gap_ov, d_req_err);
+        if (next_bw != g_bw_cur) g_bw_want_apply = next_bw;
+    }
     p = p_str(p, "\nst_demod_pct="); p = p_u64(p, st_demod_us / 10000u);
     p = p_str(p, "\nst_synced="); p = p_u64(p, (u64)g_stream_synced);
     p = p_str(p, "\nst_skipped="); p = p_u64(p, work_delta(&st_skipped, &last_skipped));
@@ -3287,6 +3336,11 @@ static void handle_line_cmd(const char *line)
          * the strongest filter */
         const char *a = line + 12;
         rk_cvbs_set_picture(starts_with(a, "sharp") ? 0 : starts_with(a, "rescue") ? 2 : 1);
+    } else if (starts_with(line, "set-bw ")) {
+        const char *a = line + 7;
+        int m = starts_with(a, "20") ? RK_BW_MODE_20M : starts_with(a, "auto") ? RK_BW_MODE_AUTO : RK_BW_MODE_10M;
+        u32 next_bw = rk_bw_ctrl_set_mode(&g_bw_ctrl, m, g_bw20_cap, now_ms());
+        if (S.mode == MODE_ANALOG && next_bw != g_bw_cur) (void)apply_bw(next_bw);
     } else if (starts_with(line, "set-std ")) {
         S.std_mode = starts_with(line + 8, "pal") ? 2u : (starts_with(line + 8, "ntsc") ? 1u : 0u);
         apply_std(S.std_mode);
@@ -3722,7 +3776,15 @@ int c_main(int argc, char **argv)
             if (tune_to(S.freq_mhz) < 0) usb_close();
         }
         rec_service();
-        if (t - last_status >= 1000u) { last_status = t; write_status(); }
+        if (t - last_status >= 1000u) {
+            last_status = t;
+            write_status();
+            if (g_bw_want_apply) {
+                u32 next_bw = g_bw_want_apply;
+                g_bw_want_apply = 0u;
+                (void)apply_bw(next_bw);
+            }
+        }
     }
     stream_pause();
     usb_close();

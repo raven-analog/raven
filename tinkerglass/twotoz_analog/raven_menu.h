@@ -217,6 +217,7 @@ static void vm_sync_conf(struct view_menu *vm)
     vm->m.aspect = vm->conf.aspect;
     vm->m.topbar = vm->conf.topbar;
     vm->m.picture = vm->conf.picture;
+    vm->m.rf_bw = vm->conf.rf_bw;
 }
 
 /* --- actions ---------------------------------------------------------------------------- */
@@ -544,6 +545,12 @@ static void vm_rx_change(struct view_menu *vm, int dir)
         vm->conf.picture = (vm->conf.picture + 3 + dir) % 3;
         vm->m.picture = vm->conf.picture;
         snprintf(cmd, sizeof cmd, "set-picture %s\n", rk_picture_name(vm->conf.picture));
+        vm_rx_send(cmd);
+        break;
+    case RAVEN_RX_RF_BW:
+        vm->conf.rf_bw = (vm->conf.rf_bw + 3 + dir) % 3;
+        vm->m.rf_bw = vm->conf.rf_bw;
+        snprintf(cmd, sizeof cmd, "set-bw %s\n", rk_rf_bw_name(vm->conf.rf_bw));
         vm_rx_send(cmd);
         break;
     case RAVEN_RX_STD:

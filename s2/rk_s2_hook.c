@@ -322,7 +322,10 @@ RK_COLD static uint32_t set_bw_code(uint32_t bw)
         REG32(g_cfg.slot[2]) = bw;
         REG32(g_cfg.slot[3]) = w3;
         REG32(g_cfg.slot[4]) = w4;
-        (void)code_swap(G3_L1C_RX_COUNT, G3_RX_COUNT_ALL, G3_RX_COUNT_STOCK);
+        if (bw == 5u)
+            (void)code_swap(G3_L1C_RX_COUNT, G3_RX_COUNT_STOCK, G3_RX_COUNT_ALL);
+        else
+            (void)code_swap(G3_L1C_RX_COUNT, G3_RX_COUNT_ALL, G3_RX_COUNT_STOCK);
     } else if (g_cfg.layout == LAYOUT_N3) {
         /* N3 bw word: bits 23:16, low 16 (0x0402) preserved. Same write OpenDJI's N3 hook
          * uses (set_bw_code), verified on fw 0900. */
@@ -936,9 +939,10 @@ static unsigned probe_quad_stride(uint32_t base, uint32_t ring, uint32_t len,
         VTASK_DELAY(1);
     }
     g_probe_wait_ms = XTASK_GET_TICK() - g_probe_dbg[3];
-    /* Two tick intervals average out the DMA burst cadence on the 3 ms
-     * quad ring at 20 MHz. Keep the 1 ms interval for layouts with larger records. */
-    const unsigned attempts = 32, measure_ticks = 2;
+    /* Two tick intervals average out DMA burst cadence at 10 MHz; at 20 MHz (~245.76 KiB/ms)
+     * use 1 tick so 2 ticks never risk wrapping the 737 KiB G3 ring. */
+    const unsigned attempts = 32,
+                   measure_ticks = (g_cfg.layout == LAYOUT_G3 && REG32(g_cfg.slot[2]) == 5u) ? 1u : 2u;
     for (unsigned attempt = 0; attempt < attempts; ++attempt) {
         uint32_t first = REG32(base + 0x5cu);
         uint32_t c0 = rk_dwt_cycles();
@@ -1551,6 +1555,8 @@ RK_COLD static void rk_sdr_task(void *arg)
             if (RK_SEARCH_BR != 0u) info[2] |= RK_FM_CAP_SEARCH_HOLD << 8;
             /* fast gain needs the held window and the profile's gain words + table */
             if (RK_GAIN_CHAINS != 0u && RK_SEARCH_BR != 0u) info[2] |= RK_FM_CAP_FAST_GAIN << 8;
+            /* 20 MHz pair-averaged IQ8X4 path is only qualified/advertised on G3 layout. */
+            if (g_cfg.layout == LAYOUT_G3) info[2] |= RK_FM_CAP_BW20 << 8;
             info[3] = XTASK_GET_TICK();
             memcpy(&info[4], k_profile_id, 32);
             send_rsp(opened, CMD_INFO, ST_OK, info, sizeof(info));
@@ -1678,8 +1684,12 @@ RK_COLD static void rk_sdr_task(void *arg)
         }
         case CMD_SET_BW: {
             uint32_t bw = req->a0 & 0xffffu;
-            /* Receiver and scanner both run at 10 MHz. */
-            if (bw != 4u) { uint32_t e = ST_BAD_BW; send_rsp(opened, CMD_SET_BW, e, &e, 4u); break; }
+            /* 10 MHz (4) on all profiles; 20 MHz (5) only on G3 layout (qualified profile). */
+            if (bw != 4u && !(bw == 5u && g_cfg.layout == LAYOUT_G3)) {
+                uint32_t e = ST_BAD_BW;
+                send_rsp(opened, CMD_SET_BW, e, &e, 4u);
+                break;
+            }
             /* a held window keeps the old bandwidth and receivers: let go, the next hold
              * (rk_analogd holds after the tune) waits for two fresh windows */
             if (g_cfg.layout == LAYOUT_G3 && REG32(g_cfg.slot[2]) != bw) search_release();

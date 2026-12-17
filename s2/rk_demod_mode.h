@@ -60,7 +60,7 @@ static inline uint32_t rk_fm_budget_blocks(uint32_t budget_us, uint32_t block_by
 #define RK_FM_CAP_QUAD 2u
 #define RK_FM_CAP_CACHE 128u
 #define RK_FM_CAP_FAST_GAIN 1024u  /* RK_FM_FAST_GAIN_FLAG is honoured (G3 layout) */
-/* Capability bit 2048 is reserved for older hooks with experimental 20 MHz support. */
+#define RK_FM_CAP_BW20 2048u       /* QuadFusion supports 20 MHz (bw=5, stride=4 quad8_iq_avg) */
 #define RK_FM_CAP_SEARCH_HOLD (1u << 18) /* CMD_SEARCH_HOLD is honoured (profile has a site) */
 #define RK_FM_CAP_CP_FUSION 16384u /* QuadFusion: the combine runs on the Sparrow2 CP */
 #define RK_FM_STATUS_LAYOUT 0xe0000012u
