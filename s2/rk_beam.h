@@ -47,8 +47,12 @@
 #define RK_BEAM_HEALTHY_MIN_US     250
 #define RK_BEAM_HEALTHY_MAX_US     6500
 #define RK_BEAM_PLL_RESYNC_MAX_US  4800
-#define RK_BEAM_INIT_OK_MIN_US     1000
-#define RK_BEAM_INIT_OK_MAX_US     4500
+#define RK_BEAM_INIT_OK_MIN_US     1100
+#define RK_BEAM_INIT_OK_MAX_US     2500
+#define RK_BEAM_INIT_REL_BELOW_US  450
+#define RK_BEAM_INIT_REL_ABOVE_US  900
+#define RK_BEAM_INIT_REL_NOPLL_US  900
+#define RK_BEAM_STD_DEBOUNCE_FIELDS 8u
 #define RK_BEAM_BAD_WINDOWS_MAX    3u
 #define RK_BEAM_MAX_PANEL_SYNCS    3u
 #define RK_BEAM_LONG_WINDOWS       600u
@@ -480,6 +484,88 @@ static inline uint64_t rk_beam_clock_track(uint64_t est_edge, uint32_t period_us
 }
 
 /* ---- 4. Non-Latching Per-Field Recovery, PLL Genlock & 30-Field Pacer ---- */
+/* Session-scoped debounced PAL/NTSC standard state: starts at nominal 240 (59.94 Hz),
+ * preserves the last confirmed standard across signal loss/static, and debounces changes. */
+struct rk_beam_std_tracker {
+    unsigned active_h;   /* current session standard: 240 (59.94 Hz, default) or 288 (50 Hz) */
+    unsigned cand_h;
+    unsigned cand_count;
+    uint8_t  confirmed;  /* 1 once any locked standard has been confirmed in this session */
+};
+
+static inline void rk_beam_std_init(struct rk_beam_std_tracker *s)
+{
+    *s = (struct rk_beam_std_tracker){ .active_h = 240u };
+}
+
+static inline int rk_beam_field_ns_matches(unsigned height, uint32_t field_ns)
+{
+    if (!field_ns) return 0;
+    if (height == 240u) return field_ns >= 15800000u && field_ns <= 17600000u;
+    if (height == 288u) return field_ns >= 19000000u && field_ns <= 21000000u;
+    return 0;
+}
+
+/* Update standard tracker with observed field height & locked camera period.
+ * Returns 1 only when active_h transitions (debounced by RK_BEAM_STD_DEBOUNCE_FIELDS). */
+static inline int rk_beam_std_update(struct rk_beam_std_tracker *s, unsigned obs_h, uint32_t field_ns)
+{
+    if ((obs_h != 240u && obs_h != 288u) || !rk_beam_field_ns_matches(obs_h, field_ns)) {
+        s->cand_h = 0u;
+        s->cand_count = 0u;
+        return 0;
+    }
+    if (obs_h == s->active_h) {
+        s->cand_h = 0u;
+        s->cand_count = 0u;
+        s->confirmed = 1u;
+        return 0;
+    }
+    if (s->cand_h != obs_h) {
+        s->cand_h = obs_h;
+        s->cand_count = 1u;
+        return 0;
+    }
+    if (++s->cand_count < RK_BEAM_STD_DEBOUNCE_FIELDS)
+        return 0;
+    s->active_h = obs_h;
+    s->cand_h = 0u;
+    s->cand_count = 0u;
+    s->confirmed = 1u;
+    return 1;
+}
+
+static inline void rk_beam_init_window_bounds(int32_t aim_us, int pll_locked,
+                                              int32_t *out_min, int32_t *out_max)
+{
+    int32_t aim = aim_us > 0 ? aim_us : RK_BEAM_AIM_LEAD_US;
+    int32_t min_ok = aim - RK_BEAM_INIT_REL_BELOW_US;
+    if (min_ok < RK_BEAM_INIT_OK_MIN_US) min_ok = RK_BEAM_INIT_OK_MIN_US;
+    int32_t above = pll_locked ? RK_BEAM_INIT_REL_ABOVE_US : RK_BEAM_INIT_REL_NOPLL_US;
+    int32_t max_ok = aim + above;
+    if (max_ok > RK_BEAM_HEALTHY_MAX_US) max_ok = RK_BEAM_HEALTHY_MAX_US;
+    if (max_ok < min_ok) max_ok = min_ok;
+    if (out_min) *out_min = min_ok;
+    if (out_max) *out_max = max_ok;
+}
+
+/* Predict panel VSync edge timestamp >= min_at_us aligning panel row 0 ~aim_us after
+ * future camera field row-0 arrival when camera phase and field period are known. */
+static inline uint64_t rk_beam_predict_phase_target(uint64_t row0_ready_us, uint32_t field_ns,
+                                                    int32_t aim_us, uint64_t min_at_us)
+{
+    if (!row0_ready_us || !field_ns) return 0u;
+    uint64_t cam_us = ((uint64_t)field_ns + 500u) / 1000u;
+    if (!cam_us) return 0u;
+    int32_t aim = aim_us > 0 ? aim_us : RK_BEAM_AIM_LEAD_US;
+    uint64_t t = row0_ready_us + (uint64_t)aim;
+    if (t < min_at_us) {
+        uint64_t k = (min_at_us - t + cam_us - 1u) / cam_us;
+        t += k * cam_us;
+    }
+    return t;
+}
+
 struct rk_beam_pacer {
     int32_t  window_leads[RK_BEAM_WINDOW_FIELDS];
     uint32_t window_count;
@@ -677,7 +763,9 @@ static inline int rk_beam_pacer_finish_field(struct rk_beam_pacer *p, uint32_t p
         if (mod_third < 0) mod_third += T;
         if (mod_third > (T * 13) / 20) mod_third -= T;
         p->last_third_lead = mod_third;
-        if (mod_third >= RK_BEAM_INIT_OK_MIN_US && mod_third <= RK_BEAM_INIT_OK_MAX_US) {
+        int32_t min_ok = RK_BEAM_INIT_OK_MIN_US, max_ok = RK_BEAM_INIT_OK_MAX_US;
+        rk_beam_init_window_bounds(aim, p->pll_locked, &min_ok, &max_ok);
+        if (mod_third >= min_ok && mod_third <= max_ok) {
             p->phase_aligned = 1u;
             p->bad_windows = 0u;
             p->clean_windows = 0u;

@@ -339,11 +339,12 @@ int main(void)
         } else {
             assert(b.failed && !b.pacer.phase_aligned);
         }
-        assert(restored == test && !ring.enabled);
+        /* Session panel timing stays active across fallback & disarm; only v0_close_plane restores stock mode. */
+        assert(restored == 0 && !ring.enabled);
         if (b.clock_fd >= 0) close(b.clock_fd);
         close(fds[1]);
     }
-    /* A live clock with no usable stripes must release panel timing without permanently killing beam racing. */
+    /* A live clock with no usable stripes must disarm beam without restoring stock 100 Hz mid-session. */
     int stuck[2];
     assert(pipe2(stuck, O_NONBLOCK) == 0);
     V0.timing_modified = 1;
@@ -351,9 +352,10 @@ int main(void)
         .clock_fd = stuck[0], .cmd_fd = -1, .height = 240,
         .syncing_since = v0_now_us() - 3100000,
     };
+    rk_beam_std_init(&stalled.std_tracker);
     ring.enabled = 1;
     v0_beam_update(&stalled, &ring, 240);
-    assert(!stalled.failed && !ring.enabled && restored == 4);
+    assert(!stalled.failed && !ring.enabled && restored == 0);
     assert(stalled.cooldown_until > v0_now_us());
 
     /* Holdover: unlocked panel (!field_ns) or active cooldown must NOT send CMD_RATE blinks. */

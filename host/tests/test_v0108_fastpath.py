@@ -913,7 +913,7 @@ int main(void)
     assert(rk_fm_block_bytes(rk_fm_block_mode(caps_old, 2)) == 16384u);
     assert(rk_fm_block_bytes(rk_fm_block_mode(0u, 2)) == 32768u);
 
-    /* 2. 8-row beam stripes (512 us PAL) & 0.1.07.1 headroom bounds */
+    /* 2. 8-row beam stripes (512 us PAL) & target-relative initial phase window bounds */
     assert(RK_BEAM_ROWS == 8u);
     assert(RK_BEAM_SLOTS == 32u);
     assert(RK_BEAM_MIN_LEAD_US == 1600u);
@@ -922,8 +922,8 @@ int main(void)
     assert(RK_BEAM_AIM_MIN_US == 1200);
     assert(RK_BEAM_AIM_LEAD_US == 1600);
     assert(RK_BEAM_AIM_MAX_US == 3200);
-    assert(RK_BEAM_INIT_OK_MIN_US == 1000);
-    assert(RK_BEAM_INIT_OK_MAX_US == 4500);
+    assert(RK_BEAM_INIT_OK_MIN_US == 1100);
+    assert(RK_BEAM_INIT_OK_MAX_US == 2500);
     assert(RK_BEAM_HEALTHY_MIN_US == 250);
     assert(RK_BEAM_HEALTHY_MAX_US == 6500);
 
@@ -986,16 +986,16 @@ int main(void)
     rk_beam_pacer_init(&pllp);
     rk_beam_pacer_set_pll(&pllp, 1);
     rk_beam_pacer_set_pll_fit(&pllp, ph, pv, 16683333u, 0);
-    /* Initial lock at 2900 us > 1600 us aim must speed panel PLL up smoothly without re-sync */
+    /* Initial lock at 2300 us (> 1600 us aim, within target-relative initial window) speeds panel PLL smoothly without re-sync */
     for (unsigned f = 0; f < RK_BEAM_WINDOW_FIELDS; f++) {
         rk_beam_pacer_begin_field(&pllp);
-        rk_beam_pacer_observe_row(&pllp, &clk, 0u, row0_t - 2900u);
+        rk_beam_pacer_observe_row(&pllp, &clk, 0u, row0_t - 2300u);
         rk_beam_pacer_finish_field(&pllp, clk.period_us);
     }
     assert(pllp.phase_aligned == 1u && pllp.need_phase_sync == 0u);
     for (unsigned f = 0; f < RK_BEAM_WINDOW_FIELDS; f++) {
         rk_beam_pacer_begin_field(&pllp);
-        rk_beam_pacer_observe_row(&pllp, &clk, 0u, row0_t - 2900u);
+        rk_beam_pacer_observe_row(&pllp, &clk, 0u, row0_t - 2300u);
         rk_beam_pacer_finish_field(&pllp, clk.period_us);
     }
     assert(pllp.pll_trim_ppm > pllp.pll_fit_ppm);

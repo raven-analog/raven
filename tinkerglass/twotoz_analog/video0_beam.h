@@ -214,12 +214,13 @@ struct v0_beam_state {
     volatile int stop_req;
     struct rk_beam_clock clock;
     struct rk_beam_pacer pacer;
+    struct rk_beam_std_tracker std_tracker;
     v0_buf_t *front;
     v0_buf_t *stage;
     uint64_t arming_started_us, arming_push_us, last_progress, target, last_cmd_us;
     uint64_t completed_us, syncing_since, fallback_since, cooldown_until, unlocked_since;
-    uint64_t genlock_pushed_us;
-    uint32_t arming_push_ret;
+    uint64_t genlock_pushed_us, last_row0_ready_us;
+    uint32_t arming_push_ret, last_row0_height;
     uint32_t field, aborted_field, reset, period;
     uint32_t cmd_gen, set_h, set_v, pending_op;
     unsigned next_row, height;
@@ -383,6 +384,8 @@ static void v0_beam_release_stage(struct v0_beam_state *beam)
     }
 }
 
+static uint32_t v0_beam_session_h, v0_beam_session_v;
+
 static void v0_beam_start_mode(struct v0_beam_state *beam, int allow_panel_sync, int mode)
 {
     *beam = (struct v0_beam_state){ .clock_fd = -1, .cmd_fd = -1, .pipe_wr = -1,
@@ -392,6 +395,15 @@ static void v0_beam_start_mode(struct v0_beam_state *beam, int allow_panel_sync,
     beam->state_mu_init = 1;
     rk_beam_pacer_init(&beam->pacer);
     rk_beam_pacer_set_init_window(&beam->pacer, RK_BEAM_INIT_WINDOW_FIELDS);
+    rk_beam_std_init(&beam->std_tracker);
+    if (!V0.timing_modified) {
+        v0_beam_session_h = 0u;
+        v0_beam_session_v = 0u;
+    }
+    if (v0_beam_session_h && v0_beam_session_v && (uint64_t)v0_beam_session_h * v0_beam_session_v >= 4350000ull) {
+        beam->std_tracker.active_h = 288u;
+        beam->std_tracker.confirmed = 1u;
+    }
     if (mode == 1) beam->pacer.phase_aligned = 1u;
     v0_row_cache_reset(&beam->scale_cache[0]);
     v0_row_cache_reset(&beam->scale_cache[1]);
@@ -474,7 +486,12 @@ static void v0_beam_disarm(struct v0_beam_state *beam, struct rk_beam_ring *ring
     beam->tracing = 0;
     if (permanent) {
         beam->failed = 1;
-        v0_beam_request_restore(beam);
+        /* Keep session analog panel timing active on fatal beam fallback; only v0_close_plane restores stock digital timing. */
+        if (beam->clock_thread_up) {
+            pthread_mutex_lock(&beam->mu);
+            beam->pll_trim_req = 0.0;
+            pthread_mutex_unlock(&beam->mu);
+        }
     }
 }
 
@@ -500,7 +517,7 @@ static void v0_beam_stop(struct v0_beam_state *beam, struct rk_beam_ring *ring)
     if (beam->pipe_wr >= 0) close(beam->pipe_wr);
     if (beam->clock_fd >= 0) close(beam->clock_fd);
     rk_pll_trim_close(&beam->pll);
-    v0_restore_panel_mode();
+    /* Session panel timing remains active across beam/genlock/fallback transitions; stock timing is restored in v0_close_plane(). */
     *beam = (struct v0_beam_state){.clock_fd = -1, .cmd_fd = -1, .pipe_wr = -1,
                                     .wake_in_fd = -1, .wake_out_fd = -1};
 }
@@ -539,6 +556,8 @@ static int v0_beam_send_panel_cmd(struct v0_beam_state *beam, struct rk_beam_rin
         return 0;
     }
     V0.timing_modified = 1;
+    v0_beam_session_h = h;
+    v0_beam_session_v = v;
     beam->pending_op = op;
     beam->set_h = h;
     beam->set_v = v;
@@ -725,15 +744,24 @@ static void v0_beam_update(struct v0_beam_state *beam, struct rk_beam_ring *ring
     }
 
     uint64_t now = v0_now_us();
+    uint32_t field_ns = __atomic_load_n(&ring->field_ns, __ATOMIC_RELAXED);
     uint32_t reset = __atomic_load_n(&ring->reset, __ATOMIC_ACQUIRE);
-    if (reset != beam->reset || (height && beam->height && height != beam->height)) {
+    int std_changed = rk_beam_std_update(&beam->std_tracker, height, field_ns);
+    unsigned eff_height = beam->std_tracker.active_h ? beam->std_tracker.active_h : 240u;
+    int is_reset = (reset != beam->reset);
+    if (is_reset || std_changed) {
         beam->reset = reset;
+        if (is_reset) {
+            beam->std_tracker.cand_h = 0u;
+            beam->std_tracker.cand_count = 0u;
+        }
         beam->syncing_since = now;
         v0_beam_release_front(beam);
         rk_beam_pacer_reset_signal(&beam->pacer);
         if (beam->mode == 1) beam->pacer.phase_aligned = 1u;
-        beam->height = height;
+        beam->height = eff_height;
         beam->aborted_field = 0;
+        beam->last_row0_ready_us = 0u;
     }
     /* A command write only queues a request. Require a successful result,
      * matching timing readback and stable sync before arming the front buffer. */
@@ -791,28 +819,33 @@ static void v0_beam_update(struct v0_beam_state *beam, struct rk_beam_ring *ring
 
     if (beam->mode != 1 && !beam->pacer.fallback_whole &&
         !beam->front && !beam->pending_op && now - beam->syncing_since > 3000000u) {
-        uint32_t fns = __atomic_load_n(&ring->field_ns, __ATOMIC_RELAXED);
         v0_beam_disarm(beam, ring, 0, 0);
-        if (!fns) v0_beam_request_restore(beam);
         beam->syncing_since = now;
         beam->cooldown_until = now + RK_BEAM_FALLBACK_RETRY_US;
         beam->unlocked_since = 0;
         return;
     }
 
-    uint32_t field_ns = __atomic_load_n(&ring->field_ns, __ATOMIC_RELAXED);
-
-    /* Switch panel from stock 100 Hz (or wrong standard) to matched 59.94 / 50.00 Hz rate
-     * once camera cadence is locked (field_ns != 0) and any cooldown has elapsed! */
-    if (!rk_beam_clock_matches(&beam->clock, height)) {
+    /* Keep confirmed session panel timing active (nominal 59.94 Hz before first confirmation;
+     * debounced switch to 50 Hz only when PAL is confirmed). If camera phase is already known
+     * during a rate change, predict a target edge near aim_lead_us to avoid an extra phase blink. */
+    if (!rk_beam_clock_matches(&beam->clock, eff_height)) {
         v0_beam_release_front(beam);
         if (!field_ns || (beam->cooldown_until && now < beam->cooldown_until)) {
             beam->syncing_since = now;
             return;
         }
         beam->cooldown_until = 0;
-        if (now - beam->last_cmd_us >= 250000u)
-            (void)v0_beam_send_panel_cmd(beam, ring, V0_BEAM_CMD_RATE, height, 0u);
+        if (now - beam->last_cmd_us >= 250000u) {
+            uint64_t rate_target = (!beam->pacer.phase_aligned && beam->last_row0_ready_us &&
+                                    now >= beam->last_row0_ready_us &&
+                                    now - beam->last_row0_ready_us < 250000u &&
+                                    beam->last_row0_height == eff_height)
+                ? rk_beam_predict_phase_target(beam->last_row0_ready_us, field_ns,
+                                               beam->pacer.aim_lead_us, now + 30000u)
+                : 0u;
+            (void)v0_beam_send_panel_cmd(beam, ring, V0_BEAM_CMD_RATE, eff_height, rate_target);
+        }
         return;
     }
 
@@ -855,6 +888,10 @@ static void v0_beam_update(struct v0_beam_state *beam, struct rk_beam_ring *ring
         if (field == beam->aborted_field) {
             rk_beam_consume(ring);
             continue;
+        }
+        if (!row && s->ready_us) {
+            beam->last_row0_ready_us = s->ready_us;
+            beam->last_row0_height = height;
         }
 
         unsigned top = rk_scale_row_start(row, height, V0_PANEL_H);

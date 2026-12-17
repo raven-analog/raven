@@ -997,6 +997,7 @@ static int run_video0_loop(struct menu_start *start, int lock_fd)
     int allow_panel_sync =
         !(psync_fd >= 0 && read(psync_fd, &psync_setting, 1) == 1 && psync_setting == '0');
     if (psync_fd >= 0) close(psync_fd);
+    V0.timing_allow_sync = allow_panel_sync;
 
     if (v0_load_hal() < 0) {
         stock_ui_restore();

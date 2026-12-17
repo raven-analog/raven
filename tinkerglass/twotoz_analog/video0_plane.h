@@ -106,10 +106,14 @@ static struct {
     uint32_t saved_mode;
     int timing_ready;
     int timing_modified;
+    int timing_owner;             /* 1 while the analog session owns analog panel timing */
+    int timing_required;          /* 1 on profiles (e.g. G3 38460) that must leave stock digital timing */
+    int timing_allow_sync;        /* 1 (default) unless developer/diagnostic mode disables timing */
+    uint32_t session_h, session_v;
     struct rk_canvas_shared *bench;
     char lease_path[256], ack_path[256];
     char lease_keys[40];          /* claimed button codes, "28,158" */
-} V0 = { .plane = -1, .mu = PTHREAD_MUTEX_INITIALIZER, .push_mu = PTHREAD_MUTEX_INITIALIZER, .lease = -1, .return_fd = -1 };
+} V0 = { .plane = -1, .mu = PTHREAD_MUTEX_INITIALIZER, .push_mu = PTHREAD_MUTEX_INITIALIZER, .lease = -1, .return_fd = -1, .timing_allow_sync = 1 };
 
 static char v0_error[128];
 
@@ -374,14 +378,54 @@ static void v0_restore_panel_mode(void)
     if (V0H.output_ctrl) (void)V0H.output_ctrl(V0.disp, 1);
 }
 
+static int v0_apply_timing_words(uint32_t h, uint32_t v)
+{
+    if (!V0.disp || !V0H.timing_set || h <= V0_PANEL_W + 164u || h > 65535u ||
+        v < RK_BEAM_V_MIN || v > RK_BEAM_V_MAX)
+        return -1;
+    static const uint32_t base[V0_T_WORDS] = {
+        237600u, 1920u, 2040u, 2084u, 3465u, 0u, 1080u, 1128u, 1130u, 1144u, 0u, 0u, 0u
+    };
+    uint32_t w[64] = {0};
+    memcpy(w, base, sizeof(base));
+    w[V0_T_H] = h;
+    w[V0_T_V] = v;
+    w[V0_T_VSYNC] = v - RK_BEAM_BLANK_ROWS;
+    w[V0_T_VSYNC_END] = v - (RK_BEAM_BLANK_ROWS - 2u);
+    int ok = (V0H.timing_set(V0.disp, w) == 0);
+    uint32_t check[64] = {0};
+    if (!ok || !V0H.timing_get || V0H.timing_get(V0.disp, check) != 0 ||
+        check[V0_T_H] != h || check[V0_T_V] != v) {
+        if (V0H.wait_sync) (void)V0H.wait_sync(V0.disp);
+        ok = (!V0H.output_ctrl || V0H.output_ctrl(V0.disp, 0) == 0) &&
+             (V0H.timing_set(V0.disp, w) == 0);
+        if (V0H.output_ctrl) {
+            int r = -1;
+            for (int i = 0; i < 20 && (r = V0H.output_ctrl(V0.disp, 1)) != 0; i++)
+                usleep(5000);
+            if (r != 0) ok = 0;
+        }
+        memset(check, 0, sizeof(check));
+        if (ok && V0H.timing_get &&
+            (V0H.timing_get(V0.disp, check) != 0 || check[V0_T_H] != h || check[V0_T_V] != v))
+            ok = 0;
+    }
+    return ok ? 0 : -1;
+}
+
 static void v0_init_panel_timing_state(void)
 {
     V0.saved_mode = V0_MODE_PANEL;
     V0.timing_ready = 0;
     V0.timing_modified = 0;
+    V0.timing_owner = 0;
+    V0.timing_required = 0;
+    V0.session_h = 0u;
+    V0.session_v = 0u;
     char build[PROP_VALUE_MAX] = {0};
     if (!__system_property_get("ro.build.version.incremental", build) || strcmp(build, "38460") != 0)
         return;
+    V0.timing_required = V0.timing_allow_sync ? 1 : 0;
     if (!V0.disp || !V0H.timing_get || !V0H.timing_set || !V0H.mode_get ||
         !V0H.mode_set || !V0H.output_ctrl || !V0H.wait_sync)
         return;
@@ -405,6 +449,28 @@ static void v0_init_panel_timing_state(void)
     }
     if (tw[0] == RK_BEAM_PIXEL_KHZ && tw[1] == V0_PANEL_W && tw[6] == V0_PANEL_H)
         V0.timing_ready = 1;
+}
+
+/* Establish nominal NTSC 59.94 Hz (60000/1001 = 237.6 MHz / (3465 * 1144)) once at session
+ * start before any analog image is presented. Fail cleanly if a required profile cannot switch. */
+static int v0_establish_session_timing(void)
+{
+    if (!V0.timing_allow_sync) return 0;
+    if (V0.timing_required && !V0.timing_ready)
+        return v0_fail("establish analog 59.94 Hz panel timing", ENODEV);
+    if (!V0.timing_ready) return 0;
+    if (v0_apply_timing_words(RK_BEAM_NTSC_H_NOM, RK_BEAM_NTSC_V_NOM) != 0) {
+        if (V0.timing_required) {
+            v0_restore_panel_mode();
+            return v0_fail("set nominal 59.94 Hz panel timing", EIO);
+        }
+        return 0;
+    }
+    V0.timing_modified = 1;
+    V0.timing_owner = 1;
+    V0.session_h = RK_BEAM_NTSC_H_NOM;
+    V0.session_v = RK_BEAM_NTSC_V_NOM;
+    return 0;
 }
 
 static v0_buf_t *v0_borrow_free_buf(void)
@@ -520,6 +586,10 @@ static void v0_close_plane(void)
     V0.active = 0;
     V0.timing_ready = 0;
     V0.timing_modified = 0;
+    V0.timing_owner = 0;
+    V0.timing_required = 0;
+    V0.session_h = 0u;
+    V0.session_v = 0u;
     v0_lease_give();
 }
 
@@ -558,6 +628,10 @@ static int v0_open_plane(int (*should_stop)(void))
     __atomic_store_n(&V0.returned, 0u, __ATOMIC_RELAXED);
     pthread_mutex_unlock(&V0.mu);
     v0_init_panel_timing_state();
+    if (v0_establish_session_timing() < 0) {
+        v0_close_plane();
+        return -1;
+    }
     V0.active = 1;
 #ifdef RK_N3
     if (!getenv("TG_MOD_ID")) V0.marker_until_us = v0_now_us() + 5000000u;
