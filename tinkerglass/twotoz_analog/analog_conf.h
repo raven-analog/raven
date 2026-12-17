@@ -309,7 +309,7 @@ static inline void rk_conf_parse(rk_conf_t *c, const char *text)
     if (pq && !strncmp(pq, "sharp", 5)) c->picture = 1;
     else if (pq && !strncmp(pq, "rescue", 6)) c->picture = 2;
     int ll = rk_kv_int(text, "low_latency", 2);
-    c->low_latency = (ll == 1 || ll == 0) ? 1 : 2;
+    c->low_latency = (ll == 3) ? 3 : (ll == 1 || ll == 0) ? 1 : 2;
 }
 
 static inline int rk_conf_load(rk_conf_t *c)
@@ -343,7 +343,7 @@ static inline int rk_conf_save(const rk_conf_t *c)
         c->topbar == 0 ? "off" : c->topbar == 1 ? "auto" : c->topbar == 3 ? "rapid" : "on",
         rk_osd_mode_name(c->topbar),
         c->aspect == 1 ? "4:3" : c->aspect == 2 ? "16:9" : "auto", rk_picture_name(c->picture),
-        (c->low_latency == 1) ? 1 : 2);
+        (c->low_latency == 3) ? 3 : (c->low_latency == 1) ? 1 : 2);
     int rc = (len > 0 && (size_t)len < sizeof buf) ? rk_write_atomic(path, buf, (size_t)len) : -1;
 #ifndef _WIN32
     if (lfd >= 0) close(lfd);

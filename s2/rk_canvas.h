@@ -5,6 +5,7 @@
 #include <stdint.h>
 #include "rk_bench.h"
 #include "rk_beam.h"
+#include "rk_jit.h"
 #include "rk_osd.h"
 
 #define RK_CANVAS_WIDTH 640u
@@ -132,6 +133,7 @@ struct rk_canvas_shared {
     struct rk_video0_timing video0_timing[RK_VIDEO0_BENCH_STAGES];
     struct rk_beam_ring beam;
     struct rk_osd_state osd;  /* toolbar values; the viewer draws them, never the daemon */
+    struct rk_jit_ring jit;   /* experimental stock-100Hz frameless JIT band metadata */
 };
 
 static inline void rk_canvas_set_rx_us(struct rk_canvas_header *header, uint64_t rx_us)
@@ -215,11 +217,13 @@ static inline unsigned rk_canvas_reserve(struct rk_canvas_shared *shared, uint32
         unsigned front = __atomic_load_n(&shared->front, __ATOMIC_SEQ_CST);
         unsigned reader = __atomic_load_n(&shared->reader, __ATOMIC_SEQ_CST);
         unsigned beam_reader = __atomic_load_n(&shared->beam.reader_slot, __ATOMIC_SEQ_CST);
-        if (slot != front && slot != reader && slot != beam_reader) {
-            /* Publish a fresh generation BEFORE re-checking beam.reader_slot (Dekker fence). */
+        unsigned jit_reader = __atomic_load_n(&shared->jit.reader_slot, __ATOMIC_SEQ_CST);
+        if (slot != front && slot != reader && slot != beam_reader && slot != jit_reader) {
+            /* Publish a fresh generation BEFORE re-checking reader pins (Dekker fence). */
             __atomic_fetch_add(&shared->beam.slot_gen[i], 1u, __ATOMIC_SEQ_CST);
             beam_reader = __atomic_load_n(&shared->beam.reader_slot, __ATOMIC_SEQ_CST);
-            if (slot != beam_reader) return slot;
+            jit_reader = __atomic_load_n(&shared->jit.reader_slot, __ATOMIC_SEQ_CST);
+            if (slot != beam_reader && slot != jit_reader) return slot;
         }
         __atomic_store_n(&reserved[i], 0u, __ATOMIC_SEQ_CST);
     }

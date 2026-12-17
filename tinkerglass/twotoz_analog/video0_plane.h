@@ -863,6 +863,20 @@ static void v0_scale_nv12_span_cached(const uint8_t *base_y, const uint8_t *base
     v0_menu_drop();
 }
 
+static void v0_scale_nv12_span_bilinear(const uint8_t *base_y, const uint8_t *base_uv,
+                                        unsigned height, unsigned avail_end,
+                                        unsigned top_y, unsigned bot_y,
+                                        unsigned top_uv, unsigned bot_uv,
+                                        uint8_t *y_plane, uint8_t *uv_plane, uint32_t stride)
+{
+    struct v0_layers layers = {__atomic_load_n(&v0_osd, __ATOMIC_ACQUIRE), v0_menu_take(), v0_marker_active()};
+    v0_resample_bilinear(v0_width, base_y, height, avail_end, top_y, bot_y, 0u,
+                         y_plane, stride, &layers, v0_active, v0_blend);
+    v0_resample_bilinear(v0_width, base_uv, height / 2u, (avail_end + 1u) / 2u, top_uv, bot_uv, 1u,
+                         uv_plane, stride, &layers, v0_active, v0_blend);
+    v0_menu_drop();
+}
+
 static void v0_scale_nv12_rows_cached(const uint8_t *src_y, const uint8_t *src_uv,
                                       unsigned height, unsigned first, unsigned end, unsigned top_mask,
                                       uint8_t *y_plane, uint8_t *uv_plane, uint32_t stride,

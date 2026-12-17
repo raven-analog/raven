@@ -1,0 +1,482 @@
+/* SPDX-License-Identifier: AGPL-3.0-or-later
+ *
+ * Experimental frameless Just-In-Time (JIT) scanout renderer on stock ~100 Hz timing.
+ *
+ * Strictly separate from synchronized Beam Racing and media0_pll genlock:
+ * - Observes stock VSync edges read-only (never calls timing_set, output_ctrl(0), or pll_trim).
+ * - Requires G3 (build 38460) stock ~100 Hz timing; falls back coherently to whole-field on
+ *   unqualified profiles (e.g. N3) or excessive scanout jitter.
+ * - Schedules latest-generation bands (2/4/8 source rows) into verified safe scanout windows.
+ */
+#ifndef RK_VIDEO0_JIT_H
+#define RK_VIDEO0_JIT_H
+
+#include <errno.h>
+#include <fcntl.h>
+#include <pthread.h>
+#include <sched.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/resource.h>
+#include <sys/system_properties.h>
+#include <unistd.h>
+#ifndef _WIN32
+#include <poll.h>
+#include <sys/eventfd.h>
+#endif
+#include "rk_jit.h"
+
+struct v0_jit_clock_msg {
+    struct rk_beam_clock clock;
+    uint32_t jitter_ema_us;
+};
+
+struct v0_jit_state {
+    int clock_fd;
+    int pipe_wr;
+    pthread_t clock_tid;
+    int clock_thread_up;
+    volatile int stop_req;
+
+    struct rk_beam_clock clock;
+    uint32_t jitter_ema_us;
+    uint32_t consec_unsafe;
+    int fallback_whole;
+    int g3_qualified;
+    int active;
+
+    v0_buf_t *front;
+    uint64_t arming_started_us;
+    uint64_t arming_push_us;
+    uint64_t completed_us;
+    uint32_t arming_push_ret;
+    unsigned height;
+    int seed;
+
+    uint32_t rendered_gen[RK_JIT_MAX_BANDS];
+    struct rk_jit_band snap[RK_JIT_MAX_BANDS];
+    const struct rk_nv12_frame *frames;
+    struct v0_row_cache scale_cache[2];
+
+    uint32_t cubic_cost_us;
+    uint32_t bilin_cost_us;
+    uint32_t next_wait_us;
+
+    pthread_t worker_tid;
+    pthread_mutex_t state_mu;
+    int state_mu_init;
+    int worker_up;
+    int wake_in_fd;
+    int wake_out_fd;
+    struct rk_jit_ring *worker_ring;
+    const struct rk_beam_ring *worker_beam_ring;
+    const uint32_t *worker_seq_ptr;
+    uint32_t worker_height;
+    uint32_t last_fwd_seq;
+};
+
+static void v0_jit_flush(const uint8_t *plane, unsigned stride, unsigned first, unsigned end)
+{
+#if defined(__aarch64__)
+    for (unsigned row = first; row < end; row++)
+        for (unsigned x = 0; x < V0_PANEL_W; x += 64u)
+            __asm__ volatile("dc cvac, %0" :: "r"(plane + (size_t)row * stride + x) : "memory");
+    __asm__ volatile("dsb sy" ::: "memory");
+#else
+    (void)plane; (void)stride; (void)first; (void)end;
+#endif
+}
+
+/* Read-only stock ~100 Hz VSync observer thread. Never modifies panel timing, PLL, or OLED output. */
+static void *v0_jit_clock_thread(void *arg)
+{
+    struct v0_jit_state *jit = (struct v0_jit_state *)arg;
+#ifndef _WIN32
+    struct sched_param sp = { .sched_priority = 1 };
+    if (pthread_setschedparam(pthread_self(), SCHED_FIFO, &sp) != 0)
+        (void)setpriority(PRIO_PROCESS, 0, -16);
+#endif
+    uint64_t previous = 0u, est_edge = 0u;
+    unsigned stable = 0u, bad_delta = 0u;
+    uint32_t jitter_ema = RK_JIT_JITTER_BASE_US;
+
+    while (!jit->stop_req && V0.disp && V0H.timing_get && V0H.wait_sync) {
+        uint32_t w[64] = {0};
+        if (V0H.timing_get(V0.disp, w) || w[0] != RK_BEAM_PIXEL_KHZ || w[1] != V0_PANEL_W ||
+            w[4] <= V0_PANEL_W || w[4] > 65535u || w[6] != V0_PANEL_H ||
+            w[9] < V0_PANEL_H + 8u || w[9] > 2000u) {
+            stable = 0u;
+            est_edge = 0u;
+            usleep(10000);
+            continue;
+        }
+        uint32_t blank = (w[9] > w[7] && w[9] - w[7] <= 128u) ? (w[9] - w[7]) : RK_BEAM_BLANK_ROWS;
+        uint32_t period = (uint32_t)((double)w[4] * (double)w[9] * 1000.0 / (double)w[0] + 0.5);
+
+        if (V0H.wait_sync(V0.disp)) {
+            stable = 0u;
+            est_edge = 0u;
+            usleep(10000);
+            continue;
+        }
+        uint64_t now = v0_now_us();
+        if (stable >= 4u && est_edge && period) {
+            uint64_t k = (now > est_edge) ? ((now - est_edge + period / 2u) / period) : 0u;
+            int64_t err = (k > 0u && k < 100u)
+                ? ((int64_t)now - (int64_t)(est_edge + k * period))
+                : 999999;
+            int64_t aerr = err < 0 ? -err : err;
+            if (aerr <= 2500) {
+                jitter_ema = (jitter_ema * 7u + (uint32_t)aerr) / 8u;
+                bad_delta = 0u;
+                est_edge = rk_beam_clock_track(est_edge, period, now);
+            } else if (++bad_delta >= 4u) {
+                stable = 0u;
+                bad_delta = 0u;
+                est_edge = now;
+            } else {
+                est_edge += period;
+            }
+        } else {
+            uint64_t delta = now - previous;
+            if (previous && delta + 400u >= period && delta <= period + 800u) {
+                stable++;
+                est_edge = rk_beam_clock_track(est_edge ? est_edge : previous, period, now);
+            } else {
+                stable = 0u;
+                est_edge = now;
+            }
+            bad_delta = 0u;
+        }
+        previous = now;
+
+        struct v0_jit_clock_msg msg = {
+            .clock = { stable >= 4u ? est_edge : 0u, period, w[9], blank },
+            .jitter_ema_us = jitter_ema,
+        };
+        if (jit->pipe_wr >= 0 &&
+            write(jit->pipe_wr, &msg, sizeof(msg)) < 0 &&
+            errno != EAGAIN && errno != EINTR)
+            break;
+    }
+    return NULL;
+}
+
+static void v0_jit_release_front(struct v0_jit_state *jit)
+{
+    if (jit && jit->front) {
+        v0_retire_beam_front(jit->front);
+        jit->front = NULL;
+    }
+    if (jit) {
+        jit->arming_started_us = 0u;
+        jit->arming_push_us = 0u;
+        jit->arming_push_ret = 0u;
+        jit->completed_us = 0u;
+        jit->seed = 0;
+    }
+}
+
+static void v0_jit_start(struct v0_jit_state *jit, struct rk_jit_ring *ring)
+{
+    *jit = (struct v0_jit_state){
+        .clock_fd = -1, .pipe_wr = -1, .wake_in_fd = -1, .wake_out_fd = -1,
+        .cubic_cost_us = RK_JIT_CUBIC_COST_DEF_US,
+        .bilin_cost_us = RK_JIT_BILIN_COST_DEF_US,
+        .jitter_ema_us = RK_JIT_JITTER_BASE_US,
+        .next_wait_us = 1000u,
+    };
+    pthread_mutex_init(&jit->state_mu, NULL);
+    jit->state_mu_init = 1;
+    v0_row_cache_reset(&jit->scale_cache[0]);
+    v0_row_cache_reset(&jit->scale_cache[1]);
+
+    char build[PROP_VALUE_MAX] = {0};
+    jit->g3_qualified =
+        (__system_property_get("ro.build.version.incremental", build) > 0 &&
+         strcmp(build, "38460") == 0);
+
+    if (ring) {
+        __atomic_store_n(&ring->span_rows, RK_JIT_SPAN_ROWS_DEF, __ATOMIC_RELAXED);
+        __atomic_store_n(&ring->reader_slot, 0u, __ATOMIC_SEQ_CST);
+        __atomic_store_n(&ring->enabled, jit->g3_qualified ? 1u : 0u, __ATOMIC_RELEASE);
+    }
+
+    if (!jit->g3_qualified) {
+        /* N3 stock timing is not assumed to match G3 100 Hz; hold coherent whole-field fallback. */
+        jit->fallback_whole = 1;
+        return;
+    }
+
+    if (!V0.disp || !V0H.wait_sync || !V0H.timing_get) return;
+    int fds[2] = {-1, -1};
+    if (pipe(fds) < 0) return;
+    if (fcntl(fds[0], F_SETFL, O_NONBLOCK) < 0 || fcntl(fds[1], F_SETFL, O_NONBLOCK) < 0 ||
+        fcntl(fds[0], F_SETFD, FD_CLOEXEC) < 0 || fcntl(fds[1], F_SETFD, FD_CLOEXEC) < 0) {
+        close(fds[0]);
+        close(fds[1]);
+        return;
+    }
+    jit->clock_fd = fds[0];
+    jit->pipe_wr = fds[1];
+    jit->stop_req = 0;
+    if (pthread_create(&jit->clock_tid, NULL, v0_jit_clock_thread, jit) != 0) {
+        close(fds[0]);
+        close(fds[1]);
+        jit->clock_fd = -1;
+        jit->pipe_wr = -1;
+        return;
+    }
+    jit->clock_thread_up = 1;
+}
+
+static void v0_jit_stop(struct v0_jit_state *jit, struct rk_jit_ring *ring)
+{
+    if (!jit) return;
+    jit->stop_req = 1;
+    if (jit->worker_up) {
+        pthread_join(jit->worker_tid, NULL);
+        jit->worker_up = 0;
+    }
+    if (ring) {
+        __atomic_store_n(&ring->enabled, 0u, __ATOMIC_RELEASE);
+        __atomic_store_n(&ring->reader_slot, 0u, __ATOMIC_SEQ_CST);
+    }
+    v0_jit_release_front(jit);
+    if (jit->clock_thread_up) {
+        pthread_join(jit->clock_tid, NULL);
+        jit->clock_thread_up = 0;
+    }
+    if (jit->state_mu_init) {
+        pthread_mutex_destroy(&jit->state_mu);
+        jit->state_mu_init = 0;
+    }
+    if (jit->wake_out_fd >= 0) close(jit->wake_out_fd);
+    if (jit->pipe_wr >= 0) close(jit->pipe_wr);
+    if (jit->clock_fd >= 0) close(jit->clock_fd);
+    *jit = (struct v0_jit_state){ .clock_fd = -1, .pipe_wr = -1, .wake_in_fd = -1, .wake_out_fd = -1 };
+}
+
+static int v0_jit_render_band(struct v0_jit_state *jit, struct rk_jit_ring *ring,
+                              const struct rk_beam_ring *beam_ring,
+                              const struct rk_jit_band *b,
+                              unsigned height, int use_bilinear)
+{
+    if (!jit->front || !jit->frames || b->slot < 1u || b->slot > RK_BEAM_CANVAS_SLOTS)
+        return 0;
+
+    /* Zero-copy Dekker pin: claim jit->reader_slot BEFORE verifying slot_gen. */
+    __atomic_store_n(&ring->reader_slot, (uint32_t)b->slot, __ATOMIC_SEQ_CST);
+    if (beam_ring &&
+        __atomic_load_n(&beam_ring->slot_gen[b->slot - 1u], __ATOMIC_SEQ_CST) != b->slot_gen) {
+        __atomic_store_n(&ring->reader_slot, 0u, __ATOMIC_SEQ_CST);
+        return 0;
+    }
+
+    const struct rk_nv12_pixels *px = &jit->frames[b->slot - 1u].pixels;
+    unsigned top_y = rk_scale_row_start(b->row, height, V0_PANEL_H);
+    unsigned bot_y = rk_scale_row_start(b->end, height, V0_PANEL_H);
+    unsigned top_uv = rk_scale_row_start(b->row / 2u, height / 2u, V0_PANEL_H / 2u);
+    unsigned bot_uv = rk_scale_row_start((b->end + 1u) / 2u, height / 2u, V0_PANEL_H / 2u);
+    if (bot_y > V0_PANEL_H) bot_y = V0_PANEL_H;
+    if (bot_uv > V0_PANEL_H / 2u) bot_uv = V0_PANEL_H / 2u;
+
+    v0_vshift = b->vshift;
+    uint64_t t0 = v0_now_us();
+    if (use_bilinear) {
+        v0_scale_nv12_span_bilinear(px->y, px->uv, height, b->end,
+                                    top_y, bot_y, top_uv, bot_uv,
+                                    jit->front->y, jit->front->uv, jit->front->stride);
+    } else {
+        v0_scale_nv12_span_cached(px->y, px->uv, height, b->end,
+                                  top_y, bot_y, top_uv, bot_uv,
+                                  jit->front->y, jit->front->uv, jit->front->stride,
+                                  jit->scale_cache, b->field);
+    }
+    __atomic_store_n(&ring->reader_slot, 0u, __ATOMIC_SEQ_CST);
+
+    if (bot_y > top_y) v0_jit_flush(jit->front->y, jit->front->stride, top_y, bot_y);
+    if (bot_uv > top_uv) v0_jit_flush(jit->front->uv, jit->front->stride, top_uv, bot_uv);
+
+    uint64_t t1 = v0_now_us();
+    uint32_t dur = (t1 > t0) ? (uint32_t)(t1 - t0) : 1u;
+    if (use_bilinear) {
+        jit->bilin_cost_us = (jit->bilin_cost_us * 7u + dur) / 8u;
+        __atomic_store_n(&ring->bilinear_ema_us, jit->bilin_cost_us, __ATOMIC_RELAXED);
+        __atomic_add_fetch(&ring->bilinear_spans, 1u, __ATOMIC_RELAXED);
+    } else {
+        jit->cubic_cost_us = (jit->cubic_cost_us * 7u + dur) / 8u;
+        __atomic_store_n(&ring->scaler_ema_us, jit->cubic_cost_us, __ATOMIC_RELAXED);
+    }
+
+    uint32_t next_span = rk_jit_adaptive_span_rows(jit->cubic_cost_us, jit->jitter_ema_us,
+                                                   jit->clock.period_us);
+    __atomic_store_n(&ring->span_rows, next_span, __ATOMIC_RELAXED);
+
+    if (b->ready_us && t1 >= b->ready_us) {
+        uint32_t age = (uint32_t)(t1 - b->ready_us);
+        rk_jit_hist_record(ring, age);
+        __atomic_store_n(&ring->age_p50_us, rk_jit_hist_pct_us(ring->age_hist, 5000u), __ATOMIC_RELAXED);
+        __atomic_store_n(&ring->age_p95_us, rk_jit_hist_pct_us(ring->age_hist, 9500u), __ATOMIC_RELAXED);
+        __atomic_store_n(&ring->age_p99_us, rk_jit_hist_pct_us(ring->age_hist, 9900u), __ATOMIC_RELAXED);
+    }
+    __atomic_add_fetch(&ring->shown_spans, 1u, __ATOMIC_RELAXED);
+    jit->completed_us = t1;
+    return 1;
+}
+
+static void v0_jit_update(struct v0_jit_state *jit, struct rk_jit_ring *ring,
+                          const struct rk_beam_ring *beam_ring, unsigned height)
+{
+    if (!jit || !ring || !jit->g3_qualified) return;
+    if (jit->clock_fd >= 0) {
+        struct v0_jit_clock_msg sample = {0};
+        ssize_t n;
+        while ((n = read(jit->clock_fd, &sample, sizeof(sample))) == sizeof(sample)) {
+            jit->clock = sample.clock;
+            jit->jitter_ema_us = sample.jitter_ema_us;
+            __atomic_store_n(&ring->jitter_ema_us, jit->jitter_ema_us, __ATOMIC_RELAXED);
+        }
+        if (n == 0) {
+            jit->fallback_whole = 1;
+            v0_jit_release_front(jit);
+            close(jit->clock_fd);
+            jit->clock_fd = -1;
+            return;
+        }
+    }
+
+    if (height != 240u && height != 288u) {
+        if (jit->front) v0_jit_release_front(jit);
+        return;
+    }
+    if (jit->height != height) {
+        jit->height = height;
+        memset(jit->rendered_gen, 0, sizeof(jit->rendered_gen));
+    }
+
+    uint64_t now = v0_now_us();
+    int clock_ok = rk_jit_clock_is_stock_100hz(&jit->clock) &&
+                   jit->jitter_ema_us <= RK_JIT_JITTER_MAX_US &&
+                   jit->clock.edge_us && now >= jit->clock.edge_us &&
+                   now - jit->clock.edge_us <= 4u * jit->clock.period_us;
+    if (!clock_ok) {
+        if (++jit->consec_unsafe >= RK_JIT_MAX_CONSEC_UNSAFE) {
+            jit->fallback_whole = 1;
+            v0_jit_release_front(jit);
+            __atomic_add_fetch(&ring->fallback_frames, 1u, __ATOMIC_RELAXED);
+        }
+        return;
+    }
+    jit->consec_unsafe = 0u;
+    jit->fallback_whole = 0;
+
+    if (!jit->front) {
+        jit->seed = 1;
+        return;
+    }
+
+    if (!jit->active) {
+        if (!v0_beam_front_active(jit->front, jit->arming_push_us, jit->arming_push_ret, jit->clock.edge_us)) {
+            if (jit->arming_started_us && now > jit->arming_started_us + 250000u)
+                v0_jit_release_front(jit);
+            return;
+        }
+        jit->active = 1;
+    }
+
+    /* Snapshot latest generation metadata without any FIFO stalling. */
+    unsigned num_bands = (height + RK_JIT_SPAN_ROWS_MIN - 1u) / RK_JIT_SPAN_ROWS_MIN;
+    if (num_bands > RK_JIT_MAX_BANDS) num_bands = RK_JIT_MAX_BANDS;
+    for (unsigned i = 0u; i < num_bands; i++) {
+        if (!rk_jit_band_read(ring, i, &jit->snap[i]))
+            jit->snap[i].gen = 0u;
+    }
+
+    for (unsigned step = 0u; step < 8u; step++) {
+        now = v0_now_us();
+        struct rk_jit_opportunity opp = {0};
+        uint32_t wait_us = 2000u;
+        int idx = rk_jit_pick_next_band(jit->snap, jit->rendered_gen, num_bands, height,
+                                        &jit->clock, now, jit->cubic_cost_us, jit->bilin_cost_us,
+                                        jit->jitter_ema_us, 1, &opp, &wait_us);
+        jit->next_wait_us = wait_us;
+        if (idx < 0) {
+            if (wait_us < UINT32_MAX && wait_us > 0u && wait_us < jit->clock.period_us)
+                __atomic_add_fetch(&ring->deferred_spans, 1u, __ATOMIC_RELAXED);
+            break;
+        }
+        const struct rk_jit_band *b = &jit->snap[idx];
+        uint32_t skipped = (b->gen > jit->rendered_gen[idx] + 1u && jit->rendered_gen[idx] > 0u)
+            ? (b->gen - jit->rendered_gen[idx] - 1u) : 0u;
+        if (skipped) __atomic_add_fetch(&ring->coalesced_spans, skipped, __ATOMIC_RELAXED);
+
+        if (v0_jit_render_band(jit, ring, beam_ring, b, height, opp.use_bilinear))
+            jit->rendered_gen[idx] = b->gen;
+        else
+            jit->rendered_gen[idx] = b->gen; /* stale/reused slot: skip old generation safely */
+    }
+}
+
+#ifndef _WIN32
+static void *v0_jit_worker_thread(void *arg)
+{
+    struct v0_jit_state *jit = (struct v0_jit_state *)arg;
+    struct sched_param sp = { .sched_priority = 1 };
+    if (pthread_setschedparam(pthread_self(), SCHED_FIFO, &sp) != 0)
+        (void)setpriority(PRIO_PROCESS, 0, -16);
+    while (!jit->stop_req) {
+        int timeout_ms = (jit->next_wait_us && jit->next_wait_us < 10000u)
+            ? (int)((jit->next_wait_us + 999u) / 1000u) : 5;
+        struct pollfd pfd = { .fd = jit->wake_in_fd, .events = POLLIN };
+        int r = poll(&pfd, 1, timeout_ms);
+        if (jit->stop_req) break;
+        if (r > 0 && (pfd.revents & POLLIN)) {
+            uint64_t wake;
+            (void)read(jit->wake_in_fd, &wake, sizeof(wake));
+        }
+        if (jit->worker_ring) {
+            uint32_t h = __atomic_load_n(&jit->worker_height, __ATOMIC_ACQUIRE);
+            pthread_mutex_lock(&jit->state_mu);
+            v0_jit_update(jit, jit->worker_ring, jit->worker_beam_ring, h);
+            pthread_mutex_unlock(&jit->state_mu);
+        }
+        if (jit->worker_seq_ptr && jit->wake_out_fd >= 0) {
+            uint32_t seq = __atomic_load_n(jit->worker_seq_ptr, __ATOMIC_ACQUIRE);
+            if (seq != jit->last_fwd_seq) {
+                jit->last_fwd_seq = seq;
+                uint64_t w = 1u;
+                (void)write(jit->wake_out_fd, &w, sizeof(w));
+            }
+        }
+    }
+    return NULL;
+}
+
+static int v0_jit_worker_start(struct v0_jit_state *jit, int wake_in_fd,
+                               struct rk_jit_ring *ring, const struct rk_beam_ring *beam_ring,
+                               const uint32_t *seq_ptr)
+{
+    if (!jit || jit->worker_up || wake_in_fd < 0 || !ring || !jit->g3_qualified || jit->clock_fd < 0)
+        return -1;
+    int out_fd = eventfd(1, EFD_NONBLOCK | EFD_CLOEXEC);
+    if (out_fd < 0) return -1;
+    jit->wake_in_fd = wake_in_fd;
+    jit->wake_out_fd = out_fd;
+    jit->worker_ring = ring;
+    jit->worker_beam_ring = beam_ring;
+    jit->worker_seq_ptr = seq_ptr;
+    jit->last_fwd_seq = seq_ptr ? __atomic_load_n(seq_ptr, __ATOMIC_ACQUIRE) : 0u;
+    if (pthread_create(&jit->worker_tid, NULL, v0_jit_worker_thread, jit) != 0) {
+        close(out_fd);
+        jit->wake_out_fd = -1;
+        jit->wake_in_fd = -1;
+        return -1;
+    }
+    jit->worker_up = 1;
+    return 0;
+}
+#endif
+
+#endif

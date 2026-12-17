@@ -1,0 +1,353 @@
+"""Regression tests and discrete-event simulation for Issue #80:
+Experimental frameless JIT scanout renderer on stock 100 Hz panel timing.
+"""
+from __future__ import annotations
+
+import subprocess
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+MOD = ROOT / "tinkerglass" / "twotoz_analog"
+S2_DIR = ROOT / "s2"
+
+
+def _write_stubs(stubs: Path) -> None:
+    (stubs / "sys").mkdir(parents=True, exist_ok=True)
+    if sys.platform == "win32":
+        (stubs / "pthread.h").write_text(
+            "#pragma once\n"
+            "typedef int pthread_t;\n"
+            "typedef int pthread_mutex_t;\n"
+            "typedef int pthread_cond_t;\n"
+            "typedef int pthread_attr_t;\n"
+            "struct sched_param { int sched_priority; };\n"
+            "#define PTHREAD_MUTEX_INITIALIZER 0\n"
+            "#define PTHREAD_COND_INITIALIZER 0\n"
+            "#define SCHED_FIFO 1\n"
+            "#define PTHREAD_CREATE_DETACHED 0\n"
+            "static inline int pthread_mutex_init(pthread_mutex_t *m, const void *a){(void)m;(void)a;return 0;}\n"
+            "static inline int pthread_mutex_destroy(pthread_mutex_t *m){(void)m;return 0;}\n"
+            "static inline int pthread_mutex_lock(pthread_mutex_t *m){(void)m;return 0;}\n"
+            "static inline int pthread_mutex_unlock(pthread_mutex_t *m){(void)m;return 0;}\n"
+            "static inline int pthread_cond_wait(pthread_cond_t *c, pthread_mutex_t *m){(void)c;(void)m;return 0;}\n"
+            "static inline int pthread_cond_broadcast(pthread_cond_t *c){(void)c;return 0;}\n"
+            "static inline int pthread_create(pthread_t *t, const void *a, void *(*f)(void *), void *arg)"
+            "{(void)t;(void)a;(void)f;(void)arg;return -1;}\n"
+            "static inline int pthread_join(pthread_t t, void **r){(void)t;(void)r;return 0;}\n"
+            "static inline pthread_t pthread_self(void){return 0;}\n"
+            "static inline int pthread_setschedparam(pthread_t t, int p, const struct sched_param *s){(void)t;(void)p;(void)s;return 0;}\n"
+            "static inline int pthread_attr_init(pthread_attr_t *a){(void)a;return 0;}\n"
+            "static inline int pthread_attr_destroy(pthread_attr_t *a){(void)a;return 0;}\n"
+            "static inline int pthread_attr_setdetachstate(pthread_attr_t *a, int d){(void)a;(void)d;return 0;}\n",
+            encoding="utf-8",
+        )
+        (stubs / "poll.h").write_text(
+            "#pragma once\nstruct pollfd { int fd; short events; short revents; };\n#define POLLIN 1\n"
+            "static inline int poll(struct pollfd *p, unsigned long n, int t){(void)p;(void)n;(void)t;return 0;}\n",
+            encoding="utf-8",
+        )
+        (stubs / "sched.h").write_text("#pragma once\n", encoding="utf-8")
+        (stubs / "sys" / "eventfd.h").write_text(
+            "#pragma once\n#define EFD_NONBLOCK 0\n#define EFD_CLOEXEC 0\n"
+            "static inline int eventfd(unsigned int i, int f){(void)i;(void)f;return -1;}\n",
+            encoding="utf-8",
+        )
+        (stubs / "sys" / "resource.h").write_text(
+            "#pragma once\n#define PRIO_PROCESS 0\n"
+            "static inline int setpriority(int w, int who, int p){(void)w;(void)who;(void)p;return 0;}\n",
+            encoding="utf-8",
+        )
+        (stubs / "dlfcn.h").write_text(
+            "#pragma once\n#define RTLD_NOW 0\n#define RTLD_GLOBAL 0\n"
+            "static inline void *dlopen(const char *p, int m){(void)p;(void)m;return 0;}\n"
+            "static inline void *dlsym(void *h, const char *n){(void)h;(void)n;return 0;}\n",
+            encoding="utf-8",
+        )
+        (stubs / "sys" / "file.h").write_text(
+            "#pragma once\n#define LOCK_EX 2\n#define LOCK_NB 4\n"
+            "static inline int flock(int fd, int op){(void)fd;(void)op;return 0;}\n",
+            encoding="utf-8",
+        )
+    (stubs / "sys" / "system_properties.h").write_text(
+        "#pragma once\n#define PROP_VALUE_MAX 92\n"
+        "extern const char *test_build_id;\n"
+        "static inline int __system_property_get(const char *k, char *v) {\n"
+        "    if (k && !strcmp(k, \"ro.build.version.incremental\") && test_build_id) {\n"
+        "        strcpy(v, test_build_id); return (int)strlen(v);\n"
+        "    }\n"
+        "    v[0] = 0; return 0;\n"
+        "}\n",
+        encoding="utf-8",
+    )
+
+
+def test_jit_scanout_scheduler_ownership_and_simulation(tmp_path):
+    stubs = tmp_path / "stubs"
+    _write_stubs(stubs)
+
+    src = tmp_path / "test_jit.c"
+    exe = tmp_path / ("test_jit.exe" if sys.platform == "win32" else "test_jit")
+    src.write_text(
+        r"""
+#include <assert.h>
+#include <errno.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+const char *test_build_id = "38460";
+
+#ifdef _WIN32
+#include <BaseTsd.h>
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <time.h>
+typedef SSIZE_T ssize_t;
+static inline int pipe(int fds[2]) { (void)fds; return -1; }
+static inline int usleep(unsigned u) { (void)u; return 0; }
+#define EFD_NONBLOCK 0
+#define EFD_CLOEXEC 0
+#define O_NONBLOCK 0
+#define O_CLOEXEC 0
+#define F_SETFL 0
+#define F_SETFD 0
+#define FD_CLOEXEC 0
+static inline int fcntl(int f, int c, ...) { (void)f; (void)c; return 0; }
+static ssize_t pwrite(int fd, const void *buf, size_t n, long off) { (void)fd;(void)buf;(void)off;return (ssize_t)n; }
+#else
+#include <dlfcn.h>
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <time.h>
+#include <unistd.h>
+#endif
+
+#include "video0_plane.h"
+#include "video0_jit.h"
+
+static uint8_t g_dst_y[V0_PANEL_H][2048];
+static uint8_t g_dst_uv[V0_PANEL_H / 2][2048];
+
+int main(void) {
+    /* 1. Dekker zero-copy pin safety between rk_canvas_reserve and jit.reader_slot */
+    static struct rk_canvas_shared shared;
+    uint32_t reserved[RK_CANVAS_SLOTS] = {0};
+    shared.jit.reader_slot = 1u;
+    unsigned got = rk_canvas_reserve(&shared, reserved);
+    assert(got != 1u && got >= 2u);
+    rk_canvas_release_slot(reserved, got);
+    shared.jit.reader_slot = 0u;
+
+    /* 2. G3 vs N3 qualification & read-only timing invariance */
+    struct v0_jit_state jit;
+    test_build_id = "29024";
+    v0_jit_start(&jit, &shared.jit);
+    assert(!jit.g3_qualified && jit.fallback_whole && shared.jit.enabled == 0u);
+    v0_jit_stop(&jit, &shared.jit);
+
+    test_build_id = "38460";
+    v0_jit_start(&jit, &shared.jit);
+    assert(jit.g3_qualified && shared.jit.enabled == 1u && !jit.fallback_whole);
+    v0_jit_stop(&jit, &shared.jit);
+
+    /* 3. Deadline-aware bilinear fallback produces accurate span pixels when bicubic slack is tight */
+    struct rk_beam_clock clk = { .edge_us = 1000000u, .period_us = 10000u, .total_rows = 1092u, .blank_rows = 12u };
+    unsigned top = 500u, bot = 520u;
+    uint64_t next_scan = rk_beam_row_time(&clk, 1010000u, top);
+    /* Place now such that cubic (220us) violates guard, while bilinear (70us) fits cleanly */
+    uint64_t guard = RK_JIT_PREFETCH_GUARD_US + RK_JIT_JITTER_BASE_US;
+    uint64_t dl = next_scan - guard;
+    struct rk_jit_opportunity opp = {0};
+    assert(rk_jit_safe_opportunity(&clk, dl - 100u, top, bot, 220u, 70u, RK_JIT_JITTER_BASE_US, &opp) == 1);
+    assert(opp.safe_now == 1 && opp.use_bilinear == 1 && opp.edge_us == 1010000u);
+
+    static struct rk_nv12_pixels src_px;
+    memset(src_px.y, 180, sizeof(src_px.y));
+    memset(src_px.uv, 112, sizeof(src_px.uv));
+    memset(g_dst_y, 0, sizeof(g_dst_y));
+    memset(g_dst_uv, 0, sizeof(g_dst_uv));
+    v0_scale_nv12_span_bilinear(src_px.y, src_px.uv, 240u, 40u,
+                                108u, 144u, 54u, 72u,
+                                &g_dst_y[0][0], &g_dst_uv[0][0], 2048u);
+    assert(g_dst_y[120][500] == 180 && g_dst_uv[60][500] == 112);
+    assert(g_dst_y[107][500] == 0 && g_dst_y[144][500] == 0);
+
+    /* 4. Out-of-order / cross-field execution + stale coalescing (never blocks FIFO on missing band 0) */
+    memset(&shared, 0, sizeof(shared));
+    test_build_id = "38460";
+    v0_jit_start(&jit, &shared.jit);
+    jit.frames = shared.frames;
+    static v0_buf_t front_buf = { .y = &g_dst_y[0][0], .uv = &g_dst_uv[0][0], .stride = 2048u };
+    jit.front = &front_buf;
+    jit.active = 1;
+    uint64_t base_us = v0_now_us();
+    jit.clock = clk;
+    jit.clock.edge_us = base_us;
+    shared.beam.slot_gen[0] = 7u;
+    memset(shared.frames[0].pixels.y, 200, sizeof(shared.frames[0].pixels.y));
+    memset(shared.frames[0].pixels.uv, 128, sizeof(shared.frames[0].pixels.uv));
+    /* Publish band 10 twice before band 0 ever arrives -> band 10 renders latest gen without waiting! */
+    struct rk_jit_band b10 = { .field = 1u, .slot_gen = 7u, .slot = 1u, .row = 20u, .end = 24u, .height = 240u, .ready_us = base_us - 1000u };
+    rk_jit_band_write(&shared.jit, 20u / RK_JIT_SPAN_ROWS_MIN, &b10);
+    b10.field = 2u; b10.ready_us = base_us - 200u;
+    rk_jit_band_write(&shared.jit, 20u / RK_JIT_SPAN_ROWS_MIN, &b10);
+    v0_jit_update(&jit, &shared.jit, &shared.beam, 240u);
+    assert(shared.jit.shown_spans == 1u);
+    assert(jit.rendered_gen[20u / RK_JIT_SPAN_ROWS_MIN] == 2u);
+    assert(g_dst_y[90][400] > 0);
+    v0_jit_stop(&jit, &shared.jit);
+
+    /* 5. Excessive jitter triggers coherent stock-100Hz whole-field fallback without crashing */
+    test_build_id = "38460";
+    v0_jit_start(&jit, &shared.jit);
+    jit.clock = clk;
+    jit.jitter_ema_us = RK_JIT_JITTER_MAX_US + 500u;
+    jit.front = &front_buf;
+    for (unsigned k = 0; k < RK_JIT_MAX_CONSEC_UNSAFE; k++) {
+        jit.clock.edge_us = v0_now_us();
+        v0_jit_update(&jit, &shared.jit, &shared.beam, 240u);
+    }
+    assert(jit.fallback_whole == 1 && jit.front == NULL && shared.jit.fallback_frames >= 1u);
+    v0_jit_stop(&jit, &shared.jit);
+
+    /* 6. Discrete-event simulation across PAL & NTSC, all phases (0..9ms), micro-stripes (2/4/8),
+     *    dropped rows, CPU jitter, motion (SAD) and VTX signal loss -> verify 0 unsafe writes. */
+    const unsigned span_opts[3] = { 2u, 4u, 8u };
+    const unsigned heights[2] = { 240u, 288u };
+    const uint32_t cam_periods[2] = { 16683u, 20000u };
+    uint32_t global_hazards = 0u;
+    for (int hi = 0; hi < 2; hi++) {
+        unsigned H = heights[hi];
+        uint32_t cam_T = cam_periods[hi];
+        for (int si = 0; si < 3; si++) {
+            unsigned S = span_opts[si];
+            uint32_t hist[RK_JIT_AGE_BINS] = {0};
+            uint32_t scan_hist[RK_JIT_AGE_BINS] = {0};
+            uint32_t total_writes = 0u, total_bilin = 0u, max_wait = 0u;
+            uint32_t cubic_cost = (S == 2u) ? 95u : (S == 4u ? 140u : 240u);
+            uint32_t bilin_cost = (S == 2u) ? 45u : (S == 4u ? 65u : 110u);
+
+            for (unsigned phase_ms = 0u; phase_ms < 10u; phase_ms++) {
+                struct rk_jit_band sim_bands[RK_JIT_MAX_BANDS];
+                uint32_t ren_gen[RK_JIT_MAX_BANDS];
+                memset(sim_bands, 0, sizeof(sim_bands));
+                memset(ren_gen, 0, sizeof(ren_gen));
+                unsigned nb = H / S;
+                uint64_t t_cam0 = 1000000u + (uint64_t)phase_ms * 1000u;
+                struct rk_beam_clock sim_clk = { .edge_us = 1000000u, .period_us = 10000u, .total_rows = 1092u, .blank_rows = 12u };
+                uint64_t sim_end = 1000000u + 250000u; /* 250 ms = ~12-15 camera fields, 25 panel refreshes */
+                uint32_t field_idx = 0u;
+                uint64_t t = 1000000u;
+                unsigned next_cam_band = 0u;
+                while (t < sim_end) {
+                    /* Advance camera arrivals */
+                    while (t_cam0 + (uint64_t)field_idx * cam_T + (uint64_t)next_cam_band * cam_T / nb <= t) {
+                        uint64_t arrival = t_cam0 + (uint64_t)field_idx * cam_T + (uint64_t)next_cam_band * cam_T / nb;
+                        /* Inject dropped/static band on field 4, band 3 */
+                        int drop = (field_idx == 4u && next_cam_band == 3u);
+                        if (!drop) {
+                            unsigned row = next_cam_band * S;
+                            unsigned end = row + S;
+                            if (end > H) end = H;
+                            sim_bands[next_cam_band].gen++;
+                            sim_bands[next_cam_band].field = field_idx + 1u;
+                            sim_bands[next_cam_band].row = (uint16_t)row;
+                            sim_bands[next_cam_band].end = (uint16_t)end;
+                            sim_bands[next_cam_band].height = (uint16_t)H;
+                            sim_bands[next_cam_band].ready_us = arrival;
+                            sim_bands[next_cam_band].luma_sad = (field_idx % 2u) ? 260u : 20u;
+                        }
+                        if (++next_cam_band >= nb) { next_cam_band = 0u; field_idx++; }
+                    }
+                    sim_clk.edge_us = 1000000u + ((t - 1000000u) / sim_clk.period_us) * sim_clk.period_us;
+                    /* Add deterministic CPU scaling jitter on even refreshes */
+                    uint32_t jit_cpu = ((sim_clk.edge_us / 10000u) & 1u) ? 40u : 0u;
+                    struct rk_jit_opportunity sopp = {0};
+                    uint32_t wait_us = 500u;
+                    int pick = rk_jit_pick_next_band(sim_bands, ren_gen, nb, H, &sim_clk, t,
+                                                     cubic_cost + jit_cpu, bilin_cost + jit_cpu,
+                                                     RK_JIT_JITTER_BASE_US, 1, &sopp, &wait_us);
+                    if (pick >= 0) {
+                        uint32_t dur = (sopp.use_bilinear ? bilin_cost : cubic_cost) + jit_cpu;
+                        unsigned wtop = rk_scale_row_start(sim_bands[pick].row, H, RK_BEAM_PANEL_ROWS);
+                        unsigned wbot = rk_scale_row_start(sim_bands[pick].end, H, RK_BEAM_PANEL_ROWS);
+                        /* Verify strict scanout hazard guard: [t, t+dur] never intersects [prev_scan_done-after .. scan_at] */
+                        uint64_t scan_at = rk_beam_row_time(&sim_clk, sopp.edge_us, wtop);
+                        uint64_t prev_end = rk_beam_row_time(&sim_clk, sopp.edge_us - sim_clk.period_us, wbot);
+                        if (t < prev_end || t + dur > scan_at)
+                            global_hazards++;
+                        t += dur;
+                        ren_gen[pick] = sim_bands[pick].gen;
+                        uint32_t age = (t > sim_bands[pick].ready_us) ? (uint32_t)(t - sim_bands[pick].ready_us) : 0u;
+                        unsigned bin = age / RK_JIT_AGE_BIN_US;
+                        if (bin >= RK_JIT_AGE_BINS) bin = RK_JIT_AGE_BINS - 1u;
+                        hist[bin]++;
+                        uint32_t scan_age = (scan_at > sim_bands[pick].ready_us) ? (uint32_t)(scan_at - sim_bands[pick].ready_us) : 0u;
+                        unsigned sbin = scan_age / RK_JIT_AGE_BIN_US;
+                        if (sbin >= RK_JIT_AGE_BINS) sbin = RK_JIT_AGE_BINS - 1u;
+                        scan_hist[sbin]++;
+                        if (age > max_wait) max_wait = age;
+                        total_writes++;
+                        if (sopp.use_bilinear) total_bilin++;
+                    } else {
+                        uint32_t step = (wait_us > 0u && wait_us < 500u) ? wait_us : 200u;
+                        t += step;
+                    }
+                }
+            }
+            uint32_t p50 = rk_jit_hist_pct_us(hist, 5000u);
+            uint32_t p95 = rk_jit_hist_pct_us(hist, 9500u);
+            uint32_t p99 = rk_jit_hist_pct_us(hist, 9900u);
+            uint32_t sp50 = rk_jit_hist_pct_us(scan_hist, 5000u);
+            uint32_t sp95 = rk_jit_hist_pct_us(scan_hist, 9500u);
+            uint32_t sp99 = rk_jit_hist_pct_us(scan_hist, 9900u);
+            printf("SIM std=%s span=%u writes=%u bilin=%u hazards=%u write_p50/p95/p99=%u/%u/%uus scan_p50/p95/p99=%u/%u/%uus max_w=%uus\n",
+                   H == 240u ? "NTSC" : "PAL", S, total_writes, total_bilin, global_hazards,
+                   p50, p95, p99, sp50, sp95, sp99, max_wait);
+            assert(global_hazards == 0u);
+            assert(total_writes > 500u);
+            assert(p50 <= 9000u && p99 <= 14500u);
+            assert(sp50 >= 4000u && sp99 <= 14000u);
+        }
+    }
+    return 0;
+}
+""",
+        encoding="utf-8",
+    )
+    cmd = [
+        sys.executable, "-m", "ziglang", "cc",
+        "-O2", "-UNDEBUG", "-Wall", "-Wextra",
+        f"-I{stubs}", f"-I{MOD}", f"-I{S2_DIR}", f"-I{ROOT / 'standalone' / 'runtime' / 'sdk'}",
+        str(src), "-o", str(exe),
+    ]
+    if sys.platform != "win32":
+        cmd.extend(["-D_GNU_SOURCE", "-lpthread", "-ldl"])
+    res = subprocess.run(cmd, capture_output=True, text=True)
+    assert res.returncode == 0, f"compile failed:\n{res.stdout}\n{res.stderr}"
+    run = subprocess.run([str(exe)], capture_output=True, text=True)
+    assert run.returncode == 0, f"binary failed ({run.returncode}):\n{run.stdout}\n{res.stderr}"
+    assert run.stdout.count("hazards=0") == 6
+    print(run.stdout.strip())
+
+
+def test_jit_invariants_and_isolation():
+    jit_h = (S2_DIR / "rk_jit.h").read_text(encoding="utf-8")
+    v0_jit = (MOD / "video0_jit.h").read_text(encoding="utf-8")
+    conf = (MOD / "analog_conf.h").read_text(encoding="utf-8")
+    ui_c = (MOD / "ui" / "raven_ui.c").read_text(encoding="utf-8")
+    view_c = (MOD / "analog_view.c").read_text(encoding="utf-8")
+
+    # Zero panel timing changes, zero PLL trimming, zero output_ctrl calls in stock-100Hz JIT renderer
+    assert "V0H.timing_set" not in jit_h
+    assert "V0H.timing_set" not in v0_jit
+    assert "V0H.output_ctrl" not in v0_jit
+    assert "rk_pll_trim_set" not in v0_jit
+    assert "rk_pll_trim_open" not in v0_jit
+    # Experimental opt-in only: Beam Racing (2) remains default in analog_conf.h
+    assert "c->low_latency = 2;" in conf
+    assert "(ll == 3) ? 3 : (ll == 1 || ll == 0) ? 1 : 2;" in conf
+    assert "JIT 100Hz" in ui_c
+    assert "start_jit_mode" in view_c and "v0_jit_worker_start" in view_c

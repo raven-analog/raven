@@ -410,4 +410,68 @@ static inline void v0_resample(const struct v0_filter *f, const uint8_t *src,
     v0_resample_cached(f, src, height, first, end, end, top, bottom, uv, dst, stride,
                        ctx, active, blend, NULL, 0u, NULL);
 }
+
+/* Deadline-aware bilinear NV12 plane scaler used only when scanout slack prevents bicubic.
+ * Preserves source center alignment, vshift, padding, and live OSD/menu blending callbacks. */
+static inline void v0_resample_bilinear(unsigned out_width, const uint8_t *src_base,
+                                        unsigned height, unsigned avail_end,
+                                        unsigned top, unsigned bottom,
+                                        unsigned uv, uint8_t *dst, unsigned stride,
+                                        void *ctx, int (*active)(void *, unsigned, unsigned),
+                                        void (*blend)(void *, unsigned, unsigned, uint8_t *))
+{
+    if (!src_base || !height || top >= bottom) return;
+    unsigned max_row = avail_end && avail_end < height ? avail_end : height;
+    const int shift = uv ? 0 : (v0_vshift < -3 ? -3 : (v0_vshift > 3 ? 3 : v0_vshift));
+    unsigned panel = 1080u >> uv, pad = (1920u - out_width) / 2u;
+
+    for (unsigned y = top; y < bottom; y++) {
+        int q = (int)(((2u * y + 1u) * height * 2u + panel / 2u) / panel) - 2 - shift;
+        if (q < 0) q = 0;
+        if (q > (int)(max_row - 1u) * 4) q = (int)(max_row - 1u) * 4;
+        unsigned r0 = (unsigned)q / 4u;
+        unsigned r1 = (r0 + 1u < max_row) ? (r0 + 1u) : r0;
+        unsigned w1 = (unsigned)q & 3u, w0 = 4u - w1;
+        const uint8_t *in0 = src_base + (size_t)r0 * 640u;
+        const uint8_t *in1 = src_base + (size_t)r1 * 640u;
+        int need_blend = active && active(ctx, y, uv);
+        uint8_t scratch[1920];
+        uint8_t *out = need_blend ? (scratch + pad) : (dst + (size_t)y * stride + pad);
+        if (pad) {
+            uint8_t *row_full = need_blend ? scratch : (dst + (size_t)y * stride);
+            memset(row_full, uv ? 128 : 16, pad);
+            memset(row_full + 1920u - pad, uv ? 128 : 16, pad);
+        }
+        if (uv) {
+            unsigned cw = out_width / 2u;
+            for (unsigned cx = 0; cx < cw; cx++) {
+                uint32_t sx_q = (cx * 320u * 4u + cw / 2u) / cw;
+                unsigned sx = sx_q >> 2;
+                if (sx >= 320u) sx = 319u;
+                unsigned sx1 = (sx + 1u < 320u) ? (sx + 1u) : sx;
+                unsigned xf = sx_q & 3u, xf0 = 4u - xf;
+                for (unsigned p = 0; p < 2u; p++) {
+                    unsigned a = (in0[2u * sx + p] * xf0 + in0[2u * sx1 + p] * xf) * w0;
+                    unsigned b = (in1[2u * sx + p] * xf0 + in1[2u * sx1 + p] * xf) * w1;
+                    out[2u * cx + p] = (uint8_t)((a + b + 8u) >> 4);
+                }
+            }
+        } else {
+            for (unsigned ox = 0; ox < out_width; ox++) {
+                uint32_t sx_q = (ox * 640u * 4u + out_width / 2u) / out_width;
+                unsigned sx = sx_q >> 2;
+                if (sx >= 640u) sx = 639u;
+                unsigned sx1 = (sx + 1u < 640u) ? (sx + 1u) : sx;
+                unsigned xf = sx_q & 3u, xf0 = 4u - xf;
+                unsigned a = (in0[sx] * xf0 + in0[sx1] * xf) * w0;
+                unsigned b = (in1[sx] * xf0 + in1[sx1] * xf) * w1;
+                out[ox] = (uint8_t)((a + b + 8u) >> 4);
+            }
+        }
+        if (need_blend) {
+            blend(ctx, y, uv, scratch);
+            memcpy(dst + (size_t)y * stride, scratch, 1920u);
+        }
+    }
+}
 #endif

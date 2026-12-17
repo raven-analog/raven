@@ -992,6 +992,44 @@ static void beam_offer_row(const struct rk_cvbs_line *l, unsigned slot_idx,
     }
 }
 
+/* Publish latest-generation micro-spans (2/4/8 source rows) into bounded per-band metadata
+ * independently of FIFO order, field boundaries, or VTX sync lock (preserves real static). */
+static void jit_offer_row(const struct rk_cvbs_line *l, unsigned slot_idx,
+                          unsigned row, unsigned height, u32 field)
+{
+    if (!g_shared_canvas || (height != 240u && height != 288u) || row >= height) return;
+    if (!ld_acq(&g_shared_canvas->jit.enabled)) return;
+    uint32_t span = rk_jit_clamp_span_rows(
+        __atomic_load_n(&g_shared_canvas->jit.span_rows, __ATOMIC_RELAXED));
+    unsigned end = row + 1u;
+    if ((end % span) != 0u && end != height) return;
+    unsigned first = (row / span) * span;
+    if (first >= end) return;
+    unsigned band_idx = first / RK_JIT_SPAN_ROWS_MIN;
+    if (band_idx >= RK_JIT_MAX_BANDS) return;
+
+    const u8 *cur_y = direct_field_pixels(slot_idx)->y;
+    const u8 *prev_y = (g_field_prev >= 0) ? direct_field_pixels((unsigned)g_field_prev)->y : NULL;
+    uint16_t sad = prev_y ? rk_jit_luma_sad(cur_y, prev_y, first, end, RK_CANVAS_WIDTH) : 0u;
+    struct rk_jit_band b = {
+        .field = field,
+        .slot_gen = __atomic_load_n(&g_shared_canvas->beam.slot_gen[slot_idx], __ATOMIC_RELAXED),
+        .slot = (u16)(slot_idx + 1u),
+        .row = (u16)first,
+        .end = (u16)end,
+        .height = (u16)height,
+        .vshift = (int16_t)l->vshift,
+        .luma_sad = sad,
+        .locked = (uint8_t)(l->hsync_locked && ldi(&g_stream_synced) ? 1u : 0u),
+        .ready_us = now_us(),
+    };
+    rk_jit_band_write(&g_shared_canvas->jit, band_idx, &b);
+    if (g_canvas_event >= 0) {
+        u64 wake = 1u;
+        (void)sys_write(g_canvas_event, &wake, sizeof(wake));
+    }
+}
+
 /* The line sink, after the decoder wrote the row (same thread as nv12_line_target). */
 static void scale_decoded_line(const struct rk_cvbs_line *l)
 {
@@ -1000,6 +1038,7 @@ static void scale_decoded_line(const struct rk_cvbs_line *l)
     if (g_field_work < 0 || row >= l->out_h || row >= sizeof(g_field_written) || !g_field_written[row])
         return;
     beam_offer_row(l, (unsigned)g_field_work, row, l->out_h, l->frames_completed);
+    jit_offer_row(l, (unsigned)g_field_work, row, l->out_h, l->frames_completed);
 }
 
 /* Fill the rows this field missed (see above), hold the field as the next one's source. */
