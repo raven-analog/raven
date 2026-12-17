@@ -253,7 +253,8 @@ static struct vm_scene vm_scene_now(const struct view_menu *vm)
     memset(&sc, 0, sizeof sc);
     sc.bar = vm_topbar_visible(vm);
     sc.menu = vm->open;
-    sc.novideo = (vm->m.topbar != RAVEN_TOPBAR_OFF) && !vm->m.locked && vm_ms() - vm->nolock_since >= VM_NOVIDEO_MS;
+    /* Show raw analog static directly when unlocked rather than a blocking "No video" card. */
+    sc.novideo = 0;
     if (!sc.bar && !sc.menu && !sc.novideo) return sc;
     sc.osd_mode = sc.bar ? vm->m.topbar : 0;
     sc.sel = vm->sel;
