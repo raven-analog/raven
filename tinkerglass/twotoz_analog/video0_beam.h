@@ -217,7 +217,11 @@ struct v0_beam_state {
     uint32_t cmd_gen, set_h, set_v, pending_op;
     unsigned next_row, height;
     unsigned rendered_y, rendered_uv;   /* already-rendered output rows for current beam field */
-    uint32_t stripe_cost_us;            /* bounded EWMA of scale + cache-flush cost per stripe */
+    uint32_t stripe_cost_us;            /* EWMA of observed scale + cache-flush cost per stripe */
+    uint32_t recovery_cost_us;          /* peak outlier cost held during conservative recovery */
+    uint32_t recovery_fields;           /* remaining clean fields in conservative recovery */
+    uint32_t deadline_misses;           /* separate count of missed stripe deadlines */
+    uint8_t  field_incomplete;          /* 1 if any stripe in the active field was omitted */
     int mode;                           /* 0=off, 1=safe genlock, 2=beam racing */
     int seed, failed, tracing, panel_sync_allowed;
     int fail_reason;                    /* 0=none, 1=eof, 2=tmo, 3=ack0, 4=hv, 5=syncs */
@@ -621,6 +625,29 @@ static void v0_beam_handle_window_decision(struct v0_beam_state *beam, struct rk
     }
 }
 
+static inline uint32_t v0_beam_req_lead(const struct v0_beam_state *beam)
+{
+    return rk_beam_required_lead_us(beam->stripe_cost_us, beam->recovery_fields,
+                                    beam->recovery_cost_us);
+}
+
+static inline void v0_beam_note_miss(struct v0_beam_state *beam, struct rk_beam_ring *ring,
+                                     uint32_t observed_cost_us, int is_miss)
+{
+    if (is_miss) {
+        beam->deadline_misses++;
+        __atomic_add_fetch(&ring->late_stripes, 1u, __ATOMIC_RELAXED);
+    }
+    if (is_miss || observed_cost_us > RK_BEAM_ACTIVE_LEAD_US) {
+        beam->recovery_fields = RK_BEAM_RECOVERY_FIELDS;
+        uint32_t est = observed_cost_us > beam->stripe_cost_us ? observed_cost_us : beam->stripe_cost_us;
+        if (is_miss && est < beam->recovery_cost_us + RK_BEAM_RECOVERY_MARGIN_US)
+            est = beam->recovery_cost_us + RK_BEAM_RECOVERY_MARGIN_US;
+        if (est > RK_BEAM_COST_SANITY_CAP_US) est = RK_BEAM_COST_SANITY_CAP_US;
+        if (est > beam->recovery_cost_us) beam->recovery_cost_us = est;
+    }
+}
+
 /* Finalize an incomplete/aborted beam field without counting it as fully shown.
  * Preserves valid buffer content and reports pacing decision if window completed. */
 static void v0_beam_abort_field(struct v0_beam_state *beam, struct rk_beam_ring *ring,
@@ -631,6 +658,7 @@ static void v0_beam_abort_field(struct v0_beam_state *beam, struct rk_beam_ring 
     rk_beam_consume(ring);
     beam->aborted_field = field;
     beam->target = 0;
+    beam->field_incomplete = 0u;
     if (rk_beam_pacer_finish_field(&beam->pacer, beam->clock.period_us))
         v0_beam_handle_window_decision(beam, ring, height);
 }
@@ -890,6 +918,7 @@ static void v0_beam_update(struct v0_beam_state *beam, struct rk_beam_ring *ring
                 if (rk_beam_pacer_finish_field(&beam->pacer, beam->clock.period_us))
                     v0_beam_handle_window_decision(beam, ring, height);
                 beam->target = 0;
+                beam->field_incomplete = 0u;
                 if (!beam->front) { rk_beam_consume(ring); return; }
             }
             rk_beam_pacer_begin_field(&beam->pacer);
@@ -900,13 +929,13 @@ static void v0_beam_update(struct v0_beam_state *beam, struct rk_beam_ring *ring
             }
             unsigned win_top = has_write ? write_top : top;
             unsigned win_bot = has_write ? write_bot : bottom;
-            uint32_t req_lead = rk_beam_required_lead_us(beam->stripe_cost_us);
+            uint32_t req_lead = v0_beam_req_lead(beam);
             uint32_t max_start = beam->pacer.phase_aligned ? RK_BEAM_MAX_START_LEAD_US : beam->clock.period_us;
             uint64_t target = rk_beam_target_window(&beam->clock, now, win_top, win_bot, req_lead, max_start);
             if (!target) {
                 /* Do not fall back onto an unsafe current refresh: skip this field cleanly,
-                 * feed the missed lead into the pacer, and recover at the next field boundary. */
-                __atomic_add_fetch(&ring->late_stripes, 1u, __ATOMIC_RELAXED);
+                 * feed the missed lead into the pacer, and enter conservative recovery. */
+                v0_beam_note_miss(beam, ring, 0u, 1);
                 int32_t lead = rk_beam_pacer_observe_row(&beam->pacer, &beam->clock, win_top, now);
                 rk_beam_pacer_note_late_field(&beam->pacer, lead);
                 v0_beam_abort_field(beam, ring, height, field, 1);
@@ -918,6 +947,7 @@ static void v0_beam_update(struct v0_beam_state *beam, struct rk_beam_ring *ring
             beam->next_row = 0u;
             beam->rendered_y = 0u;
             beam->rendered_uv = 0u;
+            beam->field_incomplete = 0u;
         }
 
         if (!beam->target) {
@@ -934,16 +964,29 @@ static void v0_beam_update(struct v0_beam_state *beam, struct rk_beam_ring *ring
 
         now = v0_now_us();
         if (has_write) {
-            uint32_t req_lead = rk_beam_required_lead_us(beam->stripe_cost_us);
+            uint32_t req_lead = v0_beam_req_lead(beam);
             if (!rk_beam_can_write_lead(&beam->clock, beam->target, now,
                                         write_top, write_bot, req_lead)) {
-                /* Missed active write deadline: skip unsafe buffer write, preserve valid content,
-                 * and recover at the next safe field boundary. */
-                __atomic_add_fetch(&ring->late_stripes, 1u, __ATOMIC_RELAXED);
+                /* Omit only this unsafe stripe, advance rendered_y/rendered_uv watermarks so
+                 * later independently safe stripes can still render without overwriting past beam,
+                 * and mark the field incomplete so it never increments `shown`. */
+                v0_beam_note_miss(beam, ring, 0u, 1);
                 int32_t lead = rk_beam_pacer_observe_row(&beam->pacer, &beam->clock, write_top, now);
                 rk_beam_pacer_note_late_field(&beam->pacer, lead);
-                v0_beam_abort_field(beam, ring, height, field, 1);
-                if (!beam->front) return;
+                if (ready_y > beam->rendered_y) beam->rendered_y = ready_y;
+                if (ready_uv > beam->rendered_uv) beam->rendered_uv = ready_uv;
+                beam->field_incomplete = 1u;
+                rk_beam_consume(ring);
+                beam->next_row = end;
+                if (end == height) {
+                    __atomic_add_fetch(&ring->incomplete_fields, 1u, __ATOMIC_RELAXED);
+                    beam->target = 0;
+                    beam->field_incomplete = 0u;
+                    if (rk_beam_pacer_finish_field(&beam->pacer, beam->clock.period_us)) {
+                        v0_beam_handle_window_decision(beam, ring, height);
+                        if (!beam->front) return;
+                    }
+                }
                 continue;
             }
         }
@@ -959,14 +1002,16 @@ static void v0_beam_update(struct v0_beam_state *beam, struct rk_beam_ring *ring
         uint64_t post_flush_now = v0_now_us();
         if (has_write && post_flush_now >= now) {
             uint32_t cost = (uint32_t)(post_flush_now - now);
-            if (cost > 1200u) cost = 1200u;
             beam->stripe_cost_us = (cost > beam->stripe_cost_us)
                 ? cost : (3u * beam->stripe_cost_us + cost) / 4u;
+            if (cost > RK_BEAM_ACTIVE_LEAD_US)
+                v0_beam_note_miss(beam, ring, cost, 0);
         }
         int32_t lead = rk_beam_pacer_observe_row(&beam->pacer, &beam->clock,
                                                  has_write ? write_top : top, post_flush_now);
         if (has_write && lead < (int32_t)RK_BEAM_POST_FLUSH_LEAD_US) {
-            __atomic_add_fetch(&ring->late_stripes, 1u, __ATOMIC_RELAXED);
+            uint32_t cost = post_flush_now >= now ? (uint32_t)(post_flush_now - now) : 0u;
+            v0_beam_note_miss(beam, ring, cost, 1);
             rk_beam_pacer_note_late_field(&beam->pacer, lead);
             v0_beam_abort_field(beam, ring, height, field, 1);
             if (!beam->front) return;
@@ -979,7 +1024,14 @@ static void v0_beam_update(struct v0_beam_state *beam, struct rk_beam_ring *ring
         if (end == height) {
             beam->target = 0;
             beam->completed_us = beam->syncing_since = post_flush_now;
-            __atomic_add_fetch(&ring->shown, 1u, __ATOMIC_RELAXED);
+            if (beam->field_incomplete) {
+                __atomic_add_fetch(&ring->incomplete_fields, 1u, __ATOMIC_RELAXED);
+            } else {
+                __atomic_add_fetch(&ring->shown, 1u, __ATOMIC_RELAXED);
+                if (beam->recovery_fields > 0u && --beam->recovery_fields == 0u)
+                    beam->recovery_cost_us = 0u;
+            }
+            beam->field_incomplete = 0u;
             if (rk_beam_pacer_finish_field(&beam->pacer, beam->clock.period_us)) {
                 v0_beam_handle_window_decision(beam, ring, height);
                 if (!beam->front) return;

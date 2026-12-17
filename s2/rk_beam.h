@@ -27,6 +27,9 @@
 #define RK_BEAM_POST_FLUSH_LEAD_US 250u
 #define RK_BEAM_MAX_START_LEAD_US  6500u
 #define RK_BEAM_AFTER_US           1300u
+#define RK_BEAM_COST_SANITY_CAP_US 12000u
+#define RK_BEAM_RECOVERY_MARGIN_US 250u
+#define RK_BEAM_RECOVERY_FIELDS    4u
 
 /* Panel (h, v) factorization bounds on Goggles 3 237.6 MHz pixel clock */
 #define RK_BEAM_NTSC_H_NOM         3465u
@@ -171,10 +174,16 @@ static inline int rk_beam_can_write_lead(const struct rk_beam_clock *clock, uint
            now + min_lead_us <= deadline;
 }
 
-static inline uint32_t rk_beam_required_lead_us(uint32_t measured_cost_us)
+/* Preserve real observed stripe costs (never clamp to 1200 us, so stall outliers are never
+ * under-estimated on subsequent writes); raise lead conservatively during recovery_fields. */
+static inline uint32_t rk_beam_required_lead_us(uint32_t measured_cost_us, uint32_t recovery_fields,
+                                                uint32_t recovery_cost_us)
 {
-    uint32_t cost = measured_cost_us > 1200u ? 1200u : measured_cost_us;
-    uint32_t need = RK_BEAM_POST_FLUSH_LEAD_US + cost + 100u;
+    uint32_t cost = measured_cost_us;
+    if (recovery_fields && recovery_cost_us > cost) cost = recovery_cost_us;
+    if (cost > RK_BEAM_COST_SANITY_CAP_US) cost = RK_BEAM_COST_SANITY_CAP_US;
+    uint32_t margin = 100u + (recovery_fields ? RK_BEAM_RECOVERY_MARGIN_US : 0u);
+    uint32_t need = RK_BEAM_POST_FLUSH_LEAD_US + cost + margin;
     return need > RK_BEAM_ACTIVE_LEAD_US ? need : RK_BEAM_ACTIVE_LEAD_US;
 }
 

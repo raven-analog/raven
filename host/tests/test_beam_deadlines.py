@@ -277,8 +277,9 @@ int main(void) {
     assert(beam.target == 0u);
     assert(y_plane[0] == 0x33);
 
-    /* --- Case 2: Mid-field missed write deadline skips unsafe stripe & never marks shown --- */
+    /* --- Case 2: Mid-field transient CPU stall omits late stripe while later safe stripes recover --- */
     memset(y_plane, 0xA5, sizeof y_plane);
+    memset(uv_plane, 0xA5, sizeof uv_plane);
     g_scale_calls = 0u;
     edge = next_edge;
     next_edge = edge + T;
@@ -287,47 +288,92 @@ int main(void) {
     push_stripe(&ring, 3u, 0u, 8u, 240u, 1u, 1u);
     v0_beam_update(&beam, &ring, 240u);
     assert(g_scale_calls == 1u && beam.target == next_edge && beam.next_row == 8u);
+    unsigned skipped_top_y = beam.rendered_y;
 
-    /* Advance now past write deadline for stripe [8..16) (write_top ~ 20..36) */
+    /* Transient stall: stripe [8..16) misses pre-write deadline (next_edge + 500us) -> omitted safely */
     g_now_us = next_edge + 500u;
     push_stripe(&ring, 3u, 8u, 16u, 240u, 1u, 1u);
     v0_beam_update(&beam, &ring, 240u);
-
-    /* Unsafe stripe was skipped; rows below stripe 0 retain 0xA5; shown did NOT increment */
     assert(g_scale_calls == 1u);
-    assert(y_plane[500u * V0_PANEL_W] == 0xA5);
+    assert(beam.field_incomplete == 1u && beam.deadline_misses >= 1u && beam.target == next_edge);
+    assert(beam.rendered_y > skipped_top_y);
+    unsigned skipped_end_y = beam.rendered_y;
+    assert(y_plane[skipped_top_y * V0_PANEL_W] == 0xA5);
+
+    /* Stall clears: remaining stripes [16..240) arrive back ahead of scanout and render cleanly */
+    for (uint16_t r = 16u; r < 240u; r += 8u) {
+        g_now_us = (next_edge - 2000u) + (uint64_t)r * T / 240u;
+        push_stripe(&ring, 3u, r, r + 8u, 240u, 1u, 1u);
+        v0_beam_update(&beam, &ring, 240u);
+    }
+    /* Omitted band [skipped_top_y..skipped_end_y) was never overwritten after deadline; shown unchanged;
+     * final row 240 accounted as incomplete_fields rather than full shown. */
+    assert(g_scale_calls == 29u);
+    for (unsigned ry = skipped_top_y; ry < skipped_end_y; ry++)
+        assert(y_plane[(size_t)ry * V0_PANEL_W] == 0xA5);
+    assert(y_plane[(size_t)skipped_end_y * V0_PANEL_W] == 0x33);
     assert(ring.shown == 1u);
     assert(ring.incomplete_fields == 2u);
-    assert(beam.aborted_field == 3u && beam.target == 0u);
+    assert(beam.target == 0u && beam.field_incomplete == 0u);
 
-    /* --- Case 3: Measured stripe cost updates stripe_cost_us & post-flush miss aborts field --- */
+    /* --- Case 3: Outlier cost (>1200us) is NOT clamped & triggers conservative recovery --- */
+    beam.recovery_fields = 0u;
+    beam.recovery_cost_us = 0u;
+    beam.stripe_cost_us = 0u;
     edge = next_edge;
     next_edge = edge + T;
-    /* Place now at next_edge - 750us so pre-write passes req_lead (600us); scaling takes 800us,
-     * pushing post_flush_now (+50us past edge) within < 250us of active row 0 (+233us). */
-    g_now_us = next_edge - 750u;
-    g_scale_advance_us = 800u;
+    /* Place now at next_edge - 1500us (passes initial 600us lead); stall takes 2100us during scale,
+     * pushing post_flush past edge -> post-flush overrun + 2100us cost (>1200us!). */
+    g_now_us = next_edge - 1500u;
+    g_scale_advance_us = 2100u;
     push_clock_msg(edge, T);
     push_stripe(&ring, 4u, 0u, 8u, 240u, 1u, 1u);
     v0_beam_update(&beam, &ring, 240u);
 
-    assert(beam.stripe_cost_us >= 800u);
-    assert(rk_beam_required_lead_us(beam.stripe_cost_us) >= 1150u);
+    assert(beam.stripe_cost_us >= 2100u);
+    assert(beam.recovery_fields == RK_BEAM_RECOVERY_FIELDS);
+    assert(beam.recovery_cost_us >= 2100u);
+    assert(v0_beam_req_lead(&beam) >= RK_BEAM_POST_FLUSH_LEAD_US + 2100u + 100u + RK_BEAM_RECOVERY_MARGIN_US);
     assert(ring.incomplete_fields == 3u);
-    assert(ring.shown == 1u);    /* post-flush overrun must NOT increment shown */
+    assert(ring.shown == 1u);
 
-    /* --- Case 4: Adaptive aim widens on repeated missed deadlines --- */
-    int32_t initial_aim = beam.pacer.aim_lead_us;
+    /* --- Case 4: Field-boundary overlap: row=0 of next field aborts trailing unfinished field --- */
     g_scale_advance_us = 0u;
-    for (uint32_t f = 5u; f < 40u; f++) {
+    edge = next_edge;
+    next_edge = edge + T;
+    g_now_us = next_edge - 4000u;
+    push_clock_msg(edge, T);
+    push_stripe(&ring, 5u, 0u, 8u, 240u, 1u, 1u);
+    v0_beam_update(&beam, &ring, 240u);
+    assert(beam.target == next_edge && beam.next_row == 8u);
+    /* Field 6 row=0 arrives while field 5 only reached row 8 -> field 5 incomplete, field 6 starts */
+    edge = next_edge;
+    next_edge = edge + T;
+    g_now_us = next_edge - 4000u;
+    push_clock_msg(edge, T);
+    push_stripe(&ring, 6u, 0u, 8u, 240u, 1u, 1u);
+    v0_beam_update(&beam, &ring, 240u);
+    assert(ring.incomplete_fields == 4u && beam.field == 6u && beam.target == next_edge);
+    for (uint16_t r = 8u; r < 240u; r += 8u) {
+        g_now_us = (next_edge - 4000u) + (uint64_t)r * T / 240u;
+        push_stripe(&ring, 6u, r, r + 8u, 240u, 1u, 1u);
+        v0_beam_update(&beam, &ring, 240u);
+    }
+    assert(ring.shown == 2u);
+
+    /* --- Case 5: Adaptive aim widens on repeated missed deadlines --- */
+    int32_t initial_aim = beam.pacer.aim_lead_us;
+    uint32_t before_misses = beam.deadline_misses;
+    for (uint32_t f = 7u; f < 42u; f++) {
         edge += T;
         g_now_us = edge + 400u;
-        g_msg_r = 0; g_msg_w = 0; /* reuse mock queue slot cleanly */
+        g_msg_r = 0; g_msg_w = 0;
         push_clock_msg(edge, T);
         push_stripe(&ring, f, 0u, 8u, 240u, 1u, 1u);
         v0_beam_update(&beam, &ring, 240u);
     }
     assert(beam.pacer.aim_lead_us > initial_aim);
+    assert(beam.deadline_misses > before_misses);
 
     return 0;
 }
