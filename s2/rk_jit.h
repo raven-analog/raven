@@ -265,6 +265,27 @@ static inline uint16_t rk_jit_luma_sad(const uint8_t *cur_y, const uint8_t *prev
 
 enum rk_jit_quality { RK_JIT_CUBIC, RK_JIT_BILINEAR, RK_JIT_CAUSAL };
 
+/* Select the best tier no higher than the requested tier that fits this budget.
+ * Used both when scheduling and immediately before writing: admission overhead
+ * can exhaust a higher tier's slack after selection. Never upgrade at commit. */
+static inline int rk_jit_fit_quality(enum rk_jit_quality ceiling, uint64_t budget,
+                                     uint32_t cubic, uint32_t bilin, uint32_t causal,
+                                     enum rk_jit_quality *quality, uint32_t *cost)
+{
+    enum rk_jit_quality q;
+    uint32_t c;
+    if (ceiling == RK_JIT_CUBIC && cubic != UINT32_MAX && cubic <= budget) {
+        q = RK_JIT_CUBIC; c = cubic;
+    } else if (ceiling != RK_JIT_CAUSAL && bilin != UINT32_MAX && bilin <= budget) {
+        q = RK_JIT_BILINEAR; c = bilin;
+    } else if (causal != UINT32_MAX && causal <= budget) {
+        q = RK_JIT_CAUSAL; c = causal;
+    } else return 0;
+    if (quality) *quality = q;
+    if (cost) *cost = c;
+    return 1;
+}
+
 struct rk_jit_opportunity {
     int      safe_now;       /* 1 if can start writing at `now_us` cleanly ahead of prefetch */
     int      use_bilinear;   /* 1 if deadline requires bilinear fallback to finish before scanout */
@@ -314,13 +335,9 @@ static inline int rk_jit_safe_opportunity_tiers(const struct rk_beam_clock *cloc
         uint64_t budget = deadline - start;
         enum rk_jit_quality quality;
         uint32_t cost;
-        if (!pair_only && cubic_cost_us != UINT32_MAX && cubic_cost_us <= budget) {
-            quality = RK_JIT_CUBIC; cost = cubic_cost_us;
-        } else if (!pair_only && bilin_cost_us != UINT32_MAX && bilin_cost_us <= budget) {
-            quality = RK_JIT_BILINEAR; cost = bilin_cost_us;
-        } else if (causal_cost_us != UINT32_MAX && causal_cost_us <= budget) {
-            quality = RK_JIT_CAUSAL; cost = causal_cost_us;
-        } else continue;
+        if (!rk_jit_fit_quality(pair_only ? RK_JIT_CAUSAL : RK_JIT_CUBIC, budget,
+                                cubic_cost_us, bilin_cost_us, causal_cost_us,
+                                &quality, &cost)) continue;
         if (out) {
             out->safe_now = (now_us >= prev_done) ? 1 : 0;
             out->quality = quality;
