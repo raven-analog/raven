@@ -13,6 +13,7 @@
 
 #include "fm_cvbs_demod.h"
 #include "rk_cvbs_stream.h"
+#include "rk_smart_color.h"
 #include "../s2/rk_canvas.h"
 /* RK_NEON: the hand-written NEON paths. Build with -DRK_NO_NEON (and -fno-vectorize
  * -fno-slp-vectorize) for the plain-C reference the #23 regression compares against. */
@@ -22,6 +23,7 @@
 #else
 #define RK_NEON 0
 #endif
+#include "rk_decode_math.h"
 
 /* RAVEN STREAM: the continuous FM_S8 stream (rk_cvbs_feed). */
 static struct {
@@ -78,7 +80,6 @@ static struct {
 #define RK_ACC_NOM2_NTSC 0.0160f     /* burst amp2 of a nominal (20 IRE) NTSC burst after the LPF */
 #define RK_ACC_NOM2_PAL  0.0130f     /* ... and a nominal PAL one */
 #define RK_ACC_MIN_REL   0.2f        /* floor, of nominal amplitude */
-#define RK_ACC_MAX_GAIN  4.0f
 #ifndef RK_ACC_CAL
 #define RK_ACC_CAL       1.56f       /* the chroma came out at 0.64 of its level: 75 % NTSC bars at a
                                         nominal burst now give their Cb/Cr (test_colour_*) */
@@ -90,7 +91,6 @@ static struct {
                                         goggles (2026-12-13, chroma_pct). test_colour_pal_* */
 #endif
 #define RK_ACC_COHERENT  0.8f
-#define RK_ACC_VOTE_MAX  8
 #define RK_ACC_HOLD      60          /* 2 per bad line, -1 per usable one: the colour goes above */
 #ifdef RK_N3
 static int g_acc_hold = 240;         /* N3 bench: noisy but locked burst, keep colour longer */
@@ -112,14 +112,14 @@ static int g_setup_mode = -1;
 #endif
 void rk_cvbs_set_setup_mode(int mode) { g_setup_mode = mode < 0 ? -1 : mode > 2 ? 2 : mode; }
 static struct {
-    float ema;                       /* burst amplitude, 1/8 a coloured line */
-    int vote, bad, locked;           /* coherent lines (to lock at RK_ACC_VOTE_MAX); once locked,
-                                      * 2 x bad lines - usable ones (the colour goes at RK_ACC_HOLD) */
+    struct rk_smart_color regulation; /* One ACC + adaptive chroma confidence controller. */
+    int standard;                    /* 1 NTSC, 2 PAL; no state crosses a standard change. */
     /* The burst flywheel in the free-running subcarrier frame: per class (NTSC one; PAL two, the
      * +-45 deg lines) the mean burst and where it was last updated, and the turn per line. */
     float mc[2], ms[2], turn;
     uint64_t mstart[2], last;
     int mvalid[2], cls;
+    unsigned field, row;
 } g_acc;
 
 void rk_cvbs_set_acc(int on)
@@ -320,27 +320,37 @@ static void rk_pq_luma(int16_t *ycol, int level)
     src[0] = src[1] = src[2] = ycol[0];
     src[CVBS_OUT_W + 3] = src[CVBS_OUT_W + 4] = src[CVBS_OUT_W + 5] = ycol[CVBS_OUT_W - 1];
     const int16_t *s = src + 3;
+    const unsigned pairs = rk_decode_luma_pairs((int16_t)t2, (int16_t)t3);
     int x = 0;
 #if RK_NEON
-    for (; x + 8 <= CVBS_OUT_W; x += 8) {
-        int16x8_t c0 = vld1q_s16(s + x);
-        int16x8_t m1 = vld1q_s16(s + x - 1), p1 = vld1q_s16(s + x + 1);
-        int16x8_t m2 = vld1q_s16(s + x - 2), p2 = vld1q_s16(s + x + 2);
-        int16x8_t m3 = vld1q_s16(s + x - 3), p3 = vld1q_s16(s + x + 3);
-        int32x4_t al = vmull_n_s16(vget_low_s16(c0), (int16_t)t0);
-        int32x4_t ah = vmull_high_n_s16(c0, (int16_t)t0);
-        al = vmlal_n_s16(vmlal_n_s16(al, vget_low_s16(m1), (int16_t)t1), vget_low_s16(p1), (int16_t)t1);
-        ah = vmlal_high_n_s16(vmlal_high_n_s16(ah, m1, (int16_t)t1), p1, (int16_t)t1);
-        al = vmlal_n_s16(vmlal_n_s16(al, vget_low_s16(m2), (int16_t)t2), vget_low_s16(p2), (int16_t)t2);
-        ah = vmlal_high_n_s16(vmlal_high_n_s16(ah, m2, (int16_t)t2), p2, (int16_t)t2);
-        al = vmlal_n_s16(vmlal_n_s16(al, vget_low_s16(m3), (int16_t)t3), vget_low_s16(p3), (int16_t)t3);
-        ah = vmlal_high_n_s16(vmlal_high_n_s16(ah, m3, (int16_t)t3), p3, (int16_t)t3);
-        vst1q_s16(ycol + x, vcombine_s16(vrshrn_n_s32(al, 14), vrshrn_n_s32(ah, 14)));
-    }
+    /* Specialize once per line, not per pixel. Zero coefficients were previously
+     * still loaded and multiplied at the low picture levels. */
+#define RK_LUMA_KERNEL(PAIRS) do { \
+    for (; x + 8 <= CVBS_OUT_W; x += 8) { \
+        int16x8_t c0 = vld1q_s16(s + x); \
+        int32x4_t al = vmull_n_s16(vget_low_s16(c0), (int16_t)t0); \
+        int32x4_t ah = vmull_high_n_s16(c0, (int16_t)t0); \
+        RK_LUMA_PAIR(1, t1); \
+        if ((PAIRS) >= 2) { RK_LUMA_PAIR(2, t2); } \
+        if ((PAIRS) >= 3) { RK_LUMA_PAIR(3, t3); } \
+        vst1q_s16(ycol + x, vcombine_s16(vrshrn_n_s32(al, 14), vrshrn_n_s32(ah, 14))); \
+    } \
+} while (0)
+#define RK_LUMA_PAIR(N, T) do { \
+    int16x8_t m = vld1q_s16(s + x - (N)), p = vld1q_s16(s + x + (N)); \
+    al = vmlal_n_s16(vmlal_n_s16(al, vget_low_s16(m), (int16_t)(T)), vget_low_s16(p), (int16_t)(T)); \
+    ah = vmlal_high_n_s16(vmlal_high_n_s16(ah, m, (int16_t)(T)), p, (int16_t)(T)); \
+} while (0)
+    if (pairs == 1u) { RK_LUMA_KERNEL(1); }
+    else if (pairs == 2u) { RK_LUMA_KERNEL(2); }
+    else { RK_LUMA_KERNEL(3); }
+#undef RK_LUMA_PAIR
+#undef RK_LUMA_KERNEL
 #endif
     for (; x < CVBS_OUT_W; x++) {
-        int32_t a = t0 * s[x] + t1 * (s[x - 1] + s[x + 1]) + t2 * (s[x - 2] + s[x + 2]) +
-                    t3 * (s[x - 3] + s[x + 3]);
+        int32_t a = t0 * s[x] + t1 * (s[x - 1] + s[x + 1]);
+        if (pairs >= 2u) a += t2 * (s[x - 2] + s[x + 2]);
+        if (pairs >= 3u) a += t3 * (s[x - 3] + s[x + 3]);
         ycol[x] = (int16_t)((a + 8192) >> 14);
     }
 }
@@ -388,7 +398,7 @@ static inline float fast_cosf(float x);
  * wrong-hue line on a bad burst, and the hue no longer wobbles with the sampling phase of the
  * 8.95-cycle window. The colour goes after RK_ACC_HOLD lines without a usable burst. */
 static int rk_acc_burst(float *acc_c, float *acc_s, float amp2, uint64_t start, int is_pal, float fs,
-                        float fsc, int line_len, float *gain)
+                        float fsc, int line_len, float *gain, unsigned field, unsigned row)
 {
     /* e^{-j w start}, w start taken modulo one subcarrier cycle in double (start < 2^40) */
     const double cyc = (double)start * ((double)fsc / (double)fs);
@@ -397,6 +407,11 @@ static int rk_acc_burst(float *acc_c, float *acc_s, float amp2, uint64_t start, 
     const float ar = *acc_c * cr - *acc_s * sr;      /* (acc_c - j acc_s) e^{-j ph} */
     const float ai = -*acc_s * cr - *acc_c * sr;
     if (line_len <= 0) return 0;
+    int standard = is_pal ? 2 : 1;
+    if (g_acc.standard != standard) {
+        __builtin_memset(&g_acc, 0, sizeof(g_acc));
+        g_acc.standard = standard;
+    }
 
     /* the line's class: PAL lines alternate, a gap of more than two lines loses track */
     const uint64_t d = start > g_acc.last ? start - g_acc.last : 0u;
@@ -404,13 +419,38 @@ static int rk_acc_burst(float *acc_c, float *acc_s, float amp2, uint64_t start, 
     const int follows = g_acc.last && k1 >= 1u && k1 <= 2u &&
                         d + (uint64_t)line_len / 16u > k1 * (uint64_t)line_len &&
                         d < k1 * (uint64_t)line_len + (uint64_t)line_len / 16u;
+    int field_blank = 0;
+    int short_gap = 0;
     if (!follows) {
-        if (is_pal) g_acc.mvalid[0] = g_acc.mvalid[1] = 0;
+        /* Normal vertical blank has no burst observations (NTSC ~23 lines).
+         * Keep amplitude/confidence across a bounded, consecutive field
+         * boundary; PAL must reacquire line class, NTSC can predict phase.
+         * Also keep locked ACC across a short mid-field gap (<= 40 lines)
+         * while resetting the phase predictor so the next valid burst resumes
+         * colour immediately instead of rendering an 8-line grey strip. A real
+         * long gap, skipped field or standard change still resets completely. */
+        const unsigned height = is_pal ? 288u : 240u;
+        field_blank = g_acc.last && rk_smart_color_field_blank(g_acc.field, g_acc.row,
+                                        field, row, height, k1);
+        short_gap = !field_blank && g_acc.last && g_acc.regulation.locked &&
+                    rk_smart_color_short_gap(g_acc.field, g_acc.row, field, row, height, k1);
+        if (g_acc.last && !field_blank && !short_gap) {
+            __builtin_memset(&g_acc, 0, sizeof(g_acc));
+            g_acc.standard = standard;
+        }
+        /* NTSC burst runs continuously through a normal vertical blank.
+         * Retain its phasor/turn so a bad first burst cannot seed bad hue.
+         * PAL's alternating class and short mid-field gaps re-seed cleanly. */
+        if (!field_blank || is_pal) {
+            g_acc.mvalid[0] = g_acc.mvalid[1] = 0;
+            g_acc.turn = 0.0f;
+        }
         g_acc.cls = 0;
     } else if (is_pal) {
         g_acc.cls ^= (int)(k1 & 1u);
     }
     g_acc.last = start;
+    g_acc.field = field; g_acc.row = row;
     const int c = is_pal ? g_acc.cls : 0;
 
     /* the flywheel's burst for this line */
@@ -435,19 +475,25 @@ static int rk_acc_burst(float *acc_c, float *acc_s, float amp2, uint64_t start, 
         const float coh = (sr2 * sr2 + si2 * si2) / (2.0f * (amp2 + pr * pr + pi * pi) + 1e-20f);
         usable = coh >= RK_ACC_COHERENT;
     }
-    if (!g_acc.locked) {
-        /* acquiring: as before, each line against the one before, a miss costs two */
-        if (!usable) {
-            g_acc.vote = g_acc.vote > 2 ? g_acc.vote - 2 : 0;
-            g_acc.turn = 0.0f;
-            if (plausible) {                         /* start again from this line */
-                g_acc.mc[c] = ar;
-                g_acc.ms[c] = ai;
-                g_acc.mstart[c] = start;
-                g_acc.mvalid[c] = 1;
-            }
-            return 0;
+    /* At a normal NTSC blank, use the previous phasor to validate a new
+     * seed rather than carry a long extrapolation into the next field.
+     * If the first burst is corrupt, keep the predictor until valid evidence. */
+    if (field_blank && !is_pal && usable) {
+        k = 0;
+        g_acc.turn = 0.0f;
+    }
+    const int was_locked = g_acc.regulation.locked;
+    const int colour_locked = rk_smart_color_update(&g_acc.regulation, usable, amp2, nom2, (unsigned)g_acc_hold);
+    if (!was_locked && !usable) {
+        /* Reacquire phase while the shared confidence controller remains muted. */
+        g_acc.turn = 0.0f;
+        if (plausible) {
+            g_acc.mc[c] = ar;
+            g_acc.ms[c] = ai;
+            g_acc.mstart[c] = start;
+            g_acc.mvalid[c] = 1;
         }
+        return 0;
     }
     if (usable) {
         if (k) {
@@ -468,19 +514,12 @@ static int rk_acc_burst(float *acc_c, float *acc_s, float amp2, uint64_t start, 
         }
         g_acc.mstart[c] = start;
         g_acc.mvalid[c] = 1;
-        if (g_acc.bad > 0) g_acc.bad--;
-        if (g_acc.vote < RK_ACC_VOTE_MAX) g_acc.vote++;
-        if (g_acc.vote >= RK_ACC_VOTE_MAX) g_acc.locked = 1;
-    } else if ((g_acc.bad += 2) > g_acc_hold) {
-        /* a bad line costs two, a usable one gives one back: noise matches the flywheel about a
-         * quarter of the time and unlocks within ~50 lines, a real burst hit now and then stays
-         * near 0 */
-        g_acc.vote = g_acc.bad = g_acc.locked = 0;
+    } else if (was_locked && !colour_locked) {
         g_acc.mvalid[0] = g_acc.mvalid[1] = 0;
         g_acc.turn = 0.0f;
         return 0;
     }
-    if (!g_acc.locked || !g_acc.mvalid[c]) return 0;
+    if (!colour_locked || !g_acc.mvalid[c]) return 0;
 
     /* demodulate with the flywheel's burst: updated on a usable line, predicted on a bad one */
     float fr = g_acc.mc[c], fi = g_acc.ms[c];
@@ -492,17 +531,8 @@ static int rk_acc_burst(float *acc_c, float *acc_s, float amp2, uint64_t start, 
     *acc_c = fr * cr - fi * sr;                      /* back to the line frame */
     *acc_s = -(fr * sr + fi * cr);
 
-    if (usable) {
-        float amp = amp2;
-        for (int it = 0; it < 5; it++) amp = 0.5f * (amp + amp2 / (amp + 1e-9f));
-        if (g_acc.ema <= 0.0f) g_acc.ema = amp;
-        else g_acc.ema += 0.125f * (amp - g_acc.ema);
-    }
-    if (g_acc.ema <= 0.0f) return 0;
-    float nom = nom2;
-    for (int it = 0; it < 5; it++) nom = 0.5f * (nom + nom2 / nom);
-    float g = nom / (g_acc.ema + 1e-9f);
-    *gain = g > RK_ACC_MAX_GAIN ? RK_ACC_MAX_GAIN : g;
+    /* A single adaptive controller owns both ACC gain and the colour fade. */
+    *gain = rk_smart_color_strength(&g_acc.regulation);
     return 1;
 }
 /* PAL V-switch. A PAL burst sits at 180 deg +- 45 deg from U, the sign following the line's V
@@ -954,18 +984,18 @@ static void rk_fx_gather_tables(void)
 
 /* y = (2 raw + prev + next + 2) >> 2 (blank comes off in rk_fx_unblank), c = raw - y, where raw,
  * prev and next are the line at the pixel's three positions, each (lo + ((hi - lo) f + 2^14)
- * >> 15). table: the positions are TX's (the NEON gathers apply).
+ * >> 15). The prefix uses TX's existing positions (NEON gathers); the suffix uses one clamped position.
  * When cp/cq are non-NULL, fuses chroma mixing (p = c*cos >> 14, q = c*sin >> 14) while ccol is
  * already in NEON registers, avoiding a second 1,280 B pass over ccol. */
 static void rk_fx_comb_chroma(const int16_t *lb, const int16_t *i0, const int16_t *f0, const int16_t *ip,
                               const int16_t *fp, const int16_t *in, const int16_t *fn,
-                              int table, const int16_t *cc, const int16_t *cs,
+                              int prefix, const int16_t tail[8], const int16_t *cc, const int16_t *cs,
                               int16_t *ycol, int16_t *ccol, int16_t *cp, int16_t *cq)
 {
     int x = 0;
 #if RK_NEON
-    if (table && TN.ok) {
-        for (int g = 0; g < CVBS_OUT_W / 8; g++, x += 8) {
+    if (TN.ok) {
+        for (int g = 0; x + 8 <= prefix; g++, x += 8) {
             const uint8_t *w = (const uint8_t *)(lb + TN.base[g]);
             uint8x16x3_t t = { { vld1q_u8(w), vld1q_u8(w + 16), vld1q_u8(w + 32) } };
             int16x8_t v[6];
@@ -978,7 +1008,7 @@ static void rk_fx_comb_chroma(const int16_t *lb, const int16_t *i0, const int16_
             int16x8_t ya = vcombine_s16(vmovn_s32(vrshrq_n_s32(sl, 2)), vmovn_s32(vrshrq_n_s32(sh, 2)));
             int16x8_t k = vsubq_s16(raw, ya);
             vst1q_s16(ycol + x, ya);
-            vst1q_s16(ccol + x, k);
+            if (ccol) vst1q_s16(ccol + x, k);
             if (cp) {
                 int16x8_t c = vld1q_s16(cc + x), s = vld1q_s16(cs + x);
                 vst1q_s16(cp + x, vcombine_s16(vqrshrn_n_s32(vmull_s16(vget_low_s16(k), vget_low_s16(c)), 14),
@@ -988,20 +1018,19 @@ static void rk_fx_comb_chroma(const int16_t *lb, const int16_t *i0, const int16_
             }
         }
     }
-#else
-    (void)table;
 #endif
     for (; x < CVBS_OUT_W; x++) {
-        int32_t raw = rk_fx_lerp(lb, i0[x], f0[x]);
-        int32_t rp = rk_fx_lerp(lb, ip[x], fp[x]);
-        int32_t rn = rk_fx_lerp(lb, in[x], fn[x]);
+        const int use_tail = x >= prefix;
+        int32_t raw = rk_fx_lerp(lb, use_tail ? tail[0] : i0[x], use_tail ? tail[1] : f0[x]);
+        int32_t rp = rk_fx_lerp(lb, use_tail ? tail[2] : ip[x], use_tail ? tail[3] : fp[x]);
+        int32_t rn = rk_fx_lerp(lb, use_tail ? tail[4] : in[x], use_tail ? tail[5] : fn[x]);
         int32_t ya = (2 * raw + rp + rn + 2) >> 2;
         int16_t k = (int16_t)(raw - ya);
         ycol[x] = (int16_t)ya;
-        ccol[x] = k;
+        if (ccol) ccol[x] = k;
         if (cp) {
-            int32_t pv = ((int32_t)k * cc[x] + 8192) >> 14;
-            int32_t qv = ((int32_t)k * cs[x] + 8192) >> 14;
+            int32_t pv = ((int32_t)k * (use_tail ? tail[6] : cc[x]) + 8192) >> 14;
+            int32_t qv = ((int32_t)k * (use_tail ? tail[7] : cs[x]) + 8192) >> 14;
             cp[x] = (int16_t)(pv > 32767 ? 32767 : pv < -32768 ? -32768 : pv);
             cq[x] = (int16_t)(qv > 32767 ? 32767 : qv < -32768 ? -32768 : qv);
         }
@@ -1174,12 +1203,12 @@ static void rk_fx_rot_yuv_nv12(const int16_t *ycol, const int16_t *cp, const int
         for (int g = 0; g < 2; g++) {
             const int xg = x + g * 8;
             int16x8_t p8 = vld1q_s16(cp + xg), q8 = vld1q_s16(cq + xg);
-            int32x4_t pl = vmovl_s16(vget_low_s16(p8)), ph = vmovl_high_s16(p8);
-            int32x4_t ql = vmovl_s16(vget_low_s16(q8)), qh = vmovl_high_s16(q8);
-            int32x4_t ul = vrshrq_n_s32(vmlaq_n_s32(vmulq_n_s32(pl, bc2), ql, bs2), 12);
-            int32x4_t uh = vrshrq_n_s32(vmlaq_n_s32(vmulq_n_s32(ph, bc2), qh, bs2), 12);
-            int32x4_t vl = vrshrq_n_s32(vmlsq_n_s32(vmulq_n_s32(pl, bs2), ql, bc2), 12);
-            int32x4_t vh = vrshrq_n_s32(vmlsq_n_s32(vmulq_n_s32(ph, bs2), qh, bc2), 12);
+            /* Burst unit-vector coefficients are bounded by 2.45*4096; keep
+             * the same 32-bit accumulator and round, without widening the inputs first. */
+            int32x4_t ul = vrshrq_n_s32(vmlal_n_s16(vmull_n_s16(vget_low_s16(p8), (int16_t)bc2), vget_low_s16(q8), (int16_t)bs2), 12);
+            int32x4_t uh = vrshrq_n_s32(vmlal_high_n_s16(vmull_high_n_s16(p8, (int16_t)bc2), q8, (int16_t)bs2), 12);
+            int32x4_t vl = vrshrq_n_s32(vmlsl_n_s16(vmull_n_s16(vget_low_s16(p8), (int16_t)bs2), vget_low_s16(q8), (int16_t)bc2), 12);
+            int32x4_t vh = vrshrq_n_s32(vmlsl_high_n_s16(vmull_high_n_s16(p8, (int16_t)bs2), q8, (int16_t)bc2), 12);
             if (vneg) { vl = vnegq_s32(vl); vh = vnegq_s32(vh); }
             ul = vminq_s32(hi65, vmaxq_s32(lo65, ul));
             uh = vminq_s32(hi65, vmaxq_s32(lo65, uh));
@@ -1649,9 +1678,6 @@ static void rk_pq_luma_detail(int16_t *ycol, const int16_t *ccol, const int16_t 
 struct rk_front_scratch {
     int16_t lbuf[RK_FX_WARM + 2048 + 2], xbuf[RK_FX_WARM + 2048 + 2];
     uint8_t bbuf[RK_FX_WARM + 2048];
-    int16_t ti0[CVBS_OUT_W], tip[CVBS_OUT_W], tin[CVBS_OUT_W];
-    int16_t tf0[CVBS_OUT_W], tfp[CVBS_OUT_W], tfn[CVBS_OUT_W];
-    int16_t tc[CVBS_OUT_W], ts[CVBS_OUT_W];         /* worker-local short-line subcarrier scratch */
 } __attribute__((aligned(64)));
 
 /* What the front leaves for the back (one per line of a worker's batch).
@@ -1709,12 +1735,12 @@ static void rk_fx_rotate(const int16_t *cp, const int16_t *cq, int32_t bc2, int3
     const int32x4_t hi = vdupq_n_s32(65535), lo = vdupq_n_s32(-65535);
     for (; x + 8 <= CVBS_OUT_W; x += 8) {
         int16x8_t p8 = vld1q_s16(cp + x), q8 = vld1q_s16(cq + x);
-        int32x4_t pl = vmovl_s16(vget_low_s16(p8)), ph = vmovl_high_s16(p8);
-        int32x4_t ql = vmovl_s16(vget_low_s16(q8)), qh = vmovl_high_s16(q8);
-        int32x4_t ul = vrshrq_n_s32(vmlaq_n_s32(vmulq_n_s32(pl, bc2), ql, bs2), 12);
-        int32x4_t uh = vrshrq_n_s32(vmlaq_n_s32(vmulq_n_s32(ph, bc2), qh, bs2), 12);
-        int32x4_t vl = vrshrq_n_s32(vmlsq_n_s32(vmulq_n_s32(pl, bs2), ql, bc2), 12);
-        int32x4_t vh = vrshrq_n_s32(vmlsq_n_s32(vmulq_n_s32(ph, bs2), qh, bc2), 12);
+        /* Burst unit-vector coefficients are bounded by 2.45*4096; keep
+         * the same 32-bit accumulator and round, without widening the inputs first. */
+        int32x4_t ul = vrshrq_n_s32(vmlal_n_s16(vmull_n_s16(vget_low_s16(p8), (int16_t)bc2), vget_low_s16(q8), (int16_t)bs2), 12);
+        int32x4_t uh = vrshrq_n_s32(vmlal_high_n_s16(vmull_high_n_s16(p8, (int16_t)bc2), q8, (int16_t)bs2), 12);
+        int32x4_t vl = vrshrq_n_s32(vmlsl_n_s16(vmull_n_s16(vget_low_s16(p8), (int16_t)bs2), vget_low_s16(q8), (int16_t)bc2), 12);
+        int32x4_t vh = vrshrq_n_s32(vmlsl_high_n_s16(vmull_high_n_s16(p8, (int16_t)bs2), q8, (int16_t)bc2), 12);
         if (vneg) { vl = vnegq_s32(vl); vh = vnegq_s32(vh); }
         vst1q_s32(ucol + x,     vminq_s32(hi, vmaxq_s32(lo, ul)));
         vst1q_s32(ucol + x + 4, vminq_s32(hi, vmaxq_s32(lo, uh)));
@@ -1785,13 +1811,10 @@ static void rk_line_front(const struct rk_line_rec *r, struct rk_front *f, struc
         int16_t *dst = xs - head;
         int j = 0;
 #if RK_NEON
-        for (; j + 8 <= cnt; j += 8) {
-            int16x8_t c = vmovl_s8(vld1_s8((const int8_t *)src + j));
-            int32x4_t l = vmull_n_s16(vget_low_s16(c), (int16_t)sgn), h = vmull_high_n_s16(c, (int16_t)sgn);
-            vst1q_s16(dst + j, vcombine_s16(vrshrn_n_s32(l, 8), vrshrn_n_s32(h, 8)));
-        }
+        for (; j + 8 <= cnt; j += 8)
+            vst1q_s16(dst + j, rk_decode_q12x8(vld1_s8((const int8_t *)src + j), (int16_t)sgn));
 #endif
-        for (; j < cnt; j++) dst[j] = (int16_t)(((int8_t)src[j] * sgn + 128) >> 8);
+        for (; j < cnt; j++) dst[j] = rk_decode_q12(src[j], sgn);
         if (declick && TX.first_click <= 255 && pq_on) {
             pq_clicks = rk_pq_declick(src, dst, cnt);
         } else if (declick && TX.first_click <= 255) {
@@ -1925,6 +1948,7 @@ static void rk_line_front(const struct rk_line_rec *r, struct rk_front *f, struc
      * instead of recomputing 640 trig pairs on every short line. */
     const int16_t *i0 = TX.i0, *ip = TX.ip, *in = TX.in, *f0 = TX.f0, *fp = TX.fp, *fn = TX.fn;
     const int16_t *cc = TX.c, *cs = TX.s;
+    int16_t tail[8] = {0}; /* the one clamped position shared by the entire short suffix */
     const int sc_margin = (int)sc_half_f + 2;
     f->short_x = CVBS_OUT_W;
     f->short_c = 0;
@@ -1944,39 +1968,23 @@ static void rk_line_front(const struct rk_line_rec *r, struct rk_front *f, struc
                 while (x_clamp > 0 && act_start + (float)(x_clamp - 1) * step > fmax) x_clamp--;
             }
         }
-        int16_t *ti0 = s->ti0, *tip = s->tip, *tin = s->tin, *tf0 = s->tf0, *tfp = s->tfp, *tfn = s->tfn;
-        if (x_clamp > 0) {
-            const unsigned bytes = (unsigned)x_clamp * (unsigned)sizeof(int16_t);
-            __builtin_memcpy(ti0, TX.i0, bytes);
-            __builtin_memcpy(tf0, TX.f0, bytes);
-            __builtin_memcpy(tip, TX.ip, bytes);
-            __builtin_memcpy(tfp, TX.fp, bytes);
-            __builtin_memcpy(tin, TX.in, bytes);
-            __builtin_memcpy(tfn, TX.fn, bytes);
-            __builtin_memcpy(s->tc, TX.c, bytes);
-            __builtin_memcpy(s->ts, TX.s, bytes);
-        }
         if (x_clamp < CVBS_OUT_W) {
-            int16_t ci0, cf0, cip, cfp, cin, cfn, cc0, cs0;
-            rk_fx_pixel(fmax, sc_half_f, w_sc, 0, &ci0, &cf0, &cip, &cfp, &cin, &cfn, &cc0, &cs0);
-            if (cip < 0) { cip = 0; cfp = 0; }
-            if (cin > n) { cin = (int16_t)n; cfn = 0; }
-            for (int x = x_clamp; x < CVBS_OUT_W; x++) {
-                ti0[x] = ci0; tf0[x] = cf0;
-                tip[x] = cip; tfp[x] = cfp;
-                tin[x] = cin; tfn[x] = cfn;
-                s->tc[x] = cc0; s->ts[x] = cs0;
-            }
+            rk_fx_pixel(fmax, sc_half_f, w_sc, 0, &tail[0], &tail[1], &tail[2], &tail[3],
+                        &tail[4], &tail[5], &tail[6], &tail[7]);
+            if (tail[2] < 0) { tail[2] = 0; tail[3] = 0; }
+            if (tail[4] > n) { tail[4] = (int16_t)n; tail[5] = 0; }
             f->short_x = (uint16_t)x_clamp;
-            f->short_c = cc0;
-            f->short_s = cs0;
+            f->short_c = tail[6];
+            f->short_s = tail[7];
         }
-        i0 = ti0; ip = tip; in = tin; f0 = tf0; fp = tfp; fn = tfn; cc = s->tc; cs = s->ts;
     }
 
     /* 4. fused luma comb + chroma subcarrier mixing, then chroma LPF */
     const int do_chroma = colour && f->cn > 8 && g_pq_mode != 2;
-    rk_fx_comb_chroma(lb, i0, f0, ip, fp, in, fn, cc == TX.c, cc, cs, f->ya, f->ccol,
+    /* Detail restoration is the only consumer of ccol and returns at half PQ.
+     * Keep mixing in registers but omit its redundant store when unnecessary. */
+    const int keep_detail = do_chroma && pq_on && level < RK_PQ_ONE / 2;
+    rk_fx_comb_chroma(lb, i0, f0, ip, fp, in, fn, (int)f->short_x, tail, cc, cs, f->ya, keep_detail ? f->ccol : 0,
                       do_chroma ? f->cp : 0, do_chroma ? f->cq : 0);
     if (do_chroma) {
         int16_t *cp = f->cp, *cq = f->cq;
@@ -2025,7 +2033,7 @@ static void rk_line_back(fm_cvbs_demod_t *d, const struct rk_line_rec *r, struct
         float acc_c = (float)f->sc * k, acc_s = (float)f->ss * k;
         float amp2 = acc_c * acc_c + acc_s * acc_s;
         d->last_burst_amp = amp2;
-        if (g_acc_on ? rk_acc_burst(&acc_c, &acc_s, amp2, r->start, is_pal, fs, fsc, n, &acc_gain)
+        if (g_acc_on ? rk_acc_burst(&acc_c, &acc_s, amp2, r->start, is_pal, fs, fsc, n, &acc_gain, r->v.frames_completed, r->v.row)
                      : (amp2 > 0.014f && amp2 < 0.16f)) {
             amp2 = acc_c * acc_c + acc_s * acc_s;
             float rr = amp2;
@@ -2046,6 +2054,9 @@ static void rk_line_back(fm_cvbs_demod_t *d, const struct rk_line_rec *r, struct
         } else {
             d->color_locked = 0;
         }
+    } else if (g_acc_on) {
+        (void)rk_smart_color_update(&g_acc.regulation, 0, 0.0f, is_pal ? RK_ACC_NOM2_PAL : RK_ACC_NOM2_NTSC, (unsigned)g_acc_hold);
+        d->color_locked = 0;
     }
     if (nv12 && !rk_nv12_begin(&o, &r->v, ny, nuv)) return;   /* no slot: burst only */
 
@@ -2810,7 +2821,7 @@ static void rk_cvbs_skip(fm_cvbs_demod_t *d, uint32_t n)
     d->sync_run = 0;
     if (lines > 8) {
         d->hsync_locked = 0;
-        d->sync_thr_locked = 0.0f;
+        if (lines > 260) d->sync_thr_locked = 0.0f;
         d->missed_hsync = 0;
     }
     d->prev_i = 0;
@@ -2882,7 +2893,7 @@ static void rk_fs_reset(void)
 /* Single FM_S8 -> Q12 sample with declick carry (used for 0..3 tail samples and click fallback). */
 static inline int16_t rk_fx_q12_one(uint8_t raw, int32_t sgn, int declick, int32_t *lastp)
 {
-    int16_t q = (int16_t)(((int8_t)raw * sgn + 128) >> 8);
+    int16_t q = rk_decode_q12(raw, sgn);
     if (declick && TX.first_click <= 255 && TX.clk[raw]) return (int16_t)*lastp;
     *lastp = q;
     return q;
@@ -2912,12 +2923,8 @@ static inline void rk_fs_group_means(const uint8_t *src, int16_t *means, uint32_
             }
             continue;
         }
-        int16x8_t c0 = vmovl_s8(vget_low_s8(b));
-        int16x8_t c1 = vmovl_high_s8(b);
-        int16x8_t q0 = vcombine_s16(vrshrn_n_s32(vmull_n_s16(vget_low_s16(c0), (int16_t)sgn), 8),
-                                    vrshrn_n_s32(vmull_high_n_s16(c0, (int16_t)sgn), 8));
-        int16x8_t q1 = vcombine_s16(vrshrn_n_s32(vmull_n_s16(vget_low_s16(c1), (int16_t)sgn), 8),
-                                    vrshrn_n_s32(vmull_high_n_s16(c1, (int16_t)sgn), 8));
+        int16x8_t q0 = rk_decode_q12x8(vget_low_s8(b), (int16_t)sgn);
+        int16x8_t q1 = rk_decode_q12x8(vget_high_s8(b), (int16_t)sgn);
         int32x4_t p0 = vpaddlq_s16(q0);
         int32x4_t p1 = vpaddlq_s16(q1);
         vst1_s16(means + g, vrshrn_n_s32(vpaddq_s32(p0, p1), 2));
@@ -3135,9 +3142,13 @@ static void rk_fs_event(fm_cvbs_demod_t *d, int32_t thr)
         g_st.last_edge_valid = 0;
         d->sync_level = (float)g_fs.slev * (1.0f / 1048576.0f);
         d->white_level = (float)g_fs.wlev * (1.0f / 1048576.0f);
-        if (g_st.render) rk_fs_line(d, now);
-        g_st.line_start = now;
         d->line_pos -= d->nom_line_samples;
+        /* Place the synthetic boundary at the nominal 1.0H point (now - line_pos),
+         * not at 1.06H, so the following line's sync/porch/burst windows stay aligned. */
+        uint64_t back = d->line_pos > 0.0f ? (uint64_t)(d->line_pos + 0.5f) : 0u;
+        uint64_t fly_end = (now > back && now - back > g_st.line_start) ? (now - back) : now;
+        if (g_st.render) rk_fs_line(d, fly_end);
+        g_st.line_start = fly_end;
         d->cur_line++;
         d->missed_hsync++;
         if (d->missed_hsync >= 10) {
@@ -3298,6 +3309,11 @@ void rk_cvbs_stream_begin(fm_cvbs_demod_t *d)
 int rk_cvbs_stream_synced(void)
 {
     return g_st.on && g_st.synced;
+}
+
+int rk_cvbs_sync_current(void)
+{
+    return rk_cvbs_stream_synced() && g_st.vs_miss < 3;
 }
 
 /* ---- Phase C3: the caller's blocks are the history (rk_cvbs_feed) ----

@@ -5,6 +5,7 @@
 #include <stdint.h>
 #include "rk_bench.h"
 #include "rk_beam.h"
+#include "rk_jit.h"
 #include "rk_osd.h"
 
 #define RK_CANVAS_WIDTH 640u
@@ -22,6 +23,12 @@
  * sharpening (0 = sharp or clean: as before; older daemons leave it 0) */
 #define RK_CANVAS_PQ 4u
 #define RK_CANVAS_PQ_TAG 0x5051u    /* "PQ" in the high half */
+#define RK_CANVAS_PQ_BW20 (1u << 9) /* actual bandwidth for whole-field scaling */
+static inline int rk_canvas_bw20(uint32_t word)
+{
+    return word >> 16 == RK_CANVAS_PQ_TAG && (word & RK_CANVAS_PQ_BW20) != 0;
+}
+
 /* bits 0..8 the level, 12..14 the field parity (rk_cvbs_line.vshift, -3..3) */
 static inline uint32_t rk_canvas_pq(int mode, int level, int vshift)
 {
@@ -100,6 +107,30 @@ struct rk_nv12_pixels {
     uint8_t uv[RK_CANVAS_WIDTH * (RK_CANVAS_HEIGHT / 2u)];
 };
 
+/* Only bridge a single missing NV12 pair between two complete original
+ * pairs in the same growing field. No reads from an older slot or field.
+ * Marker 2 counts as ready for scaling but cannot seed another repair. */
+static inline int rk_canvas_bridge_pair(struct rk_nv12_pixels *px, uint8_t *written,
+                                        unsigned height, unsigned first)
+{
+    if ((height != 240u && height != 288u) || first < 2u || (first & 1u) ||
+        first > height - 4u || (written[first] && written[first + 1u])) return 0;
+    for (unsigned i = 0; i < 2u; ++i)
+        if (written[first - 2u + i] != 1u || written[first + 2u + i] != 1u) return 0;
+    const unsigned w = RK_CANVAS_WIDTH;
+    uint8_t *y = px->y + first * w;
+    uint8_t *uv = px->uv + (first / 2u) * w;
+    const uint8_t *above = y - w, *below = y + 2u * w;
+    const uint8_t *uv_above = uv - w, *uv_below = uv + w;
+    for (unsigned x = 0; x < w; ++x) {
+        if (!written[first]) y[x] = (uint8_t)((2u * above[x] + below[x] + 1u) / 3u);
+        if (!written[first + 1u]) y[w + x] = (uint8_t)((above[x] + 2u * below[x] + 1u) / 3u);
+        uv[x] = (uint8_t)((uv_above[x] + uv_below[x] + 1u) / 2u);
+    }
+    written[first] = written[first + 1u] = 2u;
+    return 1;
+}
+
 struct rk_nv12_frame {
     struct rk_canvas_header hdr;
     struct rk_nv12_pixels pixels;
@@ -132,6 +163,7 @@ struct rk_canvas_shared {
     struct rk_video0_timing video0_timing[RK_VIDEO0_BENCH_STAGES];
     struct rk_beam_ring beam;
     struct rk_osd_state osd;  /* toolbar values; the viewer draws them, never the daemon */
+    struct rk_jit_ring jit;   /* experimental stock-100Hz frameless JIT band metadata */
 };
 
 static inline void rk_canvas_set_rx_us(struct rk_canvas_header *header, uint64_t rx_us)
@@ -215,11 +247,13 @@ static inline unsigned rk_canvas_reserve(struct rk_canvas_shared *shared, uint32
         unsigned front = __atomic_load_n(&shared->front, __ATOMIC_SEQ_CST);
         unsigned reader = __atomic_load_n(&shared->reader, __ATOMIC_SEQ_CST);
         unsigned beam_reader = __atomic_load_n(&shared->beam.reader_slot, __ATOMIC_SEQ_CST);
-        if (slot != front && slot != reader && slot != beam_reader) {
-            /* Publish a fresh generation BEFORE re-checking beam.reader_slot (Dekker fence). */
+        unsigned jit_reader = __atomic_load_n(&shared->jit.reader_slot, __ATOMIC_SEQ_CST);
+        if (slot != front && slot != reader && slot != beam_reader && slot != jit_reader) {
+            /* Publish a fresh generation BEFORE re-checking reader pins (Dekker fence). */
             __atomic_fetch_add(&shared->beam.slot_gen[i], 1u, __ATOMIC_SEQ_CST);
             beam_reader = __atomic_load_n(&shared->beam.reader_slot, __ATOMIC_SEQ_CST);
-            if (slot != beam_reader) return slot;
+            jit_reader = __atomic_load_n(&shared->jit.reader_slot, __ATOMIC_SEQ_CST);
+            if (slot != beam_reader && slot != jit_reader) return slot;
         }
         __atomic_store_n(&reserved[i], 0u, __ATOMIC_SEQ_CST);
     }

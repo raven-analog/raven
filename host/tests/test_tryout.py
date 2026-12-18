@@ -81,7 +81,9 @@ def test_sync_covers_every_file_the_mod_builds_from():
     plan = {dst.relative_to(Path("m")).as_posix() for _, dst in t.sync_plan(REPO, Path("m"))}
     for need in ("mod.json", "analog_view.c", "analog_channels.c", "native_ui/entry.c", "assets/NOTICE", "assets/icon.rgba",
                  "receiver/device/rk_analogd.c", "receiver/device/rk_cvbs_demod.c",
-                 "receiver/device/rk_cvbs_stream.h", "receiver/device/fm_cvbs_demod.h",
+                 "receiver/device/rk_cvbs_stream.h", "receiver/device/rk_smart_color.h",
+                 "receiver/device/rk_decode_math.h",
+                 "receiver/device/fm_cvbs_demod.h",
                  "receiver/s2/rk_s2_hook.c", "receiver/s2/rk_canvas.h", "receiver/s2/rk_demod_mode.h",
                  "receiver/s2/profiles/g3_1600.json", "receiver/s2/demods/fm_quad/quad.c"):
         assert need in plan, need

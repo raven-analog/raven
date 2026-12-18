@@ -85,8 +85,34 @@ typedef struct {
     int aspect;     /* 0 Auto, 1 4:3, 2 16:9 */
     int topbar;     /* OSD Mode: 0 off, 1 auto (default), 2 classic, 3 rapid */
     int picture;    /* docs/PICTURE-PLAN.md: 0 auto (default), 1 sharp, 2 rescue */
-    int low_latency; /* Receiver > Low latency: 1 genlock, 2 beam racing (default) */
+    int rf_bw;      /* 0: 10 MHz Rescue (default), 1: 20 MHz, 2: Auto (20 MHz w/ 10 MHz Rescue) */
+    int low_latency; /* legacy persisted field; G3 always uses stock 100 Hz JIT */
 } rk_conf_t;
+
+enum { RK_LAT_DOUBLE = 0, RK_LAT_GENLOCK = 1, RK_LAT_BEAM = 2, RK_LAT_JIT = 3 };
+
+/* Only G3 has a qualified JIT scan clock; N3 uses standard whole-field presentation.
+ * Legacy low_latency values (including Double Buffer) migrate to JIT on G3. */
+static inline int rk_latency_normalize(int mode)
+{
+    (void)mode;
+#ifdef RK_N3
+    return RK_LAT_DOUBLE;
+#else
+    return RK_LAT_JIT;
+#endif
+}
+
+static inline int rk_latency_next(int mode, int dir)
+{
+    (void)dir;
+    return rk_latency_normalize(mode);
+}
+
+static inline const char *rk_rf_bw_name(int rf_bw)
+{
+    return rf_bw == 1 ? "20" : rf_bw == 2 ? "auto" : "10";
+}
 
 static inline const char *rk_picture_name(int picture)
 {
@@ -270,7 +296,8 @@ static inline void rk_conf_parse(rk_conf_t *c, const char *text)
     c->aspect = 0;
     c->topbar = 1;
     c->picture = 0;
-    c->low_latency = 2;
+    c->rf_bw = 0;
+    c->low_latency = rk_latency_normalize(RK_LAT_JIT);
     if (!text) return;
 
     const char *b = rk_kv_find(text, "band");
@@ -308,8 +335,11 @@ static inline void rk_conf_parse(rk_conf_t *c, const char *text)
     const char *pq = rk_kv_find(text, "picture");
     if (pq && !strncmp(pq, "sharp", 5)) c->picture = 1;
     else if (pq && !strncmp(pq, "rescue", 6)) c->picture = 2;
-    int ll = rk_kv_int(text, "low_latency", 2);
-    c->low_latency = (ll == 1 || ll == 0) ? 1 : 2;
+    const char *rbw = rk_kv_find(text, "rf_bw");
+    if (rbw && !strncmp(rbw, "20", 2)) c->rf_bw = 1;
+    else if (rbw && !strncmp(rbw, "auto", 4)) c->rf_bw = 2;
+    int ll = rk_kv_int(text, "low_latency", RK_LAT_JIT);
+    c->low_latency = rk_latency_normalize(ll);
 }
 
 static inline int rk_conf_load(rk_conf_t *c)
@@ -337,13 +367,14 @@ static inline int rk_conf_save(const rk_conf_t *c)
     const char *std_str = c->std == 2 ? "pal" : (c->std == 1 ? "ntsc" : "auto");
     int len = snprintf(buf, sizeof buf,
         "mode=1\nband=%c\nchannel=%d\nfreq_mhz=%d\nlocked=%d\nrf_assist=%d\nstd=%s\nscan_all=%d\ntopbar=%s\nosd_mode=%s\naspect=%s\n"
-        "picture=%s\nlow_latency=%d\n",
+        "picture=%s\nrf_bw=%s\nlow_latency=%d\n",
         RK_BAND_LETTERS[b], ch, freq, c->locked ? 1 : 0,
         c->rf_assist ? 1 : 0, std_str, c->scan_all ? 1 : 0,
         c->topbar == 0 ? "off" : c->topbar == 1 ? "auto" : c->topbar == 3 ? "rapid" : "on",
         rk_osd_mode_name(c->topbar),
         c->aspect == 1 ? "4:3" : c->aspect == 2 ? "16:9" : "auto", rk_picture_name(c->picture),
-        (c->low_latency == 1) ? 1 : 2);
+        rk_rf_bw_name(c->rf_bw),
+        rk_latency_normalize(c->low_latency));
     int rc = (len > 0 && (size_t)len < sizeof buf) ? rk_write_atomic(path, buf, (size_t)len) : -1;
 #ifndef _WIN32
     if (lfd >= 0) close(lfd);

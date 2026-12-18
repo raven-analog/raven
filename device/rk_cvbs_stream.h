@@ -28,6 +28,8 @@ void rk_cvbs_stream_begin(fm_cvbs_demod_t *d);
 void rk_cvbs_stream_tune(float click_rad);
 /* 1 once a V-sync was accepted since the last stream_begin. */
 int rk_cvbs_stream_synced(void);
+/* Current receiver lock, allowing two missing field boundaries for recovery. */
+int rk_cvbs_sync_current(void);
 /* Field-granular load shed: behind=1 makes the demod skip whole fields' decode (sync keeps
  * running) so the picture drops to a lower rate instead of tearing when the decode saturates. */
 void rk_cvbs_set_load(int behind);

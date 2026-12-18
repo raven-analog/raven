@@ -69,30 +69,23 @@ typedef int      (*dev_write_fn)(void *dev, uint32_t off, const void *buf, uint3
  * agent reflashes stock firmware. Give up the CPU for one tick every RK_STREAM_YIELD_MS
  * ticks; 0 disables it. */
 #ifndef RK_STREAM_YIELD_MS
-#if RK_RING_LEN < 0xb4000u
-/* On short-ring profiles (N3: 4 ms vs G3: 6 ms), yield 1 tick every 20 ms (50 Hz) so
- * low-priority stock tasks (wq, logtask, dev_info_db) never starve while raven_sdr runs
- * above noisy background loggers/reporters (ui_rpt @ 0x14, local_cmd @ 0x0e, logtask @ 0x06). */
+/* Yield 1 tick every 20 ms (50 Hz) so low-priority stock tasks (wq, logtask, dev_info_db)
+ * never starve while raven_sdr runs at 0x15 above noisy background loggers/reporters
+ * (ui_rpt @ 0x14, local_cmd @ 0x0e, logtask @ 0x06). Needed on both N3 (4 ms ring) and
+ * G3 20 MHz (3 ms ring, where prio 1 preemptions overflow the ring). */
 #define RK_STREAM_YIELD_MS 20
-#else
-#define RK_STREAM_YIELD_MS 50
-#endif
 #endif
 /* Priority of the hook's tasks. At 0x1a the stream sat above nearly every stock task, so the
  * die ran at 99-100 % CPU and a low-priority stock task holding a read lock on the device
  * database (dev_info_db) could not run to release it. dev_mgr_t's write lock waits 100 s
  * (rw_lock.c line 143), then asserts and the die resets (2026-12-11, three of three stalls).
  * kal_task_create hands this value to FreeRTOS as is (higher = more urgent, idle = 0). At 1
- * every stock task preempts the stream when it has work; the stream still gets the rest.
- * On N3's 4 ms ring, stock tasks at 0x06..0x14 preempt raven_sdr for 7-18 ms (~39 % CPU),
- * overflowing the ring; 0x15 sits just above ui_rpt (0x14) and below ipc_sendbuf (0x18) /
- * ipc_recuperet (0x1a) / KAL manager (0x1f), paired with RK_STREAM_YIELD_MS=20. */
+ * stock tasks at 0x06..0x14 preempt raven_sdr for 7-18 ms (~39 % CPU), overflowing short
+ * rings (N3 4 ms, G3 20 MHz 3 ms); 0x15 sits just above ui_rpt (0x14) and below
+ * ipc_sendbuf (0x18) / ipc_recuperet (0x1a) / KAL manager (0x1f), paired with
+ * RK_STREAM_YIELD_MS=20 (verified >129 s soak on N3; G3 soak verification pending). */
 #ifndef RK_TASK_PRIO
-#if RK_RING_LEN < 0xb4000u
 #define RK_TASK_PRIO 0x15u
-#else
-#define RK_TASK_PRIO 1u
-#endif
 #endif
 #define DSB() __asm__ volatile("dsb sy\n\t" ::: "memory")
 #define DSB_ISB() __asm__ volatile("dsb sy\n\tisb sy\n\t" ::: "memory")
@@ -322,7 +315,10 @@ RK_COLD static uint32_t set_bw_code(uint32_t bw)
         REG32(g_cfg.slot[2]) = bw;
         REG32(g_cfg.slot[3]) = w3;
         REG32(g_cfg.slot[4]) = w4;
-        (void)code_swap(G3_L1C_RX_COUNT, G3_RX_COUNT_ALL, G3_RX_COUNT_STOCK);
+        if (bw == 5u)
+            (void)code_swap(G3_L1C_RX_COUNT, G3_RX_COUNT_STOCK, G3_RX_COUNT_ALL);
+        else
+            (void)code_swap(G3_L1C_RX_COUNT, G3_RX_COUNT_ALL, G3_RX_COUNT_STOCK);
     } else if (g_cfg.layout == LAYOUT_N3) {
         /* N3 bw word: bits 23:16, low 16 (0x0402) preserved. Same write OpenDJI's N3 hook
          * uses (set_bw_code), verified on fw 0900. */
@@ -936,9 +932,10 @@ static unsigned probe_quad_stride(uint32_t base, uint32_t ring, uint32_t len,
         VTASK_DELAY(1);
     }
     g_probe_wait_ms = XTASK_GET_TICK() - g_probe_dbg[3];
-    /* Two tick intervals average out the DMA burst cadence on the 3 ms
-     * quad ring at 20 MHz. Keep the 1 ms interval for layouts with larger records. */
-    const unsigned attempts = 32, measure_ticks = 2;
+    /* Two tick intervals average out DMA burst cadence at 10 MHz; at 20 MHz (~245.76 KiB/ms)
+     * use 1 tick so 2 ticks never risk wrapping the 737 KiB G3 ring. */
+    const unsigned attempts = 32,
+                   measure_ticks = (g_cfg.layout == LAYOUT_G3 && REG32(g_cfg.slot[2]) == 5u) ? 1u : 2u;
     for (unsigned attempt = 0; attempt < attempts; ++attempt) {
         uint32_t first = REG32(base + 0x5cu);
         uint32_t c0 = rk_dwt_cycles();
@@ -1012,7 +1009,7 @@ static uint64_t rk_dma_observe(struct rk_dma_cursor *cursor, uint32_t sample, ui
     return cursor->laps + sample;
 }
 
-static void rk_dma_wait(uint32_t *start)
+static int rk_dma_wait(uint32_t *start)
 {
     uint32_t now = rk_dwt_cycles();
     /* Poll through normal DMA burst cadence; yield only on a genuine >= 1 ms stall so
@@ -1022,7 +1019,9 @@ static void rk_dma_wait(uint32_t *start)
         VTASK_DELAY(1);
         *start = rk_dwt_cycles();
         g_prof_v2.wait_cycles += *start - now;
+        return 1;
     }
+    return 0;
 }
 
 
@@ -1278,7 +1277,10 @@ __attribute__((noinline)) static void run_iq_stream_blk(void *dev, uint32_t ant_
 #endif
     for (;;) {
 #if RK_STREAM_YIELD_MS
-        if (XTASK_GET_TICK() - yield_tick >= RK_STREAM_YIELD_MS) {
+        /* Prefer yielding when caught up to DMA (ready < want below) so a 1-tick
+         * yield on the 3 ms 20 MHz ring never starts with a high backlog; force a
+         * bounded yield after a 10 ms grace window so stock tasks never starve. */
+        if (XTASK_GET_TICK() - yield_tick >= RK_STREAM_YIELD_MS + 10u) {
             VTASK_DELAY(1);
             yield_tick = XTASK_GET_TICK();
         }
@@ -1298,7 +1300,11 @@ __attribute__((noinline)) static void run_iq_stream_blk(void *dev, uint32_t ant_
             if (blk_in_done == 0u) rk_stamp(st);
             if (wr < ring_base || wr >= ring_base + ring_len) {
                 g_prof.stalls++;
-                rk_dma_wait(&wait_start);
+                if (rk_dma_wait(&wait_start)) {
+#if RK_STREAM_YIELD_MS
+                    yield_tick = XTASK_GET_TICK();
+#endif
+                }
                 if ((uint32_t)(XTASK_GET_TICK() - dma_tick) > 500u) { RK_CP_COUNT(RK_CP_D_DMA_TIMEOUT); goto dma_failed; }
                 continue;
             }
@@ -1337,7 +1343,21 @@ __attribute__((noinline)) static void run_iq_stream_blk(void *dev, uint32_t ant_
             if (want > span_max) want = span_max;
             if (want > until_end) want = until_end;
             if (ready < want) {
-                rk_dma_wait(&wait_start);
+#if RK_STREAM_YIELD_MS
+                if (XTASK_GET_TICK() - yield_tick >= RK_STREAM_YIELD_MS) {
+                    uint32_t y0 = rk_dwt_cycles();
+                    VTASK_DELAY(1);
+                    wait_start = rk_dwt_cycles();
+                    g_prof_v2.wait_cycles += wait_start - y0;
+                    yield_tick = XTASK_GET_TICK();
+                    continue;
+                }
+#endif
+                if (rk_dma_wait(&wait_start)) {
+#if RK_STREAM_YIELD_MS
+                    yield_tick = XTASK_GET_TICK();
+#endif
+                }
                 if ((uint32_t)(XTASK_GET_TICK() - dma_tick) > 500u) { RK_CP_COUNT(RK_CP_D_DMA_TIMEOUT); goto dma_failed; }
                 continue;
             }
@@ -1551,6 +1571,8 @@ RK_COLD static void rk_sdr_task(void *arg)
             if (RK_SEARCH_BR != 0u) info[2] |= RK_FM_CAP_SEARCH_HOLD << 8;
             /* fast gain needs the held window and the profile's gain words + table */
             if (RK_GAIN_CHAINS != 0u && RK_SEARCH_BR != 0u) info[2] |= RK_FM_CAP_FAST_GAIN << 8;
+            /* 20 MHz pair-averaged IQ8X4 path is only qualified/advertised on G3 layout. */
+            if (g_cfg.layout == LAYOUT_G3) info[2] |= RK_FM_CAP_BW20 << 8;
             info[3] = XTASK_GET_TICK();
             memcpy(&info[4], k_profile_id, 32);
             send_rsp(opened, CMD_INFO, ST_OK, info, sizeof(info));
@@ -1678,8 +1700,12 @@ RK_COLD static void rk_sdr_task(void *arg)
         }
         case CMD_SET_BW: {
             uint32_t bw = req->a0 & 0xffffu;
-            /* Receiver and scanner both run at 10 MHz. */
-            if (bw != 4u) { uint32_t e = ST_BAD_BW; send_rsp(opened, CMD_SET_BW, e, &e, 4u); break; }
+            /* 10 MHz (4) on all profiles; 20 MHz (5) only on G3 layout (qualified profile). */
+            if (bw != 4u && !(bw == 5u && g_cfg.layout == LAYOUT_G3)) {
+                uint32_t e = ST_BAD_BW;
+                send_rsp(opened, CMD_SET_BW, e, &e, 4u);
+                break;
+            }
             /* a held window keeps the old bandwidth and receivers: let go, the next hold
              * (rk_analogd holds after the tune) waits for two fresh windows */
             if (g_cfg.layout == LAYOUT_G3 && REG32(g_cfg.slot[2]) != bw) search_release();

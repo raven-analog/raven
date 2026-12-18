@@ -3,14 +3,48 @@
 
 #define CP_REG(a) (*(volatile uint32_t *)(uintptr_t)(a))
 
+static uint32_t cp_dcache_sets, cp_dcache_ways, cp_dcache_lines;
+
+static void cp_dcache_init(void)
+{
+    CP_REG(0xe000ed84u) = 0u; /* CSSELR = L1 D-cache */
+    __asm__ volatile("dsb sy\n isb sy" ::: "memory");
+    uint32_t ccsidr = CP_REG(0xe000ed80u); /* CCSIDR */
+    cp_dcache_sets = ((ccsidr >> 13) & 0x7fffu) + 1u;
+    cp_dcache_ways = ((ccsidr >> 3) & 0x3ffu) + 1u;
+    cp_dcache_lines = cp_dcache_sets * cp_dcache_ways;
+}
+
 /* The ring as the job reads it: its cached lines dropped first (regions 13/14 below make it
- * cacheable on this core; the DMA writes it behind the cache). */
+ * cacheable on this core; the DMA writes it behind the cache). For wide 20 MHz spans past
+ * 2x the cache line count, clean+invalidate by set/way (DCCISW) preserves dirty region-15
+ * stack lines while costing fewer cycles than per-line DCIMVAC. */
 static inline void cp_dcache_inv(uintptr_t a, uint32_t n)
 {
+    if (cp_dcache_lines && (n >> 5) >= 2u * cp_dcache_lines) {
+        volatile uint32_t *const dccisw = (volatile uint32_t *)(uintptr_t)0xe000ef74u;
+        __asm__ volatile("dsb sy" ::: "memory");
+        for (uint32_t w = 0u; w < cp_dcache_ways; ++w) {
+            uint32_t way = w << 30;
+            for (uint32_t s = 0u; s < cp_dcache_sets; ++s)
+                *dccisw = way | (s << 5);
+        }
+        __asm__ volatile("dsb sy\n isb sy" ::: "memory");
+        return;
+    }
+    volatile uint32_t *const dcimvac = (volatile uint32_t *)(uintptr_t)0xe000ef5cu;
     uintptr_t end = a + n;
+    a &= ~(uintptr_t)31u;
     __asm__ volatile("dsb sy" ::: "memory");
-    for (a &= ~(uintptr_t)31u; a < end; a += 32u)
-        CP_REG(0xe000ef5cu) = (uint32_t)a;    /* DCIMVAC */
+    while (a + 128u <= end) {
+        *dcimvac = (uint32_t)a;
+        *dcimvac = (uint32_t)(a + 32u);
+        *dcimvac = (uint32_t)(a + 64u);
+        *dcimvac = (uint32_t)(a + 96u);
+        a += 128u;
+    }
+    for (; a < end; a += 32u)
+        *dcimvac = (uint32_t)a;
     __asm__ volatile("dsb sy\n isb sy" ::: "memory");
 }
 #define RK_CP_SERVE_INV(a, n) cp_dcache_inv((a), (n))
@@ -133,6 +167,7 @@ static void rk_cp_main(uint32_t stock_rbar12, uint32_t stock_rasr12)
     extern uint32_t __cp_bss_start, __cp_bss_end;
     for (uint32_t *p = &__cp_bss_start; p < &__cp_bss_end; ++p) *p = 0;
     struct rk_cp_job *job = (void *)(uintptr_t)RK_CP_MAILBOX;
+    cp_dcache_init();
     cp_dump_mpu(stock_rbar12, stock_rasr12);
     uint32_t done = 0;
     job->done = 0;

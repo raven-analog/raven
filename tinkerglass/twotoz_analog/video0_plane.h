@@ -863,6 +863,49 @@ static void v0_scale_nv12_span_cached(const uint8_t *base_y, const uint8_t *base
     v0_menu_drop();
 }
 
+static struct v0_bilinear_map v0_bilinear_filter_g;
+
+static void v0_scale_nv12_span_bilinear_cached(const uint8_t *base_y, const uint8_t *base_uv,
+                                        unsigned height, unsigned avail_first, unsigned avail_end,
+                                        unsigned top_y, unsigned bot_y,
+                                        unsigned top_uv, unsigned bot_uv,
+                                        uint8_t *y_plane, uint8_t *uv_plane, uint32_t stride,
+                                        struct v0_bilinear_rows cache[2], uint32_t gen)
+{
+    struct v0_layers layers = {__atomic_load_n(&v0_osd, __ATOMIC_ACQUIRE), v0_menu_take(), v0_marker_active()};
+    v0_resample_bilinear_with_cache(v0_width, base_y, height, avail_first, avail_end, top_y, bot_y, 0u,
+                                    y_plane, stride, &layers, v0_active, v0_blend, &v0_bilinear_filter_g,
+                                    cache ? &cache[0] : NULL, gen);
+    v0_resample_bilinear_with_cache(v0_width, base_uv, height / 2u, avail_first / 2u, (avail_end + 1u) / 2u, top_uv, bot_uv, 1u,
+                                    uv_plane, stride, &layers, v0_active, v0_blend, &v0_bilinear_filter_g,
+                                    cache ? &cache[1] : NULL, gen);
+    v0_menu_drop();
+}
+
+static void v0_scale_nv12_span_bilinear(const uint8_t *base_y, const uint8_t *base_uv,
+                                        unsigned height, unsigned avail_first, unsigned avail_end,
+                                        unsigned top_y, unsigned bot_y,
+                                        unsigned top_uv, unsigned bot_uv,
+                                        uint8_t *y_plane, uint8_t *uv_plane, uint32_t stride)
+{
+    v0_scale_nv12_span_bilinear_cached(base_y, base_uv, height, avail_first, avail_end,
+                                       top_y, bot_y, top_uv, bot_uv, y_plane, uv_plane, stride, NULL, 0u);
+}
+
+static void v0_scale_nv12_span_causal(const uint8_t *base_y, const uint8_t *base_uv,
+                                        unsigned height, unsigned first, unsigned end,
+                                        unsigned top_y, unsigned bot_y,
+                                        unsigned top_uv, unsigned bot_uv,
+                                        uint8_t *y_plane, uint8_t *uv_plane, uint32_t stride)
+{
+    struct v0_layers layers = {__atomic_load_n(&v0_osd, __ATOMIC_ACQUIRE), v0_menu_take(), v0_marker_active()};
+    v0_resample_causal(v0_width, base_y, height, first, end, top_y, bot_y, 0u,
+                       y_plane, stride, &layers, v0_active, v0_blend, &v0_bilinear_filter_g);
+    v0_resample_causal(v0_width, base_uv, height/2u, first/2u, end/2u, top_uv, bot_uv, 1u,
+                       uv_plane, stride, &layers, v0_active, v0_blend, &v0_bilinear_filter_g);
+    v0_menu_drop();
+}
+
 static void v0_scale_nv12_rows_cached(const uint8_t *src_y, const uint8_t *src_uv,
                                       unsigned height, unsigned first, unsigned end, unsigned top_mask,
                                       uint8_t *y_plane, uint8_t *uv_plane, uint32_t stride,
@@ -913,19 +956,32 @@ static void v0_scale_nv12_rows(const uint8_t *src_y, const uint8_t *src_uv,
 
 /* present-step timings (us, summed; view.stats prints and clears them) */
 static uint64_t v0_t_scale, v0_t_overlay, v0_t_sync, v0_t_push;
+/* Presentation policy only: keep the HAL's allocated pool and retirement semantics intact. */
+static int v0_double_buffer;
+
+/* Called under V0.mu: count every outstanding owner, including a retired Beam front. */
+static int v0_double_buffer_available(void)
+{
+    unsigned busy = 0u;
+    for (unsigned i = 0; i < V0_BUFS; ++i)
+        busy += V0.buf[i].state != V0_FREE;
+    return busy < 2u;
+}
 
 typedef void (*v0_overlay_fn)(const void *context, uint8_t *y, uint8_t *uv,
                               uint32_t stride, unsigned x_scale, unsigned height);
 
 static int v0_present_frame(const uint32_t *argb, const struct rk_nv12_pixels *nv12,
                             unsigned height, unsigned crop, v0_overlay_fn overlay, const void *context,
-                            int measure, v0_buf_t **beam_front)
+                            int measure, v0_buf_t **beam_front, int bw20)
 {
     if (!V0.active) return v0_fail("present to video plane", ENODEV);
     v0_buf_t *b = NULL;
     pthread_mutex_lock(&V0.mu);
-    for (int i = 0; i < V0_BUFS && !b; i++) {
-        if (V0.buf[i].state == V0_FREE) { V0.buf[i].state = V0_OURS; b = &V0.buf[i]; }
+    if (!v0_double_buffer || v0_double_buffer_available()) {
+        for (int i = 0; i < V0_BUFS && !b; i++) {
+            if (V0.buf[i].state == V0_FREE) { V0.buf[i].state = V0_OURS; b = &V0.buf[i]; }
+        }
     }
     /* Arm under the same lock as the return callback. No eventfd traffic
      * on the usual path where a free buffer is already available. */
@@ -936,9 +992,17 @@ static int v0_present_frame(const uint32_t *argb, const struct rk_nv12_pixels *n
     uint64_t t0 = v0_now_us();
     if (nv12) {
         height -= 2 * crop;
-        v0_scale_nv12_rows(nv12->y + crop * RK_CANVAS_WIDTH,
-                           nv12->uv + (crop / 2) * RK_CANVAS_WIDTH,
-                           height, 0, height, 0, b->y, b->uv, b->stride);
+        const uint8_t *y = nv12->y + crop * RK_CANVAS_WIDTH;
+        const uint8_t *uv = nv12->uv + (crop / 2) * RK_CANVAS_WIDTH;
+        if (bw20) {
+            /* Match the fixed JIT filter on startup, zoom and whole fields. */
+            v0_bilinear_map_init(&v0_bilinear_filter_g, v0_width);
+            v0_scale_nv12_span_bilinear(y, uv, height, 0u, height,
+                                         0u, V0_PANEL_H, 0u, V0_PANEL_H / 2u,
+                                         b->y, b->uv, b->stride);
+        } else {
+            v0_scale_nv12_rows(y, uv, height, 0, height, 0, b->y, b->uv, b->stride);
+        }
     } else {
         v0_scale3_nv12(argb, b->y, b->uv, b->stride);
 #ifdef RK_N3

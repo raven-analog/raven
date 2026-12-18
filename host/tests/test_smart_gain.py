@@ -32,6 +32,7 @@ def test_smartgain_ab_reacquisition_and_writes(tmp_path):
     code = r'''
 #include <assert.h>
 #include <stdio.h>
+#define RK_FAST_GAIN_LEGACY_REFERENCE 1
 #include "rk_fast_gain.h"
 #include "rk_smart_gain.h"
 

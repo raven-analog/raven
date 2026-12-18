@@ -12,7 +12,7 @@
 // The dump engine's >> 4 rounds down, so every byte sits ~0.47 LSB low (upstream tinkerglass,
 // measured on recordings 2026-12-10). quad8_lanes folds that into one packed term per block,
 // lanes[4], which the kernel keeps at [sp] and adds with QADD16 (2 instructions a sample).
-.macro sample8 cur, avg=0
+.macro sample8 cur, avg=0, bias_r12=0
     .if \avg
     // 20 MHz: the byte-wise mean of the two 8-byte records of a 16-byte step (as quad8_copy)
     ldrd r10, r11, [r0, #8]
@@ -34,19 +34,27 @@
     smlad r10, r8, r4, r10
     smlad r11, r9, r7, r11
     smlad r10, r9, r6, r10
+    .if \bias_r12 == 0
     subs r2, r2, #1
     sub.w \cur, \cur, r11
     ldr r11, [sp]
     lsl.w r10, r10, #10
     pkhtb \cur, r10, \cur, asr #6
     qadd16 \cur, \cur, r11
+    .else
+    sub.w \cur, \cur, r11
+    lsl.w r10, r10, #10
+    pkhtb \cur, r10, \cur, asr #6
+    qadd16 \cur, \cur, r12
+    .endif
     // the combined sample itself; the AP takes its phase (quad_phase.S)
     str.w \cur, [r1], #4
 .endm
 
 .text
 // quad8_iq(rec r0, out r1, n r2, lanes r3, previous [sp]); n > 0 any count. Writes n combined
-// samples (Im << 16 | Re, int16), 4 bytes each; one sample a turn keeps the code small (ITCM).
+// samples (Im << 16 | Re, int16), 4 bytes each. 10 MHz (avg=0) stays untouched; 20 MHz (avg=1)
+// unrolls 2 samples per 32-byte cache line with bias in r12 (1 PLD per cache line, no stack loads).
 .macro kernel_iq name, avg
 .p2align 3
 .global \name
@@ -56,22 +64,41 @@
     cmp r2, #0
     beq .Lempty\@
     push.w {r4-r11, lr}
+    .if \avg == 0
     ldr r8, [r3, #16]
     sub sp, #8
     str r8, [sp]
     ldr r12, [sp, #44]
     ldm r3, {r4-r7}
-    .if \avg == 0
     orrs r9, r4, r5
     beq .Lhi2_start\@
-    .endif
 .Lloop\@:
-    pld [r0, #(96 + 96 * \avg)]
-    sample8 r3, \avg
+    pld [r0, #96]
+    sample8 r3, 0, 0
     bne .Lloop\@
     str r3, [r12]
     add sp, #8
     pop.w {r4-r11, pc}
+    .else
+    ldr r12, [r3, #16]
+    ldm r3, {r4-r7}
+    lsrs lr, r2, #1
+    beq .Ltail\@
+.Lloop2\@:
+    pld [r0, #192]
+    sample8 r3, 1, 1
+    sample8 r3, 1, 1
+    subs lr, lr, #1
+    bne .Lloop2\@
+.Ltail\@:
+    tst r2, #1
+    beq .Ldone\@
+    sample8 r3, 1, 1
+.Ldone\@:
+    ldr r12, [sp, #36]
+    str r3, [r12]
+    pop.w {r4-r11, pc}
+    .endif
     .if \avg == 0
 .Lhi2_start\@:
     // Chains 0/1 have zero weights (stock N3: RXDFE0/1 unclocked; loader patch enables all four

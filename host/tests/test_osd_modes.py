@@ -49,14 +49,15 @@ def test_osd_mode_config_persistence_and_legacy_fallback(tmp_path):
 int main(void) {
     rk_conf_t c;
 
-    /* Default is Auto (1) and low_latency Beam (2); legacy 0 -> Genlock (1) */
+    /* Default is Auto (1); legacy Beam/Genlock settings migrate to JIT. */
     rk_conf_parse(&c, "");
     assert(c.topbar == 1);
-    assert(c.low_latency == 2);
+    assert(c.low_latency == RK_LAT_JIT);
     assert(strcmp(rk_osd_mode_name(c.topbar), "auto") == 0);
-    rk_conf_parse(&c, "low_latency=0\n"); assert(c.low_latency == 1);
-    rk_conf_parse(&c, "low_latency=1\n"); assert(c.low_latency == 1);
-    rk_conf_parse(&c, "low_latency=2\n"); assert(c.low_latency == 2);
+    rk_conf_parse(&c, "low_latency=0\n"); assert(c.low_latency == RK_LAT_JIT);
+    rk_conf_parse(&c, "low_latency=1\n"); assert(c.low_latency == RK_LAT_JIT);
+    rk_conf_parse(&c, "low_latency=2\n"); assert(c.low_latency == RK_LAT_JIT);
+    rk_conf_parse(&c, "low_latency=3\n"); assert(c.low_latency == RK_LAT_JIT);
 
     /* Explicit osd_mode values */
     rk_conf_parse(&c, "osd_mode=classic\n"); assert(c.topbar == 2);
@@ -84,10 +85,14 @@ int main(void) {
         remove(conf_path); /* Windows rename() does not overwrite existing files */
         rk_conf_parse(&c, "");
         c.topbar = modes[i];
+        c.low_latency = RK_LAT_JIT;
+        c.rf_bw = i % 3;
         assert(rk_conf_save(&c) == 0);
         rk_conf_t loaded;
         assert(rk_conf_load(&loaded) == 0);
         assert(loaded.topbar == modes[i]);
+        assert(loaded.low_latency == RK_LAT_JIT);
+        assert(loaded.rf_bw == c.rf_bw);
     }
     return 0;
 }

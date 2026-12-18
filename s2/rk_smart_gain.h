@@ -97,10 +97,24 @@ static inline void rk_smartgain_rebase_peaks(struct rk_smartgain *g, int32_t by)
     }
 }
 
+/* One decision engine, transport-specific timing/step constraints only. The block
+ * transport uses native SmartGain; the slower window transport must avoid repeated
+ * changes before confirmed samples have settled. */
+struct rk_smartgain_policy {
+    uint32_t high_n, release_n, up_n;
+    int32_t max_down, max_up;
+};
+
+static inline uint32_t rk_smartgain_add_sat(uint32_t x, uint32_t y)
+{
+    return x > UINT32_MAX - y ? UINT32_MAX : x + y;
+}
+
 /* Process one settled block of n samples at level code lv and real 8-bit ADC clip telemetry.
  * Returns steps to change by (positive: less gain, negative: more gain), already added to g->d. */
-static inline int32_t rk_smartgain_block_ex(struct rk_smartgain *g, uint32_t n, uint32_t lv,
-                                            uint32_t clip_cnt, uint32_t peak_mag)
+static inline int32_t rk_smartgain_block_policy(struct rk_smartgain *g, uint32_t n, uint32_t lv,
+                                                uint32_t clip_cnt, uint32_t peak_mag,
+                                                const struct rk_smartgain_policy *policy)
 {
     if (g->settle > 0u) {
         g->settle = g->settle > n ? g->settle - n : 0u;
@@ -139,10 +153,10 @@ static inline int32_t rk_smartgain_block_ex(struct rk_smartgain *g, uint32_t n, 
 
     /* Advance timers (saturating). */
     if (g->since_up < RK_SG_HEAT_WIN_N) {
-        g->since_up = (g->since_up + n >= RK_SG_HEAT_WIN_N) ? RK_SG_HEAT_WIN_N : g->since_up + n;
+        g->since_up = n >= RK_SG_HEAT_WIN_N - g->since_up ? RK_SG_HEAT_WIN_N : g->since_up + n;
     }
     if (g->heat > 0u && !real_top) {
-        g->heat_decay += n;
+        g->heat_decay = rk_smartgain_add_sat(g->heat_decay, n);
         if (g->heat_decay >= RK_SG_HEAT_DECAY_N) {
             g->heat--;
             g->heat_decay = 0u;
@@ -151,38 +165,38 @@ static inline int32_t rk_smartgain_block_ex(struct rk_smartgain *g, uint32_t n, 
 
     /* High / low evidence with sparse-outlier tolerance on non-clipping blocks. */
     if (lv >= RK_SG_HIGH || real_top) {
-        g->high += n;
+        g->high = rk_smartgain_add_sat(g->high, n);
         g->low = 0u;
         g->deep_low = 0u;
     } else {
         g->high = 0u;
-        if (lv < RK_SG_DEEP_LOW) g->deep_low += n;
+        if (lv < RK_SG_DEEP_LOW) g->deep_low = rk_smartgain_add_sat(g->deep_low, n);
         else g->deep_low = 0u;
-        if (lv < RK_SG_LOW) g->low += n;
+        if (lv < RK_SG_LOW) g->low = rk_smartgain_add_sat(g->low, n);
         else if (lv < RK_SG_AIM) g->low = g->low > (n >> 1) ? g->low - (n >> 1) : 0u;
         else g->low >>= 1;
     }
 
     int32_t by = 0;
-    const int deep_drop = (g->deep_low >= RK_SG_RELEASE_N);
+    const int deep_drop = (g->deep_low >= policy->release_n);
     const uint32_t eff_peak = deep_drop ? lv : recent_peak;
     if (real_hard) {
         int32_t pred = lv > RK_SG_AIM ? (int32_t)(((lv - RK_SG_AIM) * 3u + 15u) >> 4) : RK_SG_MIN_HARD_DOWN;
         by = pred < RK_SG_MIN_HARD_DOWN ? RK_SG_MIN_HARD_DOWN : pred;
-        if (by > RK_SG_MAX_DOWN) by = RK_SG_MAX_DOWN;
+        if (by > policy->max_down) by = policy->max_down;
     } else if (real_top) {
         int32_t pred = lv > RK_SG_AIM ? (int32_t)(((lv - RK_SG_AIM) * 3u + 15u) >> 4) : RK_SG_MIN_TOP_DOWN;
         by = pred < RK_SG_MIN_TOP_DOWN ? RK_SG_MIN_TOP_DOWN : pred;
-        if (by > RK_SG_MAX_DOWN) by = RK_SG_MAX_DOWN;
-    } else if (g->high >= RK_SG_HIGH_N) {
+        if (by > policy->max_down) by = policy->max_down;
+    } else if (g->high >= policy->high_n) {
         int32_t pred = lv > RK_SG_AIM ? (int32_t)(((lv - RK_SG_AIM) * 3u + 15u) >> 4) : 1;
         by = pred < 1 ? 1 : (pred > 2 ? 2 : pred);
-    } else if (g->low >= RK_SG_RELEASE_N && (deep_drop || recent_peak < RK_SG_LOW)) {
+    } else if (g->low >= policy->release_n && (deep_drop || recent_peak < RK_SG_LOW)) {
         /* Sustained low confirmed by peak memory (or severe >20 dB drop): bounded predictive step up. */
         uint32_t under = RK_SG_AIM > eff_peak ? RK_SG_AIM - eff_peak : 1u;
         int32_t up = (int32_t)((under * 3u + 4u) >> 4);
         if (up < 1) up = 1;
-        if (up > RK_SG_MAX_UP) up = RK_SG_MAX_UP;
+        if (up > policy->max_up) up = policy->max_up;
         int32_t target_d = g->d - up;
 
         /* Attack-memory guard: avoid immediate return to a row that just overloaded after a rise,
@@ -197,7 +211,7 @@ static inline int32_t rk_smartgain_block_ex(struct rk_smartgain *g, uint32_t n, 
         }
         if (target_d < g->d) {
             by = target_d - g->d;
-            g->low = RK_SG_RELEASE_N > RK_SG_UP_N ? RK_SG_RELEASE_N - RK_SG_UP_N : 0u;
+            g->low = policy->release_n > policy->up_n ? policy->release_n - policy->up_n : 0u;
             if (deep_drop) g->deep_low = g->low;
         }
     }
@@ -225,6 +239,56 @@ static inline int32_t rk_smartgain_block_ex(struct rk_smartgain *g, uint32_t n, 
         rk_smartgain_rebase_peaks(g, by);
     }
     return by;
+}
+
+static inline int32_t rk_smartgain_block_ex(struct rk_smartgain *g, uint32_t n, uint32_t lv,
+                                            uint32_t clip_cnt, uint32_t peak_mag)
+{
+    const struct rk_smartgain_policy block = {
+        RK_SG_HIGH_N, RK_SG_RELEASE_N, RK_SG_UP_N, RK_SG_MAX_DOWN, RK_SG_MAX_UP
+    };
+    return rk_smartgain_block_policy(g, n, lv, clip_cnt, peak_mag, &block);
+}
+
+/* Application-side slow-window adapter. It accepts confirmed applied gain in dB,
+ * never writes hardware and never assumes a requested change was applied.
+ * Negative/positive directions and limits share the same SmartGain policy. */
+struct rk_smartagc_window {
+    struct rk_smartgain control;
+    int initialized, anchor_db, confirmed_db, expected_db;
+};
+
+static inline void rk_smartagc_window_init(struct rk_smartagc_window *s)
+{
+    *s = (struct rk_smartagc_window){0};
+}
+
+static inline int rk_smartagc_window_update(struct rk_smartagc_window *s, uint32_t n, uint32_t lv,
+                                             uint32_t clip_cnt, int actual_db,
+                                             int min_db, int max_db, uint32_t sample_rate)
+{
+    if (!n || !sample_rate || min_db > actual_db || actual_db > max_db) return actual_db;
+    const uint32_t settle_n = sample_rate / 25u; /* 40 ms slow transport holdoff */
+    if (!s->initialized || actual_db != s->expected_db) {
+        const int reset = s->initialized;
+        rk_smartgain_init(&s->control, -(max_db - actual_db) / RK_SG_STEP_DB,
+                                       (actual_db - min_db) / RK_SG_STEP_DB);
+        s->initialized = 1;
+        s->anchor_db = s->confirmed_db = s->expected_db = actual_db;
+        if (reset) rk_smartgain_settle(&s->control, settle_n);
+    } else if (actual_db != s->confirmed_db) {
+        /* Only age samples after the requested gain is actually confirmed. */
+        s->confirmed_db = actual_db;
+        rk_smartgain_settle(&s->control, settle_n);
+    }
+    const struct rk_smartgain_policy window = {
+        sample_rate / 80u, sample_rate / 16u, sample_rate / 80u, 6, 2
+    };
+    int32_t step = rk_smartgain_block_policy(&s->control, n, lv, clip_cnt, 0u, &window);
+    if (!step) return actual_db;
+    int target = s->anchor_db - s->control.d * RK_SG_STEP_DB;
+    s->expected_db = target;
+    return target;
 }
 
 static inline int32_t rk_smartgain_block(struct rk_smartgain *g, uint32_t n, uint32_t lv)

@@ -207,9 +207,10 @@ def write_inputs(out: Path) -> list[Case]:
 
 # Phase C4: the decoder has one path (the fixed-point sync and pixel stages fed the receive blocks
 # in place), so there is no float reference to compare with any more. Its output is pinned
-# instead: GOLDEN holds what the C3 decoder gave for every case (the output that was checked
-# against the float reference in C1-C3), and every build must reproduce it bit for bit. Edges are
-# also checked against the true line starts the inputs were generated with.
+# instead: GOLDEN originally pinned what the C3 decoder gave for each case. SmartColor's
+# intentional chroma changes update the eight coloured pixel references; noise, field lengths,
+# summary and sync-edge hashes remain unchanged. Every build must reproduce the reviewed
+# reference bit for bit. Edges are also checked against the generated true line starts.
 GOLDEN = ROOT / "host" / "tests" / "data" / "c4_golden.json"
 SYNC_EDGE_TOLERANCE = 2          # samples: an edge further off the true line start is "off"
 # per case that locks: the most edges off the true line start (%), and the largest error (samples)
@@ -348,7 +349,7 @@ def shares(prof: dict) -> dict:
 def host(json_out: Path | None = None) -> dict:
     """Run every case and plan on this PC: the golden output, edges against the true line starts,
     the same output however the stream is cut, with queued decoding and twice in a row."""
-    report, problems = {"cases": {}, "edges": {}}, []
+    report, problems = {"cases": {}, "edges": {}, "golden_mismatches": {}}, []
     with tempfile.TemporaryDirectory(prefix="rk_regress_") as td:
         td = Path(td)
         exe = build_host(td)
@@ -365,7 +366,19 @@ def host(json_out: Path | None = None) -> dict:
                 r = run_local(exe, case, {**plan, "edges": str(epath)}, path)
                 nv = run_local(exe, case, {**plan, "out": "nv12"}, path)
                 sha = hashlib.sha256(epath.read_bytes()).hexdigest()
-                problems += golden_problems(case, plan, r, nv, sha)
+                mismatch = golden_problems(case, plan, r, nv, sha)
+                problems += mismatch
+                if mismatch:
+                    # Expose reproducible observed hashes, not a way to bypass
+                    # the bit-exact assertion. Reviewed revisions can distinguish
+                    # intended pixel changes from altered edges/summary/row count.
+                    expected = golden()[golden_key(case, plan)]
+                    report["golden_mismatches"][golden_key(case, plan)] = {
+                        "fields": [list(f) for f in r["fields"]],
+                        "nv12": nv["nv12"],
+                        "edges_sha256": sha,
+                        "summary": {k: r["summary"].get(k) for k in expected["summary"]},
+                    }
                 if r["fields"] != runs[key]["fields"]:
                     problems.append(f"{case.name} {key}: two identical runs differ")
                 rep, probs = edge_problems(case, plan, read_edges(epath))

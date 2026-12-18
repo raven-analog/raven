@@ -32,12 +32,15 @@ typedef unsigned long      size_t;
 
 #include "fm_cvbs_demod.h"
 #include "rk_cvbs_stream.h"
+#include "../s2/rk_smart_gain.h"
 #include "../s2/rk_demod_mode.h"
 #include "../s2/rk_bench.h"
 #include "../s2/rk_stream_math.h"
 #include "../s2/rk_canvas.h"
+#include "../s2/rk_fm_preview.h"
 #include "rk_sync_probe.h"
 #include "../s2/rk_cp_fusion.h"
+#include "../s2/rk_bw_ctrl.h"
 
 #define RK_VERSION "1.0.0"
 
@@ -722,6 +725,9 @@ static u32 g_s2_bench_modes;
  * `set-search-hold 0` turns it off. g_search_held: the hook confirmed the hold. */
 static int g_search_hold_cfg = 1, g_dc_slow_cfg = 1;
 static u32 g_bw_cur;              /* the code the last tune sent, 0 before the first */
+static int g_bw20_cap;            /* the hook advertises RK_FM_CAP_BW20 (qualified profile) */
+static struct rk_bw_ctrl g_bw_ctrl;
+static u32 g_bw_want_apply;       /* pending target BW from 1s auto tick (0 none) */
 static int g_search_held;
 /* Fast gain (hook RK_FAST_GAIN, rk_fast_gain.h, after upstream tinkerglass PR #125): with the
  * search held and the gain on auto, the hook writes the radio chips' gain registers itself, block
@@ -842,7 +848,7 @@ static int g_field_prev = -1;          /* the previous finished field (held), or
 static u32 g_canvas_reserved[RK_CANVAS_SLOTS], g_canvas_ready, g_canvas_no_slot;
 static u8 g_field_written[288];
 static u64 g_canvas_frame_copy_bytes;
-static u32 g_rows_from_prev, g_rows_black;
+static u32 g_rows_from_prev, g_rows_black, g_bridged_pairs;
 
 static int begin_direct_field(u32 source_id)
 {
@@ -992,6 +998,50 @@ static void beam_offer_row(const struct rk_cvbs_line *l, unsigned slot_idx,
     }
 }
 
+/* Publish canonical two-row micro-spans into bounded per-band metadata
+ * independently of FIFO order, field boundaries, or VTX sync lock (preserves real static). */
+static void jit_offer_row(const struct rk_cvbs_line *l, unsigned slot_idx,
+                          unsigned row, unsigned height, u32 field)
+{
+    if (!g_shared_canvas || (height != 240u && height != 288u) || row >= height) return;
+    if (!ld_acq(&g_shared_canvas->jit.enabled)) return;
+    /* While locked to a video signal, never overwrite clean panel bands with
+     * post-gap or flywheel-drifted lines that lack valid H-sync lock. */
+    const int synced = ldi(&g_stream_synced);
+    if (synced && (!l->hsync_locked || l->missed_hsync >= 2)) return;
+    /* Canonical two-row bands avoid mixed-size overlapping metadata across fields. */
+    const uint32_t span = RK_JIT_SPAN_ROWS_MIN;
+    unsigned end = row + 1u;
+    if ((end % span) != 0u && end != height) return;
+    unsigned first = (row / span) * span;
+    if (first >= end || !rk_jit_pair_ready(g_field_written, height, first, end)) return;
+    unsigned band_idx = first / RK_JIT_SPAN_ROWS_MIN;
+    if (band_idx >= RK_JIT_MAX_BANDS) return;
+
+    const u8 *cur_y = direct_field_pixels(slot_idx)->y;
+    const u8 *prev_y = (g_field_prev >= 0) ? direct_field_pixels((unsigned)g_field_prev)->y : NULL;
+    uint16_t sad = prev_y ? rk_jit_luma_sad(cur_y, prev_y, first, end, RK_CANVAS_WIDTH) : 0u;
+    struct rk_jit_band b = {
+        .field = field,
+        .slot_gen = __atomic_load_n(&g_shared_canvas->beam.slot_gen[slot_idx], __ATOMIC_RELAXED),
+        .slot = (u16)(slot_idx + 1u),
+        .row = (u16)first,
+        .end = (u16)end,
+        .height = (u16)height,
+        .vshift = (int16_t)l->vshift,
+        .luma_sad = sad,
+        .locked = (uint8_t)(l->hsync_locked && ldi(&g_stream_synced) ? 1u : 0u),
+        .bw20 = g_bw_cur == RK_BW_CODE_20M,
+        .pair_only = !rk_jit_rows_ready(g_field_written, height, first, end),
+        .ready_us = now_us(),
+    };
+    rk_jit_band_write(&g_shared_canvas->jit, band_idx, &b);
+    if (g_canvas_event >= 0) {
+        u64 wake = 1u;
+        (void)sys_write(g_canvas_event, &wake, sizeof(wake));
+    }
+}
+
 /* The line sink, after the decoder wrote the row (same thread as nv12_line_target). */
 static void scale_decoded_line(const struct rk_cvbs_line *l)
 {
@@ -1000,6 +1050,16 @@ static void scale_decoded_line(const struct rk_cvbs_line *l)
     if (g_field_work < 0 || row >= l->out_h || row >= sizeof(g_field_written) || !g_field_written[row])
         return;
     beam_offer_row(l, (unsigned)g_field_work, row, l->out_h, l->frames_completed);
+    /* A skipped pair normally leaves the old panel strip until the next field.
+     * Repair before offering its lower neighbour so no reader sees partial UV. */
+    if (g_bw_cur == RK_BW_CODE_20M && (row & 1u) && row >= 5u &&
+        l->hsync_locked && l->missed_hsync < 2 && ldi(&g_stream_synced) &&
+        rk_canvas_bridge_pair(direct_field_pixels((unsigned)g_field_work),
+                              g_field_written, l->out_h, row - 3u)) {
+        __atomic_add_fetch(&g_bridged_pairs, 1u, __ATOMIC_RELAXED);
+        jit_offer_row(l, (unsigned)g_field_work, row - 2u, l->out_h, l->frames_completed);
+    }
+    jit_offer_row(l, (unsigned)g_field_work, row, l->out_h, l->frames_completed);
 }
 
 /* Fill the rows this field missed (see above), hold the field as the next one's source. */
@@ -1109,6 +1169,7 @@ static void wait_worker(u32 *published, u32 seen)
 static u32 g_demod_signal;
 static u32 g_demod_wait_rel;
 static u32 g_disp_epoch = 1u;
+static struct rk_fm_preview g_preview;
 
 static void wake_demod(void)
 {
@@ -1172,10 +1233,7 @@ static int g_gain_fixed;
 static int g_gain_want = GAIN_NONE;   /* demod / main thread -> reader */
 static int g_gain_now = GAIN_NONE;    /* what the tables hold */
 static u32 g_gain_changes, g_gain_fast;
-static struct {
-    u32 ms[GAIN_BINS];                /* samples / 16 at each level, decayed 1/40 a look */
-    u32 seen, clipped, settle, hold, lost, out;
-} G;
+static struct rk_smartagc_window G; /* Same SmartAGC engine as the fast block path. */
 static u32 g_gain_level_cdb;          /* last block level, 0.1 dB */
 
 struct gain_msg { struct odji_req q; u32 kv[2u * GAIN_TABLES + 1u][2]; };
@@ -1222,45 +1280,14 @@ static int gain_clamp(int db) { return db < GAIN_MIN ? GAIN_MIN : db > GAIN_MAX 
 static int gain_frame(u32 code, u32 ns, int now, u32 clip_cnt)
 {
     if (now == GAIN_NONE || !ns) return now;
-    if (G.hold) G.hold = G.hold > ns ? G.hold - ns : 0u;
-    if (G.settle) { G.settle = G.settle > ns ? G.settle - ns : 0u; return now; }
-    int is_clip = (code >= GAIN_CLIP_CODE) || (clip_cnt >= 2u);
-    int db = (int)((code * 376u + 500u) / 1000u);            /* the carrier's level, dB */
-    int b = db - now - GAIN_BIN0 + (is_clip ? 12 : 0);       /* clipped: over by an unknown amount */
-    b = b < 0 ? 0 : b >= GAIN_BINS ? GAIN_BINS - 1 : b;
-    G.ms[b] += ns >> 4;
-    if (is_clip) G.out += ns;
-    if (is_clip && (G.clipped += ns) >= GAIN_FAST && now > GAIN_MIN) {
-        for (u32 i = 0; i < GAIN_BINS; i++) G.ms[i] >>= 1;
-        G.seen = G.out = G.clipped = 0;
-        G.settle = GAIN_FAST_SETTLE;
-        G.hold = GAIN_HOLD;
+    int to = rk_smartagc_window_update(&G, ns, code, clip_cnt, now,
+                                        GAIN_MIN, GAIN_MAX, SAMPLE_RATE);
+    if (to < now && (code >= RK_SG_HARD || clip_cnt >= RK_SG_CLIP_HARD))
         g_gain_fast++;
-        return gain_clamp(now - GAIN_FAST_DB);
-    }
-    if ((G.seen += ns) < GAIN_LOOK) return now;
-    G.clipped = 0;
-    /* sustained clipping for 0.2 s: drop stale low-level history (weak code < 8 must keep climbing) */
-    G.lost = G.out * 10u > G.seen * 9u ? G.lost + 1u : 0u;
-    if (G.lost == 8u) for (u32 i = 0; i < GAIN_BINS; i++) G.ms[i] = 0;
-    G.seen = G.out = 0;
-    int to = now, top = GAIN_BINS - 1;
-    u32 acc = 0, total = 0;
-    for (u32 i = 0; i < GAIN_BINS; i++) total += G.ms[i];
-    for (; top > 0; top--) if ((acc += G.ms[top]) >= 4800u) break;   /* ~5 ms of samples */
-    if (total) {
-        int top_db = top + GAIN_BIN0;                         /* at a gain of 0 */
-        int aim = gain_clamp(GAIN_HIGH_DB - GAIN_ROOM_DB - top_db);
-        int fine_db = GAIN_FINE_DB;
-        if (aim <= now - 4) to = aim;                          /* too close to the clip */
-        else if (aim >= now + 6 && !G.hold && top_db + now < fine_db) to = aim;  /* weak */
-    }
-    for (u32 i = 0; i < GAIN_BINS; i++) G.ms[i] -= G.ms[i] / 40u;   /* 1 s memory */
-    if (to != now) G.settle = GAIN_SETTLE;
     return to;
 }
 
-static void gain_reset_loop(void) { __builtin_memset(&G, 0, sizeof(G)); }
+static void gain_reset_loop(void) { rk_smartagc_window_init(&G); }
 
 /* Main thread, idle (no stream): are these the tables we know (G3 1600 or N3 0900)? */
 static int gain_check_set(const u32 *addrs)
@@ -1671,12 +1698,11 @@ static void agc_block(const u32 *h)
     u32 fg = h[5] >> 24;
     int fg_on = (fg & 0x80u) != 0u;
     sti(&g_fg_active, fg_on);
-    if (fg_on != was_fg) {
-        /* Clean handoff between hook SmartGain and host software-AGC: discard stale histogram bins. */
+    if (fg_on && !was_fg) {
+        /* One SmartAGC owner at a time: fast telemetry confirms the block controller. */
         gain_reset_loop();
-        was_fg = fg_on;
+        was_fg = 1;
         g_fg_handoffs++;
-        fg_absent = 0u;
     }
     if (fg_on) {                  /* the hook owns the gain: cancel stale auto SW writes, keep manual/stock */
         fg_seen_ever = 1;
@@ -1688,11 +1714,12 @@ static void agc_block(const u32 *h)
         return;
     }
     if (fg_seen_ever && g_gain_mode == 1 && fg_absent < 32u) {
-        if (++fg_absent == 32u) {
-            /* Bounded watchdog: fast-gain telemetry stayed absent on valid capture -> clean host AGC takeover. */
-            gain_reset_loop();
-            g_fg_watchdog++;
-        }
+        /* Missing one telemetry record is not an ownership transfer. Do not let
+         * the slow-window controller contend with an active block controller. */
+        if (++fg_absent < 32u) return;
+        gain_reset_loop();
+        if (was_fg) { was_fg = 0; g_fg_handoffs++; }
+        g_fg_watchdog++;
     }
     int now = ldi(&g_gain_now);
     if (g_gain_mode == 1 && now != GAIN_NONE && ldi(&g_gain_want) == now) {
@@ -1784,6 +1811,9 @@ static void field_done(u32 frames_completed, unsigned out_h, int rendered, u64 r
         discard_work_field();
         beam_break_field();
     }
+    /* An empty flywheel field would be entirely black or copied from the
+     * previous field. Leave room for the live FM preview instead. */
+    if (g_field_work < 0) return;
     int nx = finish_direct_field(out_h, line_field_id);
     if (nx >= 0) {
         u32 seq = ld_acq(&g_disp_seq) + 1u;
@@ -1812,6 +1842,7 @@ static void field_done(u32 frames_completed, unsigned out_h, int rendered, u64 r
             header->reserved[RK_CANVAS_FIELD_SEQ] = source;
             header->reserved[RK_CANVAS_FIELD_META] = RK_CANVAS_FIELD_TAG;
             header->reserved[RK_CANVAS_PQ] = rk_canvas_pq(rk_cvbs_picture(), rk_cvbs_pq_level(), g_field_vshift);
+            if (g_bw_cur == RK_BW_CODE_20M) header->reserved[RK_CANVAS_PQ] |= RK_CANVAS_PQ_BW20;
             rk_canvas_set_rx_us(header, (g_bench && synced) ? rx_us : 0u);
             if (canvas_publish_monotonic(slot, epoch, seq, 0, 0u)) {
                 u64 wake = 1u;
@@ -1847,7 +1878,7 @@ static void demod_publish(int f, u32 blocks, u64 rx_us)
         else
             field_done(g_demod.frames_completed, (unsigned)g_demod.out_h, 1, rx_us);
     }
-    int synced = rk_cvbs_stream_synced();
+    int synced = rk_cvbs_sync_current();
     sti(&g_stream_synced, synced);
 }
 
@@ -2079,6 +2110,9 @@ static void demod_main(void)
         count_work(&g_prep_blocks, 1u);
         g_feed_slot[fed % FEED_FIFO] = slot;
         rk_cvbs_set_field_tag(rx_us);
+        /* Only validated, non-away blocks, while the USB slot is still ours. */
+        if (begin || !ldi(&g_stream_synced))
+            rk_preview_feed(&g_preview, b + SB_HDR, ns, ld_acq(&g_disp_epoch), t0, begin);
         int f = rk_cvbs_feed(&g_demod, b + SB_HDR, ns, begin, gap);
         fed++;
         pend_begin = 0;
@@ -2230,15 +2264,50 @@ static void dc_cal_set(u32 slow)
     (void)s2_cmd(CMD_DC_CAL, slow ? 1u : 0u, 0, 0, 0, NULL, 0, &rsp, &rb, 1, 1000);
 }
 
+/* Switch active RF bandwidth (4 = 10 MHz Rescue, 5 = 20 MHz) cleanly mid-stream without
+ * leaking stale samples or frozen video frames across the transition. */
+static int apply_bw(u32 target_bw)
+{
+    if (target_bw != RK_BW_CODE_10M && target_bw != RK_BW_CODE_20M) return -1;
+    if (target_bw == RK_BW_CODE_20M && !g_bw20_cap) target_bw = RK_BW_CODE_10M;
+    if (target_bw == g_bw_cur) return 0;
+    if (s2_ensure() != 0) return -1;
+    if (pause_video() != 0) return -6;
+    search_hold_set(0);
+    struct odji_rsp rsp;
+    u32 rb = 0u;
+    if (s2_cmd(CMD_SET_BW, target_bw, 0, 0, 0, NULL, 0, &rsp, &rb, 4, 3000) != 0 || rsp.status) {
+        if (g_search_hold_cfg) search_hold_set(1);
+        return -3;
+    }
+    g_bw_cur = target_bw;
+    dc_cal_set(1);
+    gain_reset_loop();
+    if (g_gain_ok && !g_gain_state) {
+        int g0 = gain_initial();
+        if (gain_write_idle(g0) == 0) sti(&g_gain_want, g0);
+    }
+    search_hold_set(1);
+    if (g_gain_ok && g_gain_state) {
+        int g0 = gain_initial();
+        if (gain_write_idle(g0) == 0) sti(&g_gain_want, g0);
+    }
+    reset_video();
+    return 0;
+}
+
 static int tune_to(u32 mhz)
 {
     u32 nf = mhz_to_nf(mhz);
     if (!nf) return -2;
     if (pause_video() != 0) return -6;
     if (s2_ensure() != 0) return -1;
+    u32 caps = hook_caps();
+    g_bw20_cap = (caps & RK_FM_CAP_BW20) != 0u;
+    (void)rk_bw_ctrl_refresh_cap(&g_bw_ctrl, g_bw20_cap, now_ms());
     struct odji_rsp rsp;
     u32 rb = 0, res[2] = { 0, 0 };
-    const u32 bw = 4u; /* 10 MHz */
+    const u32 bw = rk_bw_ctrl_target(&g_bw_ctrl);
     if (s2_cmd(CMD_SET_BW, bw, 0, 0, 0, NULL, 0, &rsp, &rb, 4, 3000) != 0 || rsp.status) return -3;
     if (bw != g_bw_cur) sti(&g_search_held, 0);   /* the hook let a held window go */
     g_bw_cur = bw;
@@ -2246,7 +2315,7 @@ static int tune_to(u32 mhz)
      * CMD_TUNE_5G, so the stock search cannot overwrite the slots between the tune write and
      * the lock. G3 keeps its post-tune order (the gain write there opens the held window). */
     if (!g_gain_ok) g_gain_ok = gain_check();
-    sti(&g_search_hold_cap, (hook_caps() & RK_FM_CAP_SEARCH_HOLD) != 0u);
+    sti(&g_search_hold_cap, (caps & RK_FM_CAP_SEARCH_HOLD) != 0u);
     if (g_gain_ok && !g_gain_state) search_hold_set(1);
     if (s2_cmd(CMD_TUNE_5G, nf, 0, 0, 0, NULL, 0, &rsp, res, sizeof(res), 3000) != 0) return -4;
     if (rsp.status != 0) return -5;
@@ -2272,7 +2341,7 @@ static int tune_to(u32 mhz)
     return 0;
 }
 
-static void render_canvas(void);
+static void render_canvas(int preview_only);
 static int go_digital(void)
 {
     if (s2_ensure() != 0) return -1;
@@ -2291,7 +2360,7 @@ static int go_digital(void)
     S.live = 0;
     S.locked = 0;
     __atomic_add_fetch(&g_disp_epoch, 1u, __ATOMIC_SEQ_CST);
-    render_canvas();          /* mode digital in the canvas */
+    render_canvas(0);          /* mode digital in the canvas */
     return r;
 }
 
@@ -2713,7 +2782,7 @@ static void scan_keepalive(void)
 
 /* Publish the newest decoded field as received (locked or raw unlocked receiver output)
  * instead of blanking or freezing the last frame on sync loss. */
-static void render_canvas(void)
+static void render_canvas(int preview_only)
 {
     static int video_slot = -1;
     u32 obs_epoch = 0u, obs_seq = 0u;
@@ -2725,7 +2794,15 @@ static void render_canvas(void)
         slot = rk_canvas_reserve(g_shared_canvas, g_canvas_reserved);
         if (!slot) return;
         video_slot = -1;
-        blank_slot(&g_shared_canvas->frames[slot - 1u].pixels);
+        struct rk_nv12_pixels *px = &g_shared_canvas->frames[slot - 1u].pixels;
+        if (!stream_live() || ldi(&g_stream_synced) ||
+            !rk_preview_take(&g_preview, px, obs_epoch, now_us())) {
+            if (preview_only) {
+                rk_canvas_release_slot(g_canvas_reserved, slot);
+                return;
+            }
+            blank_slot(px);
+        }
     }
     struct rk_nv12_frame *frame = &g_shared_canvas->frames[slot - 1u];
     u32 has_video = video_slot >= 0;
@@ -2755,6 +2832,7 @@ static void render_canvas(void)
     header->reserved[RK_CANVAS_FIELD_META] = RK_CANVAS_FIELD_TAG;
     header->reserved[RK_CANVAS_PQ] = rk_canvas_pq(rk_cvbs_picture(), rk_cvbs_pq_level(),
                                                   has_video ? g_disp_slot_vshift[video_slot] : 0);
+    if (g_bw_cur == RK_BW_CODE_20M) header->reserved[RK_CANVAS_PQ] |= RK_CANVAS_PQ_BW20;
     rk_canvas_set_rx_us(header, g_bench && source ? g_disp_rx_us[video_slot] : 0u);
     if (canvas_publish_monotonic(slot, obs_epoch, pub_seq, pub_seq == 0u, obs_seq)) {
         if (g_canvas_viewer) {
@@ -2971,7 +3049,7 @@ static void write_status(void)
     static u32 last_blocks, last_fields, last_drops, last_resync, last_rx_away, last_gap_overrun;
     static u32 last_gap_away, last_gap_other, last_shed, last_req_err, last_skipped;
     /* Each scan entry can use five frequency digits, a signed 16-bit level and separators. */
-    char buf[4096 + MAX_SCAN * sizeof("65535:-32768,")], *p = buf;
+    char buf[4352 + MAX_SCAN * sizeof("65535:-32768,")], *p = buf;
     p = p_str(p, "mode="); p = p_str(p, S.mode == MODE_ANALOG ? "analog" : (S.mode == MODE_SCANNING ? "scanning" : "digital"));
     p = p_str(p, "\ndemod=");
     p = p_str(p, ldi(&g_quad_failed) ? "unavailable" : "quadversity");
@@ -3035,15 +3113,26 @@ static void write_status(void)
     p = p_str(p, "\nst_usb_empty="); p = p_u64(p, work_delta(&g_rx_empty, &last_empty));
     p = p_str(p, "\nst_prep_blocks="); p = p_u64(p, work_delta(&g_prep_blocks, &last_prep));   /* fed */
     p = p_str(p, "\nrx_to_publish_us="); p = p_u64(p, g_rx_to_publish_us);
-    p = p_str(p, "\nst_drops="); p = p_u64(p, work_delta(&st_drops, &last_drops));
+    u32 d_drops = work_delta(&st_drops, &last_drops);
+    u32 d_gap_ov = work_delta(&st_gap_overrun, &last_gap_overrun);
+    p = p_str(p, "\nst_drops="); p = p_u64(p, d_drops);
     p = p_str(p, "\nst_resync="); p = p_u64(p, work_delta(&st_resync, &last_resync));
     p = p_str(p, "\nst_rx_away="); p = p_u64(p, work_delta(&st_rx_away, &last_rx_away));
-    p = p_str(p, "\nst_gap_overrun="); p = p_u64(p, work_delta(&st_gap_overrun, &last_gap_overrun));
+    p = p_str(p, "\nst_gap_overrun="); p = p_u64(p, d_gap_ov);
     p = p_str(p, "\nst_gap_away="); p = p_u64(p, work_delta(&st_gap_away, &last_gap_away));
     p = p_str(p, "\nst_gap_other="); p = p_u64(p, work_delta(&st_gap_other, &last_gap_other));
     p = p_str(p, "\nantenna_policy=quadfusion");
-    p = p_str(p, "\nbw_mhz="); p = p_u64(p, g_bw_cur == 4u ? 10u : 0u);
-    p = p_str(p, "\nbw_cfg_mhz=10");
+    p = p_str(p, "\nbw_mhz="); p = p_u64(p, g_bw_cur == RK_BW_CODE_20M ? 20u : (g_bw_cur == RK_BW_CODE_10M ? 10u : 0u));
+    p = p_str(p, "\nbw20_bridged_pairs="); p = p_u64(p, ld_acq(&g_bridged_pairs));
+    if (g_shared_canvas) {
+        p = p_str(p, "\njit_deferred="); p = p_u64(p, ld_acq(&g_shared_canvas->jit.deferred_spans));
+        p = p_str(p, "\njit_coalesced="); p = p_u64(p, ld_acq(&g_shared_canvas->jit.coalesced_spans));
+        p = p_str(p, "\njit_bilinear="); p = p_u64(p, ld_acq(&g_shared_canvas->jit.bilinear_spans));
+    }
+    p = p_str(p, "\nbw_cfg="); p = p_str(p, rk_bw_mode_name(g_bw_ctrl.mode));
+    p = p_str(p, "\nbw_cap_20="); p = p_u64(p, (u64)(g_bw20_cap ? 1u : 0u));
+    p = p_str(p, "\nbw_trips="); p = p_u64(p, g_bw_ctrl.trips);
+    p = p_str(p, "\nbw_cfg_mhz="); p = p_u64(p, rk_bw_ctrl_target(&g_bw_ctrl) == RK_BW_CODE_20M ? 20u : 10u);
     p = p_str(p, "\nsearch_hold="); p = p_u64(p, (u64)g_search_hold_cfg);
     p = p_str(p, "\nsearch_held="); p = p_u64(p, (u64)ldi(&g_search_held));
     p = p_str(p, "\nfast_gain="); p = p_str(p, !g_fast_gain_cfg ? "off" : !ldi(&g_fast_gain_cap) ? "unsupported" :
@@ -3056,7 +3145,12 @@ static void write_status(void)
     p = p_str(p, "\nst_shed="); p = p_u64(p, work_delta(&st_shed, &last_shed));
     p = p_str(p, "\nst_backlog_max_us="); p = p_u64(p, __atomic_exchange_n(&g_backlog_max_us, 0u, __ATOMIC_RELAXED));
     p = p_str(p, "\nst_line_ns="); p = p_u64(p, rk_cvbs_decode_line_ns());
-    p = p_str(p, "\nst_req_err="); p = p_u64(p, work_delta(&st_req_err, &last_req_err));
+    u32 d_req_err = work_delta(&st_req_err, &last_req_err);
+    p = p_str(p, "\nst_req_err="); p = p_u64(p, d_req_err);
+    if (S.live && S.mode == MODE_ANALOG && g_threads_up) {
+        u32 next_bw = rk_bw_ctrl_tick(&g_bw_ctrl, now_ms(), (int)S.locked, S.dbm, d_drops, d_gap_ov, d_req_err);
+        if (next_bw != g_bw_cur) g_bw_want_apply = next_bw;
+    }
     p = p_str(p, "\nst_demod_pct="); p = p_u64(p, st_demod_us / 10000u);
     p = p_str(p, "\nst_synced="); p = p_u64(p, (u64)g_stream_synced);
     p = p_str(p, "\nst_skipped="); p = p_u64(p, work_delta(&st_skipped, &last_skipped));
@@ -3287,6 +3381,11 @@ static void handle_line_cmd(const char *line)
          * the strongest filter */
         const char *a = line + 12;
         rk_cvbs_set_picture(starts_with(a, "sharp") ? 0 : starts_with(a, "rescue") ? 2 : 1);
+    } else if (starts_with(line, "set-bw ")) {
+        const char *a = line + 7;
+        int m = starts_with(a, "20") ? RK_BW_MODE_20M : starts_with(a, "auto") ? RK_BW_MODE_AUTO : RK_BW_MODE_10M;
+        u32 next_bw = rk_bw_ctrl_set_mode(&g_bw_ctrl, m, g_bw20_cap, now_ms());
+        if (S.mode == MODE_ANALOG && next_bw != g_bw_cur) (void)apply_bw(next_bw);
     } else if (starts_with(line, "set-std ")) {
         S.std_mode = starts_with(line + 8, "pal") ? 2u : (starts_with(line + 8, "ntsc") ? 1u : 0u);
         apply_std(S.std_mode);
@@ -3612,7 +3711,7 @@ int c_main(int argc, char **argv)
          * filesystem latency on /dev or /data never delays canvas handoff to analog_view. */
         if (stream_live()) {
             /* continuous stream: the threads do the work, the main thread draws */
-            static u32 seen_seq, rendered_seq;
+            static u32 seen_seq, rendered_seq, seen_epoch;
             static u64 last_render, last_field_ms;
             if (!g_demod_init) {
                 fm_cvbs_init(&g_demod, SAMPLE_RATE, (int)S.color); g_demod_init = 1; }
@@ -3628,8 +3727,11 @@ int c_main(int argc, char **argv)
                     S.live = 0;
                     continue;
                 }
-                /* all four chains as IQ8X4 records; the hook checks rate and layout first */
-                st_rel(&g_stream_modes, g_s2_bench_modes | rk_fm_block_mode(caps, g_short_blocks));
+                /* all four chains as IQ8X4 records; the hook checks rate and layout first.
+                 * At 20 MHz, use 16 KiB USB blocks (1.06 ms) instead of 8 KiB (0.53 ms) to
+                 * halve AP block-boundary drain/USB stalls while keeping 10 MHz at 8 KiB. */
+                int blk_mode = (g_bw_cur == RK_BW_CODE_20M && g_short_blocks >= 2) ? 1 : g_short_blocks;
+                st_rel(&g_stream_modes, g_s2_bench_modes | rk_fm_block_mode(caps, blk_mode));
                 if (g_agc_src.have && !g_agc_src.sent) {
                     struct odji_rsp rsp;
                     u32 e = 0;
@@ -3655,6 +3757,11 @@ int c_main(int argc, char **argv)
             }
             u32 sq = __atomic_load_n(&g_disp_seq, __ATOMIC_ACQUIRE);
             u64 nu = now_us();
+            u32 epoch = ld_acq(&g_disp_epoch);
+            if (seen_epoch != epoch) {
+                seen_epoch = epoch;
+                last_field_ms = 0;
+            }
             if (sq != seen_seq) { last_field_ms = now_ms(); seen_seq = sq; }
             S.locked = (ldi(&g_stream_synced) && last_field_ms && now_ms() - last_field_ms < 500u) ? 1u : 0u;
             {   /* signal from the hook's block level (+ the AGC table when there is one) */
@@ -3677,6 +3784,13 @@ int c_main(int argc, char **argv)
             }
             S.hsync = S.locked ? 100u : 0u;
             S.std = S.locked ? (u32)g_demod.detected_std : 0u;
+            /* A decoded field (including weak, unlocked video) wins over raw FM.
+             * Drop unused previews promptly so they cannot survive a retune. */
+            int preview = rk_preview_ready(&g_preview);
+            if (preview && (S.locked || (last_field_ms && now_ms() - last_field_ms < 40u))) {
+                rk_preview_release(&g_preview);
+                preview = 0;
+            }
             if (S.live && sq != rendered_seq && nu - last_render >= RENDER_MIN_US) {
                 rendered_seq = sq;
                 last_render = nu;
@@ -3690,13 +3804,16 @@ int c_main(int argc, char **argv)
                     S.n_frames++;
                     S.frames++;
                 } else {
-                    render_canvas();
+                    render_canvas(0);
                     S.t_render += now_us() - nu; S.n_frames++;
                     S.frames++;
                 }
+            } else if (S.live && preview && nu - last_render >= RENDER_MIN_US) {
+                last_render = nu;
+                render_canvas(1);
             } else if (S.live && now_ms() - last_field_ms > 300u && nu - last_render >= 200000u) {
                 last_render = nu;          /* no fields: keep the canvas fresh while waiting on stream */
-                render_canvas();
+                render_canvas(0);
             }
         } else if (ldi(&g_stream_want)) {
             stream_pause();
@@ -3713,7 +3830,7 @@ int c_main(int argc, char **argv)
                 last_wait_us = nw;
                 S.locked = 0;
                 S.hsync = 0;
-                render_canvas();
+                render_canvas(0);
             }
         }
         if (t - last_cmd_poll >= 100u) { last_cmd_poll = t; poll_cmd_file(); }
@@ -3722,7 +3839,15 @@ int c_main(int argc, char **argv)
             if (tune_to(S.freq_mhz) < 0) usb_close();
         }
         rec_service();
-        if (t - last_status >= 1000u) { last_status = t; write_status(); }
+        if (t - last_status >= 1000u) {
+            last_status = t;
+            write_status();
+            if (g_bw_want_apply) {
+                u32 next_bw = g_bw_want_apply;
+                g_bw_want_apply = 0u;
+                (void)apply_bw(next_bw);
+            }
+        }
     }
     stream_pause();
     usb_close();
