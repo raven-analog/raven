@@ -346,6 +346,22 @@ int main(void) {
     assert(!rk_jit_safe_opportunity_tiers(&ahead_clk, 999000u, 800u, 820u, 220u, 150u, 70u, 0,
                                           RK_JIT_JITTER_BASE_US, &opp));
 
+    /* Pin/selection overhead may consume the initially selected tier's slack.
+     * The final admission must fall back in the same window, never upgrade,
+     * and still decline when no tier fits. */
+    enum rk_jit_quality admitted;
+    uint32_t admitted_cost;
+    assert(rk_jit_fit_quality(RK_JIT_CUBIC, 150u, 220u, 150u, 70u, &admitted, &admitted_cost));
+    assert(admitted == RK_JIT_BILINEAR && admitted_cost == 150u);
+    assert(rk_jit_fit_quality(RK_JIT_BILINEAR, 100u, 220u, 150u, 70u, &admitted, &admitted_cost));
+    assert(admitted == RK_JIT_CAUSAL && admitted_cost == 70u);
+    assert(rk_jit_fit_quality(RK_JIT_BILINEAR, 300u, 220u, 150u, 70u, &admitted, NULL));
+    assert(admitted == RK_JIT_BILINEAR);
+    assert(rk_jit_fit_quality(RK_JIT_CAUSAL, 300u, 220u, 150u, 70u, &admitted, NULL));
+    assert(admitted == RK_JIT_CAUSAL);
+    assert(!rk_jit_fit_quality(RK_JIT_BILINEAR, 69u, 220u, 150u, 70u, &admitted, NULL));
+    assert(!rk_jit_fit_quality(RK_JIT_CAUSAL, 100u, 220u, 150u, UINT32_MAX, &admitted, NULL));
+
     struct rk_jit_band fixed = { .bw20 = 1u };
     /* 20 MHz prefers fast bilinear, falling back to causal on tight slack or pair_only. */
     fixed.pair_only = 0;
@@ -409,6 +425,7 @@ int main(void) {
     assert(v0_jit_render_band(&jit, &shared.jit, &shared.beam, &superseded, 240u,
                               RK_JIT_CAUSAL, base_us + 10000u, base_us) == 0);
     assert(!shared.jit.reader_slot && !shared.jit.shown_spans && !g_dst_y[90][400]);
+    assert(jit.stale_metadata_spans == 1u && !jit.stale_slot_spans && !jit.late_spans);
     v0_jit_update(&jit, &shared.jit, &shared.beam, 240u);
     assert(shared.jit.shown_spans == 1u && jit.causal_spans == 1u);
     assert(jit.rendered_gen[20u / RK_JIT_SPAN_ROWS_MIN] == 2u);
@@ -658,9 +675,15 @@ def test_jit_deadline_cost_is_not_ema_only():
     menu = (MOD / "view_menu.h").read_text(encoding="utf-8")
     device = (ROOT / "device" / "rk_analogd.c").read_text(encoding="utf-8")
     assert "now, cubic_bound, bilin_bound," in jit
-    assert "deadline_us - t0 < bound_us" in jit
+    assert "rk_jit_fit_quality(requested, deadline_us - t0," in jit
     assert "if (rendered < 0)" in jit
-    assert "if (t1 > deadline_us) jit->resume_after_us = t1;" in jit
+    assert "if (t1 > deadline_us) {" in jit
+    assert "jit->resume_after_us = t1;" in jit
+    assert "jit_late_spans_total=" in view
+    assert "jit_admission_misses_total=" in view
+    assert "jit_admission_downgrades_total=" in view
+    assert "jit_stale_metadata_total=" in view
+    assert "jit_stale_slot_total=" in view
     assert "rk_jit_cost_sample(" in jit
     assert "if (est_edge > now) est_edge = now;" in jit
     assert "fallback_whole" not in jit
