@@ -225,6 +225,13 @@ int main(void) {
                 v0_resample_bilinear(w, test_input, H, H, 36u, 48u, uv, ref_out, 1920u, NULL, NULL, NULL);
                 v0_resample_bilinear_cached(w, test_input, H, 0u, H, 36u, 48u, uv, map_out, 1920u, NULL, NULL, NULL, &map);
                 assert(!memcmp(ref_out + 36u * 1920u, map_out + 36u * 1920u, 12u * 1920u));
+                /* Cross-band persistent bilinear row cache matches uncached bilinear bit-for-bit. */
+                struct v0_bilinear_rows bcache;
+                v0_bilinear_rows_reset(&bcache);
+                memset(map_out, 0, sizeof map_out);
+                v0_resample_bilinear_with_cache(w, test_input, H, 0u, H, 36u, 42u, uv, map_out, 1920u, NULL, NULL, NULL, &map, &bcache, 1u);
+                v0_resample_bilinear_with_cache(w, test_input, H, 0u, H, 42u, 48u, uv, map_out, 1920u, NULL, NULL, NULL, &map, &bcache, 1u);
+                assert(!memcmp(ref_out + 36u * 1920u, map_out + 36u * 1920u, 12u * 1920u));
                 /* A growing JIT source clamps to the actual published row;
                  * repeated cached rows must not read future pixels. */
                 unsigned avail = 11u;
@@ -340,15 +347,18 @@ int main(void) {
                                           RK_JIT_JITTER_BASE_US, &opp));
 
     struct rk_jit_band fixed = { .bw20 = 1u };
-    for (unsigned isolated = 0; isolated <= 1; ++isolated) {
-        fixed.pair_only = isolated;
-        for (unsigned slack = 50; slack <= 500; slack += 50) {
-            assert(rk_jit_band_window(&fixed, &clk, dl - slack, top, bot,
-                                      220u, 150u, 40u, RK_JIT_JITTER_BASE_US, &opp));
-            assert(opp.quality == RK_JIT_BILINEAR);
-            assert(opp.safe_now == (slack >= 150));
-        }
-    }
+    /* 20 MHz prefers fast bilinear, falling back to causal on tight slack or pair_only. */
+    fixed.pair_only = 0;
+    assert(rk_jit_band_window(&fixed, &clk, dl - 300u, top, bot,
+                              220u, 150u, 40u, RK_JIT_JITTER_BASE_US, &opp));
+    assert(opp.safe_now && opp.quality == RK_JIT_BILINEAR);
+    assert(rk_jit_band_window(&fixed, &clk, dl - 100u, top, bot,
+                              220u, 150u, 40u, RK_JIT_JITTER_BASE_US, &opp));
+    assert(opp.safe_now && opp.quality == RK_JIT_CAUSAL);
+    fixed.pair_only = 1;
+    assert(rk_jit_band_window(&fixed, &clk, dl - 300u, top, bot,
+                              220u, 150u, 40u, RK_JIT_JITTER_BASE_US, &opp));
+    assert(opp.safe_now && opp.quality == RK_JIT_CAUSAL);
 
     static struct rk_nv12_pixels src_px;
     memset(src_px.y, 180, sizeof(src_px.y));
@@ -611,14 +621,14 @@ def test_jit_invariants_and_isolation():
     assert "V0H.output_ctrl" not in v0_jit
     assert "rk_pll_trim_set" not in v0_jit
     assert "rk_pll_trim_open" not in v0_jit
-    # Manual JIT/Double Buffer only, no legacy override.
+    # G3 always uses stock 100 Hz JIT; Double Buffer selector is removed.
     assert "c->low_latency = rk_latency_normalize(RK_LAT_JIT);" in conf
     assert "c->low_latency = rk_latency_normalize(ll);" in conf
     assert "JIT 100Hz" in ui_c
-    assert '"Double Buffer"' in ui_c and "sel == RAVEN_RX_DISPLAY" in ui_c
+    assert '"Double Buffer"' not in ui_c and "RAVEN_RX_DISPLAY" not in ui_c
     assert '"/beam_racing"' not in view_c
-    assert "use_beam = rk_latency_normalize(vm.m.beam);" in view_c
-    assert "v0_double_buffer = (use_beam == RK_LAT_DOUBLE);" in view_c
+    assert "const int use_beam = rk_latency_normalize(RK_LAT_JIT);" in view_c
+    assert "v0_double_buffer = 0;" in view_c
     assert "start_jit_mode" in view_c and "v0_jit_worker_start" in view_c
 
 

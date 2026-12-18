@@ -58,6 +58,7 @@ struct v0_jit_state {
     struct rk_jit_band snap[RK_JIT_MAX_BANDS];
     const struct rk_nv12_frame *frames;
     struct v0_row_cache scale_cache[2];
+    struct v0_bilinear_rows bilin_cache[2];
 
     uint32_t cubic_cost_us;
     uint32_t bilin_cost_us;
@@ -201,6 +202,8 @@ static void v0_jit_start(struct v0_jit_state *jit, struct rk_jit_ring *ring)
     jit->state_mu_init = 1;
     v0_row_cache_reset(&jit->scale_cache[0]);
     v0_row_cache_reset(&jit->scale_cache[1]);
+    v0_bilinear_rows_reset(&jit->bilin_cache[0]);
+    v0_bilinear_rows_reset(&jit->bilin_cache[1]);
 
     char build[PROP_VALUE_MAX] = {0};
     jit->g3_qualified =
@@ -311,9 +314,10 @@ static int v0_jit_render_band(struct v0_jit_state *jit, struct rk_jit_ring *ring
                                   top_y, bot_y, top_uv, bot_uv,
                                   jit->front->y, jit->front->uv, jit->front->stride);
     } else if (quality == RK_JIT_BILINEAR) {
-        v0_scale_nv12_span_bilinear(px->y, px->uv, height, b->pair_only ? b->row : 0u, b->end,
-                                    top_y, bot_y, top_uv, bot_uv,
-                                    jit->front->y, jit->front->uv, jit->front->stride);
+        v0_scale_nv12_span_bilinear_cached(px->y, px->uv, height, b->pair_only ? b->row : 0u, b->end,
+                                           top_y, bot_y, top_uv, bot_uv,
+                                           jit->front->y, jit->front->uv, jit->front->stride,
+                                           jit->bilin_cache, b->field);
     } else {
         v0_scale_nv12_span_cached(px->y, px->uv, height, b->end,
                                   top_y, bot_y, top_uv, bot_uv,

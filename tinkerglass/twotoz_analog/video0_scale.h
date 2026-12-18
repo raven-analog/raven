@@ -465,11 +465,22 @@ static inline void v0_bilinear_map_init(struct v0_bilinear_map *map, unsigned wi
 
 /* Two horizontal rows in Q2 (0..1020); never round before vertical
  * interpolation. A pair of adjacent source rows always maps to distinct
- * entries modulo 2. Scope the cache to a single pinned span. */
+ * entries modulo 2. Can be reused across bands of the same field. */
 struct v0_bilinear_rows {
     uint16_t row[2][1920] __attribute__((aligned(64)));
     unsigned tag[2];
+    unsigned width, height, uv;
+    uint32_t gen;
+    const uint8_t *src_base;
 };
+
+static inline void v0_bilinear_rows_reset(struct v0_bilinear_rows *rc)
+{
+    if (!rc) return;
+    rc->tag[0] = rc->tag[1] = ~0u;
+    rc->gen = 0u;
+    rc->src_base = NULL;
+}
 
 static inline void v0_bilinear_horizontal(const struct v0_bilinear_map *map,
                                           const uint8_t *in, unsigned uv, uint16_t *out)
@@ -539,22 +550,38 @@ static inline const uint16_t *v0_bilinear_get_row(struct v0_bilinear_rows *rows,
 }
 
 /* Bilinear NV12 scaler. Clamp both ends to the available source rows.
- * Preserves source center alignment, vshift, padding, and live OSD/menu blending callbacks. */
-static inline void v0_resample_bilinear_cached(unsigned out_width, const uint8_t *src_base,
+ * Preserves source center alignment, vshift, padding, and live OSD/menu blending callbacks.
+ * Optional field-scoped row cache reuses horizontal Q2 rows across adjacent bands. */
+static inline void v0_resample_bilinear_with_cache(unsigned out_width, const uint8_t *src_base,
                                         unsigned height, unsigned avail_first, unsigned avail_end,
                                         unsigned top, unsigned bottom,
                                         unsigned uv, uint8_t *dst, unsigned stride,
                                         void *ctx, int (*active)(void *, unsigned, unsigned),
                                         void (*blend)(void *, unsigned, unsigned, uint8_t *),
-                                        const struct v0_bilinear_map *map)
+                                        const struct v0_bilinear_map *map,
+                                        struct v0_bilinear_rows *rc, uint32_t gen)
 {
     if (!src_base || !height || top >= bottom) return;
     const uint16_t *xq = map && map->width == out_width ? (uv ? map->uv_q : map->y_q) : NULL;
     unsigned max_row = avail_end && avail_end < height ? avail_end : height;
     const int shift = uv ? 0 : (v0_vshift < -3 ? -3 : (v0_vshift > 3 ? 3 : v0_vshift));
     unsigned panel = 1080u >> uv, pad = (1920u - out_width) / 2u;
-    struct v0_bilinear_rows rows;
-    rows.tag[0] = rows.tag[1] = ~0u;
+    struct v0_bilinear_rows local_rows;
+    struct v0_bilinear_rows *rows = &local_rows;
+    if (rc) {
+        if (rc->width != out_width || rc->height != height || rc->uv != uv ||
+            rc->gen != gen || rc->src_base != src_base) {
+            rc->tag[0] = rc->tag[1] = ~0u;
+            rc->width = out_width;
+            rc->height = height;
+            rc->uv = uv;
+            rc->gen = gen;
+            rc->src_base = src_base;
+        }
+        rows = rc;
+    } else {
+        local_rows.tag[0] = local_rows.tag[1] = ~0u;
+    }
 
     for (unsigned y = top; y < bottom; y++) {
         int q = (int)(((2u * y + 1u) * height * 2u + panel / 2u) / panel) - 2 - shift;
@@ -574,8 +601,8 @@ static inline void v0_resample_bilinear_cached(unsigned out_width, const uint8_t
             memset(row_full + 1920u - pad, uv ? 128 : 16, pad);
         }
         if (map && map->width == out_width && map->neon_valid) {
-            const uint16_t *a = v0_bilinear_get_row(&rows, map, src_base, r0, uv);
-            const uint16_t *b = w1 ? v0_bilinear_get_row(&rows, map, src_base, r1, uv) : a;
+            const uint16_t *a = v0_bilinear_get_row(rows, map, src_base, r0, uv);
+            const uint16_t *b = w1 ? v0_bilinear_get_row(rows, map, src_base, r1, uv) : a;
             v0_bilinear_vertical(a, b, out_width, w1, out);
         } else if (uv) {
             unsigned cw = out_width / 2u;
@@ -608,6 +635,18 @@ static inline void v0_resample_bilinear_cached(unsigned out_width, const uint8_t
             memcpy(dst + (size_t)y * stride, scratch, 1920u);
         }
     }
+}
+
+static inline void v0_resample_bilinear_cached(unsigned out_width, const uint8_t *src_base,
+                                        unsigned height, unsigned avail_first, unsigned avail_end,
+                                        unsigned top, unsigned bottom,
+                                        unsigned uv, uint8_t *dst, unsigned stride,
+                                        void *ctx, int (*active)(void *, unsigned, unsigned),
+                                        void (*blend)(void *, unsigned, unsigned, uint8_t *),
+                                        const struct v0_bilinear_map *map)
+{
+    v0_resample_bilinear_with_cache(out_width, src_base, height, avail_first, avail_end,
+                                    top, bottom, uv, dst, stride, ctx, active, blend, map, NULL, 0u);
 }
 /* Causal last-resort scaler: reads only the committed span. Reuse each
  * nearest-neighbor horizontal row; keep geometry, UV pairing and overlay intact. */

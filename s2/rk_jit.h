@@ -386,8 +386,8 @@ static inline unsigned rk_jit_panel_row(unsigned row, unsigned src_height)
     return (row * RK_BEAM_PANEL_ROWS + src_height - 1u) / src_height;
 }
 
-/* 20 MHz has a fixed bilinear path. If it cannot meet this deadline,
- * wait for a safe window. Pair-only reads are clamped by the scaler. */
+/* 20 MHz prefers fast bilinear; allow causal fallback when slack is tight or
+ * a band is isolated (pair_only) so bands complete on time instead of deferring 10 ms. */
 static inline int rk_jit_band_window(const struct rk_jit_band *b,
                                      const struct rk_beam_clock *clock, uint64_t now,
                                      unsigned top, unsigned bottom, uint32_t cubic,
@@ -395,8 +395,8 @@ static inline int rk_jit_band_window(const struct rk_jit_band *b,
                                      struct rk_jit_opportunity *opp)
 {
     return rk_jit_safe_opportunity_tiers(clock, now, top, bottom,
-        b->bw20 ? UINT32_MAX : cubic, bilin, b->bw20 ? UINT32_MAX : causal,
-        !b->bw20 && b->pair_only, jitter, opp);
+        b->bw20 ? UINT32_MAX : cubic, bilin, causal,
+        b->pair_only, jitter, opp);
 }
 
 /* Deadline-driven Earliest-Deadline-First + starvation-bounded + motion-coherence band picker.

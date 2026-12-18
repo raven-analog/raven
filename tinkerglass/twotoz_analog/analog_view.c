@@ -993,10 +993,8 @@ static int run_video0_loop(struct menu_start *start, int lock_fd)
     unsigned beam_height = 0u;
     uint32_t beam_shown = 0u;
     struct v0_aspect aspect = {0};
-    rk_conf_t saved;
-    (void)rk_conf_load(&saved);
-    int use_beam = rk_latency_normalize(saved.low_latency);
-    v0_double_buffer = (use_beam == RK_LAT_DOUBLE);
+    const int use_beam = rk_latency_normalize(RK_LAT_JIT);
+    v0_double_buffer = 0;
     int threads_fd = open(RK_ANALOG_IPC "/scale_threads", O_RDONLY | O_CLOEXEC);
     char threads_setting = '2';
     if (threads_fd >= 0) {
@@ -1066,20 +1064,6 @@ static int run_video0_loop(struct menu_start *start, int lock_fd)
             fprintf(stderr, "menu: exit to digital\n");
             break;
         }
-        if (use_beam != vm.m.beam) {
-            /* Stop and join before the front can return to the whole-frame pool. */
-            stop_jit_mode(&jit);
-            use_beam = rk_latency_normalize(vm.m.beam);
-            v0_double_buffer = (use_beam == RK_LAT_DOUBLE);
-            beam_height = 0u;
-            fps = (struct fps_counter){0};
-            vm.m.beam_state = RAVEN_SYNCING;
-            vm.dirty = 1;
-            if (use_beam == RK_LAT_JIT && V0.active && shared_canvas) {
-                aspect = (struct v0_aspect){0};
-                start_jit_mode(&jit);
-            }
-        }
         if (housekeep_due || ((beam.worker_up || !beam.target) && vm.dirty)) {
             if (use_beam == 3) {
                 int got_mu = !jit.state_mu_init || pthread_mutex_trylock(&jit.state_mu) == 0;
@@ -1121,7 +1105,7 @@ static int run_video0_loop(struct menu_start *start, int lock_fd)
                     active_now ? RAVEN_ACTIVE : RAVEN_SYNCING;
                 if (vm.m.beam_state != state) { vm.m.beam_state = state; vm.dirty = 1; }
                 if (!use_beam) {
-                    snprintf(vm.diag.beam_info, sizeof vm.diag.beam_info, "double buffer");
+                    snprintf(vm.diag.beam_info, sizeof vm.diag.beam_info, "standard");
                     vm.diag.beam_ok = 1;
                 } else if (state == RAVEN_FALLBACK) {
                     int gen_fb = (use_beam == 2 && beam.pacer.fallback_whole && beam.genlock_pushed_us &&

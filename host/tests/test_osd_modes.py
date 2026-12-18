@@ -54,7 +54,7 @@ int main(void) {
     assert(c.topbar == 1);
     assert(c.low_latency == RK_LAT_JIT);
     assert(strcmp(rk_osd_mode_name(c.topbar), "auto") == 0);
-    rk_conf_parse(&c, "low_latency=0\n"); assert(c.low_latency == RK_LAT_DOUBLE);
+    rk_conf_parse(&c, "low_latency=0\n"); assert(c.low_latency == RK_LAT_JIT);
     rk_conf_parse(&c, "low_latency=1\n"); assert(c.low_latency == RK_LAT_JIT);
     rk_conf_parse(&c, "low_latency=2\n"); assert(c.low_latency == RK_LAT_JIT);
     rk_conf_parse(&c, "low_latency=3\n"); assert(c.low_latency == RK_LAT_JIT);
@@ -85,13 +85,13 @@ int main(void) {
         remove(conf_path); /* Windows rename() does not overwrite existing files */
         rk_conf_parse(&c, "");
         c.topbar = modes[i];
-        c.low_latency = i % 2 ? RK_LAT_DOUBLE : RK_LAT_JIT;
+        c.low_latency = RK_LAT_JIT;
         c.rf_bw = i % 3;
         assert(rk_conf_save(&c) == 0);
         rk_conf_t loaded;
         assert(rk_conf_load(&loaded) == 0);
         assert(loaded.topbar == modes[i]);
-        assert(loaded.low_latency == c.low_latency);
+        assert(loaded.low_latency == RK_LAT_JIT);
         assert(loaded.rf_bw == c.rf_bw);
     }
     return 0;
