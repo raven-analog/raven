@@ -85,10 +85,14 @@ int main(void) {
         remove(conf_path); /* Windows rename() does not overwrite existing files */
         rk_conf_parse(&c, "");
         c.topbar = modes[i];
+        c.low_latency = i % 2 ? RK_LAT_DOUBLE : RK_LAT_JIT;
+        c.rf_bw = i % 3;
         assert(rk_conf_save(&c) == 0);
         rk_conf_t loaded;
         assert(rk_conf_load(&loaded) == 0);
         assert(loaded.topbar == modes[i]);
+        assert(loaded.low_latency == c.low_latency);
+        assert(loaded.rf_bw == c.rf_bw);
     }
     return 0;
 }
