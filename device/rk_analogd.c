@@ -1838,6 +1838,7 @@ static void field_done(u32 frames_completed, unsigned out_h, int rendered, u64 r
             header->reserved[RK_CANVAS_FIELD_SEQ] = source;
             header->reserved[RK_CANVAS_FIELD_META] = RK_CANVAS_FIELD_TAG;
             header->reserved[RK_CANVAS_PQ] = rk_canvas_pq(rk_cvbs_picture(), rk_cvbs_pq_level(), g_field_vshift);
+            if (g_bw_cur == RK_BW_CODE_20M) header->reserved[RK_CANVAS_PQ] |= RK_CANVAS_PQ_BW20;
             rk_canvas_set_rx_us(header, (g_bench && synced) ? rx_us : 0u);
             if (canvas_publish_monotonic(slot, epoch, seq, 0, 0u)) {
                 u64 wake = 1u;
@@ -2827,6 +2828,7 @@ static void render_canvas(int preview_only)
     header->reserved[RK_CANVAS_FIELD_META] = RK_CANVAS_FIELD_TAG;
     header->reserved[RK_CANVAS_PQ] = rk_canvas_pq(rk_cvbs_picture(), rk_cvbs_pq_level(),
                                                   has_video ? g_disp_slot_vshift[video_slot] : 0);
+    if (g_bw_cur == RK_BW_CODE_20M) header->reserved[RK_CANVAS_PQ] |= RK_CANVAS_PQ_BW20;
     rk_canvas_set_rx_us(header, g_bench && source ? g_disp_rx_us[video_slot] : 0u);
     if (canvas_publish_monotonic(slot, obs_epoch, pub_seq, pub_seq == 0u, obs_seq)) {
         if (g_canvas_viewer) {

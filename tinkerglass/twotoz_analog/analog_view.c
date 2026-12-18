@@ -1333,7 +1333,8 @@ static int run_video0_loop(struct menu_start *start, int lock_fd)
             int present = v0_present_frame(file_frame.argb,
                                            native_frame ? &native_frame->pixels : NULL,
                                            native_frame ? native_frame->hdr.h : HEIGHT, aspect.crop, VIEW_FPS_OVERLAY, &fps,
-                                           rx_us && field != last_field, beam_target);
+                                           rx_us && field != last_field, beam_target,
+                                           native_frame && rk_canvas_bw20(native_frame->hdr.reserved[RK_CANVAS_PQ]));
             if (present == 0 && native_frame && shared_canvas) {
                 /* Release the whole-field reader pin immediately after scaling/copying pixels. */
                 native_frame = NULL;

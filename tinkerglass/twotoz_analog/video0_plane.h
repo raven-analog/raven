@@ -960,7 +960,7 @@ typedef void (*v0_overlay_fn)(const void *context, uint8_t *y, uint8_t *uv,
 
 static int v0_present_frame(const uint32_t *argb, const struct rk_nv12_pixels *nv12,
                             unsigned height, unsigned crop, v0_overlay_fn overlay, const void *context,
-                            int measure, v0_buf_t **beam_front)
+                            int measure, v0_buf_t **beam_front, int bw20)
 {
     if (!V0.active) return v0_fail("present to video plane", ENODEV);
     v0_buf_t *b = NULL;
@@ -979,9 +979,17 @@ static int v0_present_frame(const uint32_t *argb, const struct rk_nv12_pixels *n
     uint64_t t0 = v0_now_us();
     if (nv12) {
         height -= 2 * crop;
-        v0_scale_nv12_rows(nv12->y + crop * RK_CANVAS_WIDTH,
-                           nv12->uv + (crop / 2) * RK_CANVAS_WIDTH,
-                           height, 0, height, 0, b->y, b->uv, b->stride);
+        const uint8_t *y = nv12->y + crop * RK_CANVAS_WIDTH;
+        const uint8_t *uv = nv12->uv + (crop / 2) * RK_CANVAS_WIDTH;
+        if (bw20) {
+            /* Match the fixed JIT filter on startup, zoom and whole fields. */
+            v0_bilinear_map_init(&v0_bilinear_filter_g, v0_width);
+            v0_scale_nv12_span_bilinear(y, uv, height, 0u, height,
+                                         0u, V0_PANEL_H, 0u, V0_PANEL_H / 2u,
+                                         b->y, b->uv, b->stride);
+        } else {
+            v0_scale_nv12_rows(y, uv, height, 0, height, 0, b->y, b->uv, b->stride);
+        }
     } else {
         v0_scale3_nv12(argb, b->y, b->uv, b->stride);
 #ifdef RK_N3

@@ -502,6 +502,18 @@ static inline void v0_bilinear_vertical(const uint16_t *a, const uint16_t *b,
 {
     const unsigned w0 = 4u - w1;
     unsigned x = 0;
+    /* At integer coordinates or a clamped boundary the Q2 row is final.
+     * Avoid a second source load and two multiplies per output pixel. */
+    if (!w1 || a == b) {
+#ifdef __aarch64__
+        for (; x + 16u <= width; x += 16u) {
+            uint8x8_t lo = vrshrn_n_u16(vld1q_u16(a + x), 2);
+            vst1q_u8(out + x, vrshrn_high_n_u16(lo, vld1q_u16(a + x + 8u), 2));
+        }
+#endif
+        for (; x < width; ++x) out[x] = (uint8_t)((a[x] + 2u) >> 2);
+        return;
+    }
 #ifdef __aarch64__
     for (; x + 16u <= width; x += 16u) {
         uint16x8_t lo = vmlaq_n_u16(vmulq_n_u16(vld1q_u16(a+x), (uint16_t)w0),
@@ -563,7 +575,7 @@ static inline void v0_resample_bilinear_cached(unsigned out_width, const uint8_t
         }
         if (map && map->width == out_width && map->neon_valid) {
             const uint16_t *a = v0_bilinear_get_row(&rows, map, src_base, r0, uv);
-            const uint16_t *b = v0_bilinear_get_row(&rows, map, src_base, r1, uv);
+            const uint16_t *b = w1 ? v0_bilinear_get_row(&rows, map, src_base, r1, uv) : a;
             v0_bilinear_vertical(a, b, out_width, w1, out);
         } else if (uv) {
             unsigned cw = out_width / 2u;

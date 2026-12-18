@@ -23,6 +23,12 @@
  * sharpening (0 = sharp or clean: as before; older daemons leave it 0) */
 #define RK_CANVAS_PQ 4u
 #define RK_CANVAS_PQ_TAG 0x5051u    /* "PQ" in the high half */
+#define RK_CANVAS_PQ_BW20 (1u << 9) /* actual bandwidth for whole-field scaling */
+static inline int rk_canvas_bw20(uint32_t word)
+{
+    return word >> 16 == RK_CANVAS_PQ_TAG && (word & RK_CANVAS_PQ_BW20) != 0;
+}
+
 /* bits 0..8 the level, 12..14 the field parity (rk_cvbs_line.vshift, -3..3) */
 static inline uint32_t rk_canvas_pq(int mode, int level, int vshift)
 {

@@ -158,6 +158,10 @@ int main(void) {
     assert(rk_canvas_bridge_pair(&repair, rows, 288, 4));
     assert(repair.y[4*w] == 90); /* preserve the good line */
 
+    uint32_t pq20 = rk_canvas_pq(1, 256, -3) | RK_CANVAS_PQ_BW20;
+    assert(rk_canvas_bw20(pq20) && !rk_canvas_bw20(rk_canvas_pq(1, 256, -3)));
+    assert(rk_canvas_pq_level(pq20) == 256 && rk_canvas_pq_vshift(pq20) == -3);
+    assert(!rk_canvas_bw20(RK_CANVAS_PQ_BW20));
     static struct rk_jit_ring meta;
     struct rk_jit_band local = {0};
     struct rk_jit_band src = { .slot = 1u, .row = 286u, .end = 288u, .height = 288u, .field = 1u };

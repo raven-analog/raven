@@ -219,14 +219,14 @@ int main(void)
     V0H.push_frame = submit;
     V0.buf[0] = (v0_buf_t){.y = y, .uv = &uv[0][0], .stride = STRIDE, .fb = fb};
     V0.marker_until_us = v0_now_us() + 5000000u;
-    assert(v0_present_frame(src, NULL, 360, 0, NULL, NULL, 0, NULL) == 0);
+    assert(v0_present_frame(src, NULL, 360, 0, NULL, NULL, 0, NULL, 0) == 0);
     assert(y[12][25] > 200 && y[12][100] == 16);
     assert(y[108][56] == 235 && uv[54][56] == 128 && y[108][1920] == 0);
     assert(V0.returned == 0);
     v0_on_pop(NULL, V0_VIDEO0, fb, NULL);
     assert(V0.returned == 1);
     V0.marker_until_us = 1;
-    assert(v0_present_frame(src, NULL, 360, 0, NULL, NULL, 0, NULL) == 0);
+    assert(v0_present_frame(src, NULL, 360, 0, NULL, NULL, 0, NULL, 0) == 0);
     assert(y[108][56] == 16);
     v0_on_pop(NULL, V0_VIDEO0, fb, NULL);
     static struct rk_nv12_pixels native;
@@ -234,7 +234,7 @@ int main(void)
     memset(native.uv, 128, sizeof native.uv);
     v0_scale_one_thread = 1;
     V0.marker_until_us = v0_now_us() + 5000000u;
-    assert(!v0_present_frame(NULL, &native, 240, 0, NULL, NULL, 0, NULL));
+    assert(!v0_present_frame(NULL, &native, 240, 0, NULL, NULL, 0, NULL, 1));
     assert(y[108][56] == 235 && y[200][900] == 72 && y[12][25] > 200);
     v0_on_pop(NULL, V0_VIDEO0, fb, NULL);
     assert(V0.returned == 3);
