@@ -36,6 +36,8 @@
 #define RK_FG_CLIP_HARD 3u          /* >= 3 clipped probes in chunk -> hard step down */
 #define RK_FG_CLIP_TOP  1u          /* >= 1 clipped probe in chunk -> top step down */
 
+#ifdef RK_FAST_GAIN_LEGACY_REFERENCE
+/* Historical reference retained only for explicit host A/B regression tests. */
 struct rk_fastgain {
     int32_t  d;                     /* steps down from the gain the window was opened with */
     int32_t  min, max;              /* its limits */
@@ -77,4 +79,23 @@ static inline int32_t rk_fastgain_block(struct rk_fastgain *g, uint32_t n, uint3
 {
     return rk_fastgain_block_ex(g, n, lv, 0u, 0u);
 }
+#else
+/* Runtime compatibility only: both former FastGain and SmartGain call the same
+ * decision engine. The historical policy is not a second runtime AGC. */
+#include "rk_smart_gain.h"
+#define rk_fastgain rk_smartgain
+static inline void rk_fastgain_init(struct rk_fastgain *g, int32_t min, int32_t max)
+{
+    rk_smartgain_init(g, min, max);
+}
+static inline int32_t rk_fastgain_block_ex(struct rk_fastgain *g, uint32_t n, uint32_t lv,
+                                           uint32_t clip_cnt, uint32_t peak_mag)
+{
+    return rk_smartgain_block_ex(g, n, lv, clip_cnt, peak_mag);
+}
+static inline int32_t rk_fastgain_block(struct rk_fastgain *g, uint32_t n, uint32_t lv)
+{
+    return rk_smartgain_block(g, n, lv);
+}
+#endif
 #endif

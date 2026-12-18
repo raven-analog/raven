@@ -929,6 +929,17 @@ static void v0_scale_nv12_rows(const uint8_t *src_y, const uint8_t *src_uv,
 
 /* present-step timings (us, summed; view.stats prints and clears them) */
 static uint64_t v0_t_scale, v0_t_overlay, v0_t_sync, v0_t_push;
+/* Presentation policy only: keep the HAL's allocated pool and retirement semantics intact. */
+static int v0_double_buffer;
+
+/* Called under V0.mu: count every outstanding owner, including a retired Beam front. */
+static int v0_double_buffer_available(void)
+{
+    unsigned busy = 0u;
+    for (unsigned i = 0; i < V0_BUFS; ++i)
+        busy += V0.buf[i].state != V0_FREE;
+    return busy < 2u;
+}
 
 typedef void (*v0_overlay_fn)(const void *context, uint8_t *y, uint8_t *uv,
                               uint32_t stride, unsigned x_scale, unsigned height);
@@ -940,8 +951,10 @@ static int v0_present_frame(const uint32_t *argb, const struct rk_nv12_pixels *n
     if (!V0.active) return v0_fail("present to video plane", ENODEV);
     v0_buf_t *b = NULL;
     pthread_mutex_lock(&V0.mu);
-    for (int i = 0; i < V0_BUFS && !b; i++) {
-        if (V0.buf[i].state == V0_FREE) { V0.buf[i].state = V0_OURS; b = &V0.buf[i]; }
+    if (!v0_double_buffer || v0_double_buffer_available()) {
+        for (int i = 0; i < V0_BUFS && !b; i++) {
+            if (V0.buf[i].state == V0_FREE) { V0.buf[i].state = V0_OURS; b = &V0.buf[i]; }
+        }
     }
     /* Arm under the same lock as the return callback. No eventfd traffic
      * on the usual path where a free buffer is already available. */

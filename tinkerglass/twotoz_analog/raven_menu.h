@@ -533,10 +533,8 @@ static void vm_rx_change(struct view_menu *vm, int dir)
     char cmd[64];
     switch (vm->rx_sel) {
     case RAVEN_RX_LATENCY:
-        vm->conf.low_latency = (vm->conf.low_latency == 2) ? (dir < 0 ? 3 : 1)
-                             : (vm->conf.low_latency == 1) ? (dir < 0 ? 2 : 3)
-                             : (dir < 0 ? 1 : 2);
-        vm->m.beam = vm->conf.low_latency;   /* 1 genlock, 2 beam racing, 3 frameless JIT 100Hz */
+        vm->conf.low_latency = rk_latency_next(vm->conf.low_latency, dir);
+        vm->m.beam = vm->conf.low_latency; /* JIT, Beam or double buffer */
         break;
     case RAVEN_RX_ASPECT:
         vm->m.aspect = vm->conf.aspect = (vm->conf.aspect + 3 + dir) % 3;

@@ -32,6 +32,7 @@ typedef unsigned long      size_t;
 
 #include "fm_cvbs_demod.h"
 #include "rk_cvbs_stream.h"
+#include "../s2/rk_smart_gain.h"
 #include "../s2/rk_demod_mode.h"
 #include "../s2/rk_bench.h"
 #include "../s2/rk_stream_math.h"
@@ -1211,10 +1212,7 @@ static int g_gain_fixed;
 static int g_gain_want = GAIN_NONE;   /* demod / main thread -> reader */
 static int g_gain_now = GAIN_NONE;    /* what the tables hold */
 static u32 g_gain_changes, g_gain_fast;
-static struct {
-    u32 ms[GAIN_BINS];                /* samples / 16 at each level, decayed 1/40 a look */
-    u32 seen, clipped, settle, hold, lost, out;
-} G;
+static struct rk_smartagc_window G; /* Same SmartAGC engine as the fast block path. */
 static u32 g_gain_level_cdb;          /* last block level, 0.1 dB */
 
 struct gain_msg { struct odji_req q; u32 kv[2u * GAIN_TABLES + 1u][2]; };
@@ -1261,45 +1259,14 @@ static int gain_clamp(int db) { return db < GAIN_MIN ? GAIN_MIN : db > GAIN_MAX 
 static int gain_frame(u32 code, u32 ns, int now, u32 clip_cnt)
 {
     if (now == GAIN_NONE || !ns) return now;
-    if (G.hold) G.hold = G.hold > ns ? G.hold - ns : 0u;
-    if (G.settle) { G.settle = G.settle > ns ? G.settle - ns : 0u; return now; }
-    int is_clip = (code >= GAIN_CLIP_CODE) || (clip_cnt >= 2u);
-    int db = (int)((code * 376u + 500u) / 1000u);            /* the carrier's level, dB */
-    int b = db - now - GAIN_BIN0 + (is_clip ? 12 : 0);       /* clipped: over by an unknown amount */
-    b = b < 0 ? 0 : b >= GAIN_BINS ? GAIN_BINS - 1 : b;
-    G.ms[b] += ns >> 4;
-    if (is_clip) G.out += ns;
-    if (is_clip && (G.clipped += ns) >= GAIN_FAST && now > GAIN_MIN) {
-        for (u32 i = 0; i < GAIN_BINS; i++) G.ms[i] >>= 1;
-        G.seen = G.out = G.clipped = 0;
-        G.settle = GAIN_FAST_SETTLE;
-        G.hold = GAIN_HOLD;
+    int to = rk_smartagc_window_update(&G, ns, code, clip_cnt, now,
+                                        GAIN_MIN, GAIN_MAX, SAMPLE_RATE);
+    if (to < now && (code >= RK_SG_HARD || clip_cnt >= RK_SG_CLIP_HARD))
         g_gain_fast++;
-        return gain_clamp(now - GAIN_FAST_DB);
-    }
-    if ((G.seen += ns) < GAIN_LOOK) return now;
-    G.clipped = 0;
-    /* sustained clipping for 0.2 s: drop stale low-level history (weak code < 8 must keep climbing) */
-    G.lost = G.out * 10u > G.seen * 9u ? G.lost + 1u : 0u;
-    if (G.lost == 8u) for (u32 i = 0; i < GAIN_BINS; i++) G.ms[i] = 0;
-    G.seen = G.out = 0;
-    int to = now, top = GAIN_BINS - 1;
-    u32 acc = 0, total = 0;
-    for (u32 i = 0; i < GAIN_BINS; i++) total += G.ms[i];
-    for (; top > 0; top--) if ((acc += G.ms[top]) >= 4800u) break;   /* ~5 ms of samples */
-    if (total) {
-        int top_db = top + GAIN_BIN0;                         /* at a gain of 0 */
-        int aim = gain_clamp(GAIN_HIGH_DB - GAIN_ROOM_DB - top_db);
-        int fine_db = GAIN_FINE_DB;
-        if (aim <= now - 4) to = aim;                          /* too close to the clip */
-        else if (aim >= now + 6 && !G.hold && top_db + now < fine_db) to = aim;  /* weak */
-    }
-    for (u32 i = 0; i < GAIN_BINS; i++) G.ms[i] -= G.ms[i] / 40u;   /* 1 s memory */
-    if (to != now) G.settle = GAIN_SETTLE;
     return to;
 }
 
-static void gain_reset_loop(void) { __builtin_memset(&G, 0, sizeof(G)); }
+static void gain_reset_loop(void) { rk_smartagc_window_init(&G); }
 
 /* Main thread, idle (no stream): are these the tables we know (G3 1600 or N3 0900)? */
 static int gain_check_set(const u32 *addrs)
@@ -1710,12 +1677,11 @@ static void agc_block(const u32 *h)
     u32 fg = h[5] >> 24;
     int fg_on = (fg & 0x80u) != 0u;
     sti(&g_fg_active, fg_on);
-    if (fg_on != was_fg) {
-        /* Clean handoff between hook SmartGain and host software-AGC: discard stale histogram bins. */
+    if (fg_on && !was_fg) {
+        /* One SmartAGC owner at a time: fast telemetry confirms the block controller. */
         gain_reset_loop();
-        was_fg = fg_on;
+        was_fg = 1;
         g_fg_handoffs++;
-        fg_absent = 0u;
     }
     if (fg_on) {                  /* the hook owns the gain: cancel stale auto SW writes, keep manual/stock */
         fg_seen_ever = 1;
@@ -1727,11 +1693,12 @@ static void agc_block(const u32 *h)
         return;
     }
     if (fg_seen_ever && g_gain_mode == 1 && fg_absent < 32u) {
-        if (++fg_absent == 32u) {
-            /* Bounded watchdog: fast-gain telemetry stayed absent on valid capture -> clean host AGC takeover. */
-            gain_reset_loop();
-            g_fg_watchdog++;
-        }
+        /* Missing one telemetry record is not an ownership transfer. Do not let
+         * the slow-window controller contend with an active block controller. */
+        if (++fg_absent < 32u) return;
+        gain_reset_loop();
+        if (was_fg) { was_fg = 0; g_fg_handoffs++; }
+        g_fg_watchdog++;
     }
     int now = ldi(&g_gain_now);
     if (g_gain_mode == 1 && now != GAIN_NONE && ldi(&g_gain_want) == now) {

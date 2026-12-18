@@ -11,6 +11,7 @@ N = 32736          # input samples in one FM_S8 block (32 KiB minus the header)
 
 DRIVER = r'''
 #include <stdio.h>
+#define RK_FAST_GAIN_LEGACY_REFERENCE 1
 #include "rk_fast_gain.h"
 int main(void)
 {
@@ -19,7 +20,10 @@ int main(void)
     unsigned n, lv;
     if (scanf("%d %d %u", &min, &max, &n) != 3) return 1;
     rk_fastgain_init(&g, min, max);
-    while (scanf("%u", &lv) == 1) printf("%d %d\n", rk_fastgain_block(&g, n, lv), g.d);
+    while (scanf("%u", &lv) == 1) {
+        int by = rk_fastgain_block(&g, n, lv);
+        printf("%d %d\n", by, g.d);
+    }
     return 0;
 }
 '''
@@ -83,6 +87,7 @@ def test_real_adc_clip_probe_catches_short_burst_under_mean_lv(tmp_path):
     exe = tmp_path / ("fg_ex.exe" if sys.platform == "win32" else "fg_ex")
     src.write_text(r'''
 #include <assert.h>
+#define RK_FAST_GAIN_LEGACY_REFERENCE 1
 #include "rk_fast_gain.h"
 int main(void) {
     struct rk_fastgain g;

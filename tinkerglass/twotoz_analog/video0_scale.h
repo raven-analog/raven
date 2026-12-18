@@ -413,10 +413,17 @@ static inline void v0_resample(const struct v0_filter *f, const uint8_t *src,
 
 /* Compact geometry LUT: horizontal bilinear coordinates do not change between rows.
  * Actual un-cropped panel widths are 1440/1920; also retain valid 2x geometry. */
+struct v0_bilinear_taps {
+    uint8_t a[16], b[16], frac[16];
+    uint16_t offset;
+};
+
 struct v0_bilinear_map {
     unsigned width;
+    int neon_valid;
     uint16_t y_q[1920];
     uint16_t uv_q[960];
+    struct v0_bilinear_taps taps[2][1920 / 16];
 };
 
 static inline void v0_bilinear_map_init(struct v0_bilinear_map *map, unsigned width)
@@ -428,7 +435,59 @@ static inline void v0_bilinear_map_init(struct v0_bilinear_map *map, unsigned wi
     for (unsigned x = 0; x < cw; ++x)
         map->uv_q[x] = (uint16_t)((x * 320u * 4u + cw / 2u) / cw);
     map->width = width;
+    map->neon_valid = 0;
+    /* A group of 16 outputs must fit in one bounded 16-byte source load.
+     * UV uses pairs, so U and V are gathered from the same pair phase. */
+    if (width < 1280u || (width & 15u)) return;
+    for (unsigned uv = 0; uv <= 1u; ++uv) {
+        const unsigned step = 1u + uv, count = 640u / step;
+        const uint16_t *q = uv ? map->uv_q : map->y_q;
+        for (unsigned x = 0; x < width; x += 16u) {
+            struct v0_bilinear_taps *tap = &map->taps[uv][x / 16u];
+            unsigned first = (q[x / step] >> 2) * step;
+            tap->offset = (uint16_t)(first < 624u ? first : 624u);
+            for (unsigned i = 0; i < 16u; ++i) {
+                unsigned v = q[(x + i) / step], sx = v >> 2;
+                if (sx >= count) sx = count - 1u;
+                unsigned sx1 = sx + 1u < count ? sx + 1u : sx;
+                unsigned a = sx * step + i % step, b = sx1 * step + i % step;
+                if (a < tap->offset || b < tap->offset || a - tap->offset >= 16u || b - tap->offset >= 16u)
+                    return; /* unsupported geometry uses scalar reference */
+                tap->a[i] = (uint8_t)(a - tap->offset);
+                tap->b[i] = (uint8_t)(b - tap->offset);
+                tap->frac[i] = (uint8_t)(v & 3u);
+            }
+        }
+    }
+    map->neon_valid = 1;
 }
+
+#ifdef __aarch64__
+/* Exact separable quarter-phase bilinear math, retaining full precision until
+ * the final rounded /16. No full-size intermediate rows, no per-pixel division. */
+static inline void v0_bilinear_row_neon(const struct v0_bilinear_map *map,
+                                        const uint8_t *in0, const uint8_t *in1,
+                                        unsigned uv, unsigned w1, uint8_t *out)
+{
+    const uint16_t w0 = (uint16_t)(4u - w1), yw1 = (uint16_t)w1;
+    const uint8x16_t four = vdupq_n_u8(4u);
+    for (unsigned x = 0; x < map->width; x += 16u) {
+        const struct v0_bilinear_taps *t = &map->taps[uv][x / 16u];
+        uint8x16_t s0 = vld1q_u8(in0 + t->offset), s1 = vld1q_u8(in1 + t->offset);
+        uint8x16_t ia = vld1q_u8(t->a), ib = vld1q_u8(t->b);
+        uint8x16_t frac = vld1q_u8(t->frac), inv = vsubq_u8(four, frac);
+        uint8x16_t a0 = vqtbl1q_u8(s0, ia), b0 = vqtbl1q_u8(s0, ib);
+        uint8x16_t a1 = vqtbl1q_u8(s1, ia), b1 = vqtbl1q_u8(s1, ib);
+        uint16x8_t h0l = vmlal_u8(vmull_u8(vget_low_u8(a0), vget_low_u8(inv)), vget_low_u8(b0), vget_low_u8(frac));
+        uint16x8_t h0h = vmlal_high_u8(vmull_high_u8(a0, inv), b0, frac);
+        uint16x8_t h1l = vmlal_u8(vmull_u8(vget_low_u8(a1), vget_low_u8(inv)), vget_low_u8(b1), vget_low_u8(frac));
+        uint16x8_t h1h = vmlal_high_u8(vmull_high_u8(a1, inv), b1, frac);
+        uint16x8_t lo = vmlaq_n_u16(vmulq_n_u16(h0l, w0), h1l, yw1);
+        uint16x8_t hi = vmlaq_n_u16(vmulq_n_u16(h0h, w0), h1h, yw1);
+        vst1q_u8(out + x, vrshrn_high_n_u16(vrshrn_n_u16(lo, 4), hi, 4));
+    }
+}
+#endif
 
 /* Deadline-aware bilinear NV12 plane scaler used only when scanout slack prevents bicubic.
  * Preserves source center alignment, vshift, padding, and live OSD/menu blending callbacks. */
@@ -463,6 +522,11 @@ static inline void v0_resample_bilinear_cached(unsigned out_width, const uint8_t
             memset(row_full, uv ? 128 : 16, pad);
             memset(row_full + 1920u - pad, uv ? 128 : 16, pad);
         }
+#ifdef __aarch64__
+        if (map && map->width == out_width && map->neon_valid) {
+            v0_bilinear_row_neon(map, in0, in1, uv, w1, out);
+        } else
+#endif
         if (uv) {
             unsigned cw = out_width / 2u;
             for (unsigned cx = 0; cx < cw; cx++) {

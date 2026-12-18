@@ -85,8 +85,24 @@ typedef struct {
     int aspect;     /* 0 Auto, 1 4:3, 2 16:9 */
     int topbar;     /* OSD Mode: 0 off, 1 auto (default), 2 classic, 3 rapid */
     int picture;    /* docs/PICTURE-PLAN.md: 0 auto (default), 1 sharp, 2 rescue */
-    int low_latency; /* Receiver > Low latency: 1 genlock, 2 beam racing (default) */
+    int low_latency; /* 0 double buffer, 1 legacy genlock, 2 Beam, 3 JIT (default) */
 } rk_conf_t;
+
+enum { RK_LAT_DOUBLE = 0, RK_LAT_GENLOCK = 1, RK_LAT_BEAM = 2, RK_LAT_JIT = 3 };
+
+static inline int rk_latency_normalize(int mode)
+{
+    return mode >= RK_LAT_DOUBLE && mode <= RK_LAT_JIT ? mode : RK_LAT_JIT;
+}
+
+/* Expose the three renderer choices; retain explicit old Genlock configs/IPC. */
+static inline int rk_latency_next(int mode, int dir)
+{
+    if (mode == RK_LAT_JIT) return dir < 0 ? RK_LAT_DOUBLE : RK_LAT_BEAM;
+    if (mode == RK_LAT_BEAM) return dir < 0 ? RK_LAT_JIT : RK_LAT_DOUBLE;
+    if (mode == RK_LAT_DOUBLE) return dir < 0 ? RK_LAT_BEAM : RK_LAT_JIT;
+    return dir < 0 ? RK_LAT_DOUBLE : RK_LAT_JIT;
+}
 
 static inline const char *rk_picture_name(int picture)
 {
@@ -270,7 +286,7 @@ static inline void rk_conf_parse(rk_conf_t *c, const char *text)
     c->aspect = 0;
     c->topbar = 1;
     c->picture = 0;
-    c->low_latency = 2;
+    c->low_latency = RK_LAT_JIT;
     if (!text) return;
 
     const char *b = rk_kv_find(text, "band");
@@ -308,8 +324,8 @@ static inline void rk_conf_parse(rk_conf_t *c, const char *text)
     const char *pq = rk_kv_find(text, "picture");
     if (pq && !strncmp(pq, "sharp", 5)) c->picture = 1;
     else if (pq && !strncmp(pq, "rescue", 6)) c->picture = 2;
-    int ll = rk_kv_int(text, "low_latency", 2);
-    c->low_latency = (ll == 3) ? 3 : (ll == 1 || ll == 0) ? 1 : 2;
+    int ll = rk_kv_int(text, "low_latency", RK_LAT_JIT);
+    c->low_latency = rk_latency_normalize(ll);
 }
 
 static inline int rk_conf_load(rk_conf_t *c)
@@ -343,7 +359,7 @@ static inline int rk_conf_save(const rk_conf_t *c)
         c->topbar == 0 ? "off" : c->topbar == 1 ? "auto" : c->topbar == 3 ? "rapid" : "on",
         rk_osd_mode_name(c->topbar),
         c->aspect == 1 ? "4:3" : c->aspect == 2 ? "16:9" : "auto", rk_picture_name(c->picture),
-        (c->low_latency == 3) ? 3 : (c->low_latency == 1) ? 1 : 2);
+        rk_latency_normalize(c->low_latency));
     int rc = (len > 0 && (size_t)len < sizeof buf) ? rk_write_atomic(path, buf, (size_t)len) : -1;
 #ifndef _WIN32
     if (lfd >= 0) close(lfd);

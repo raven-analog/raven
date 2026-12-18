@@ -131,6 +131,15 @@ static uint8_t g_dst_y[V0_PANEL_H][2048];
 static uint8_t g_dst_uv[V0_PANEL_H / 2][2048];
 
 int main(void) {
+    /* Double buffer limits active owners, not allocation/retirement. */
+    assert(v0_double_buffer_available());
+    V0.buf[0].state = V0_QUEUED;
+    assert(v0_double_buffer_available());
+    V0.buf[1].state = V0_BEAM_FRONT;
+    assert(!v0_double_buffer_available());
+    V0.buf[1].state = V0_FREE;
+    assert(v0_double_buffer_available());
+    V0.buf[0].state = V0_FREE;
     /* Bit-exact cached horizontal coordinates for actual panel widths and 2x,
      * including interleaved chroma and vertical parity. */
     static uint8_t test_input[640u * 288u], ref_out[1920u * 1080u], map_out[1920u * 1080u];
@@ -139,8 +148,23 @@ int main(void) {
     for (unsigned widx = 0; widx < 3u; ++widx) {
         unsigned w = widx == 0 ? 1440u : (widx == 1 ? 1920u : 1280u);
         v0_bilinear_map_init(&map, w);
-        assert(map.width == w);
+        assert(map.width == w && map.neon_valid);
         for (unsigned uv = 0; uv <= 1u; ++uv) {
+            unsigned step = 1u + uv, count = 640u / step;
+            const uint16_t *q = uv ? map.uv_q : map.y_q;
+            for (unsigned x = 0; x < w; x += 16u) {
+                const struct v0_bilinear_taps *t = &map.taps[uv][x / 16u];
+                assert(t->offset <= 624u);
+                for (unsigned i = 0; i < 16u; ++i) {
+                    unsigned sx = q[(x+i)/step] >> 2;
+                    if (sx >= count) sx = count - 1u;
+                    unsigned sx1 = sx + 1u < count ? sx + 1u : sx;
+                    assert(t->a[i] < 16u && t->b[i] < 16u);
+                    assert(t->offset + t->a[i] == sx * step + i % step);
+                    assert(t->offset + t->b[i] == sx1 * step + i % step);
+                    assert(t->frac[i] == (q[(x+i)/step] & 3u));
+                }
+            }
             unsigned H = 288u >> uv;
             for (int shift = -3; shift <= 3; shift += 3) {
                 v0_vshift = shift;
@@ -220,7 +244,9 @@ int main(void) {
     jit.active = 1;
     uint64_t base_us = v0_now_us();
     jit.clock = clk;
-    jit.clock.edge_us = base_us;
+    /* Choose the middle of a safe post-scan window rather than relying on
+     * the first few hundred microseconds after VSync on the host. */
+    jit.clock.edge_us = base_us - 3000u;
     shared.beam.slot_gen[0] = 7u;
     memset(shared.frames[0].pixels.y, 200, sizeof(shared.frames[0].pixels.y));
     memset(shared.frames[0].pixels.uv, 128, sizeof(shared.frames[0].pixels.uv));
@@ -382,10 +408,12 @@ def test_jit_invariants_and_isolation():
     assert "V0H.output_ctrl" not in v0_jit
     assert "rk_pll_trim_set" not in v0_jit
     assert "rk_pll_trim_open" not in v0_jit
-    # Experimental opt-in only: Beam Racing (2) remains default in analog_conf.h
-    assert "c->low_latency = 2;" in conf
-    assert "(ll == 3) ? 3 : (ll == 1 || ll == 0) ? 1 : 2;" in conf
+    # JIT is the default, with persisted Beam and double-buffer selection.
+    assert "c->low_latency = RK_LAT_JIT;" in conf
+    assert "c->low_latency = rk_latency_normalize(ll);" in conf
     assert "JIT 100Hz" in ui_c
+    assert '"Double buffer"' in ui_c
+    assert "v0_double_buffer = (use_beam == RK_LAT_DOUBLE);" in view_c
     assert "start_jit_mode" in view_c and "v0_jit_worker_start" in view_c
 
 

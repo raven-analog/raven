@@ -358,7 +358,7 @@ void raven_draw_receiver(tg_ui *ui, const raven_model *m, int sel)
     row(ui, MENU_X, y, MENU_W, ROW_H, "Picture",
         m->picture == 1 ? "Sharp" : m->picture == 2 ? "Rescue" : "Auto",
         ROW_CHOICE, sel == RAVEN_RX_PICTURE, RV_TEXT); y += ROW_H;
-    const char *lat_val = (m->beam == 3)
+    const char *lat_val = (m->beam == 0) ? "Double buffer" : (m->beam == 3)
         ? (m->beam_state == RAVEN_ACTIVE ? "JIT 100Hz · Active"
          : m->beam_state == RAVEN_FALLBACK ? "JIT 100Hz · Fallb"
          : m->beam_state == RAVEN_CROPPED ? "JIT 100Hz · Crop" : "JIT 100Hz · Wait")

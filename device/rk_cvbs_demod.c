@@ -13,6 +13,7 @@
 
 #include "fm_cvbs_demod.h"
 #include "rk_cvbs_stream.h"
+#include "rk_smart_color.h"
 #include "../s2/rk_canvas.h"
 /* RK_NEON: the hand-written NEON paths. Build with -DRK_NO_NEON (and -fno-vectorize
  * -fno-slp-vectorize) for the plain-C reference the #23 regression compares against. */
@@ -78,7 +79,6 @@ static struct {
 #define RK_ACC_NOM2_NTSC 0.0160f     /* burst amp2 of a nominal (20 IRE) NTSC burst after the LPF */
 #define RK_ACC_NOM2_PAL  0.0130f     /* ... and a nominal PAL one */
 #define RK_ACC_MIN_REL   0.2f        /* floor, of nominal amplitude */
-#define RK_ACC_MAX_GAIN  4.0f
 #ifndef RK_ACC_CAL
 #define RK_ACC_CAL       1.56f       /* the chroma came out at 0.64 of its level: 75 % NTSC bars at a
                                         nominal burst now give their Cb/Cr (test_colour_*) */
@@ -90,7 +90,6 @@ static struct {
                                         goggles (2026-12-13, chroma_pct). test_colour_pal_* */
 #endif
 #define RK_ACC_COHERENT  0.8f
-#define RK_ACC_VOTE_MAX  8
 #define RK_ACC_HOLD      60          /* 2 per bad line, -1 per usable one: the colour goes above */
 #ifdef RK_N3
 static int g_acc_hold = 240;         /* N3 bench: noisy but locked burst, keep colour longer */
@@ -112,9 +111,8 @@ static int g_setup_mode = -1;
 #endif
 void rk_cvbs_set_setup_mode(int mode) { g_setup_mode = mode < 0 ? -1 : mode > 2 ? 2 : mode; }
 static struct {
-    float ema;                       /* burst amplitude, 1/8 a coloured line */
-    int vote, bad, locked;           /* coherent lines (to lock at RK_ACC_VOTE_MAX); once locked,
-                                      * 2 x bad lines - usable ones (the colour goes at RK_ACC_HOLD) */
+    struct rk_smart_color regulation; /* One ACC + adaptive chroma confidence controller. */
+    int standard;                    /* 1 NTSC, 2 PAL; no state crosses a standard change. */
     /* The burst flywheel in the free-running subcarrier frame: per class (NTSC one; PAL two, the
      * +-45 deg lines) the mean burst and where it was last updated, and the turn per line. */
     float mc[2], ms[2], turn;
@@ -397,6 +395,11 @@ static int rk_acc_burst(float *acc_c, float *acc_s, float amp2, uint64_t start, 
     const float ar = *acc_c * cr - *acc_s * sr;      /* (acc_c - j acc_s) e^{-j ph} */
     const float ai = -*acc_s * cr - *acc_c * sr;
     if (line_len <= 0) return 0;
+    int standard = is_pal ? 2 : 1;
+    if (g_acc.standard != standard) {
+        __builtin_memset(&g_acc, 0, sizeof(g_acc));
+        g_acc.standard = standard;
+    }
 
     /* the line's class: PAL lines alternate, a gap of more than two lines loses track */
     const uint64_t d = start > g_acc.last ? start - g_acc.last : 0u;
@@ -405,7 +408,11 @@ static int rk_acc_burst(float *acc_c, float *acc_s, float amp2, uint64_t start, 
                         d + (uint64_t)line_len / 16u > k1 * (uint64_t)line_len &&
                         d < k1 * (uint64_t)line_len + (uint64_t)line_len / 16u;
     if (!follows) {
-        if (is_pal) g_acc.mvalid[0] = g_acc.mvalid[1] = 0;
+        if (g_acc.last) {
+            /* A discontinuity must not reuse burst amplitude, phase or confidence. */
+            __builtin_memset(&g_acc, 0, sizeof(g_acc));
+            g_acc.standard = standard;
+        }
         g_acc.cls = 0;
     } else if (is_pal) {
         g_acc.cls ^= (int)(k1 & 1u);
@@ -435,19 +442,18 @@ static int rk_acc_burst(float *acc_c, float *acc_s, float amp2, uint64_t start, 
         const float coh = (sr2 * sr2 + si2 * si2) / (2.0f * (amp2 + pr * pr + pi * pi) + 1e-20f);
         usable = coh >= RK_ACC_COHERENT;
     }
-    if (!g_acc.locked) {
-        /* acquiring: as before, each line against the one before, a miss costs two */
-        if (!usable) {
-            g_acc.vote = g_acc.vote > 2 ? g_acc.vote - 2 : 0;
-            g_acc.turn = 0.0f;
-            if (plausible) {                         /* start again from this line */
-                g_acc.mc[c] = ar;
-                g_acc.ms[c] = ai;
-                g_acc.mstart[c] = start;
-                g_acc.mvalid[c] = 1;
-            }
-            return 0;
+    const int was_locked = g_acc.regulation.locked;
+    const int colour_locked = rk_smart_color_update(&g_acc.regulation, usable, amp2, nom2, (unsigned)g_acc_hold);
+    if (!was_locked && !usable) {
+        /* Reacquire phase while the shared confidence controller remains muted. */
+        g_acc.turn = 0.0f;
+        if (plausible) {
+            g_acc.mc[c] = ar;
+            g_acc.ms[c] = ai;
+            g_acc.mstart[c] = start;
+            g_acc.mvalid[c] = 1;
         }
+        return 0;
     }
     if (usable) {
         if (k) {
@@ -468,19 +474,12 @@ static int rk_acc_burst(float *acc_c, float *acc_s, float amp2, uint64_t start, 
         }
         g_acc.mstart[c] = start;
         g_acc.mvalid[c] = 1;
-        if (g_acc.bad > 0) g_acc.bad--;
-        if (g_acc.vote < RK_ACC_VOTE_MAX) g_acc.vote++;
-        if (g_acc.vote >= RK_ACC_VOTE_MAX) g_acc.locked = 1;
-    } else if ((g_acc.bad += 2) > g_acc_hold) {
-        /* a bad line costs two, a usable one gives one back: noise matches the flywheel about a
-         * quarter of the time and unlocks within ~50 lines, a real burst hit now and then stays
-         * near 0 */
-        g_acc.vote = g_acc.bad = g_acc.locked = 0;
+    } else if (was_locked && !colour_locked) {
         g_acc.mvalid[0] = g_acc.mvalid[1] = 0;
         g_acc.turn = 0.0f;
         return 0;
     }
-    if (!g_acc.locked || !g_acc.mvalid[c]) return 0;
+    if (!colour_locked || !g_acc.mvalid[c]) return 0;
 
     /* demodulate with the flywheel's burst: updated on a usable line, predicted on a bad one */
     float fr = g_acc.mc[c], fi = g_acc.ms[c];
@@ -492,17 +491,8 @@ static int rk_acc_burst(float *acc_c, float *acc_s, float amp2, uint64_t start, 
     *acc_c = fr * cr - fi * sr;                      /* back to the line frame */
     *acc_s = -(fr * sr + fi * cr);
 
-    if (usable) {
-        float amp = amp2;
-        for (int it = 0; it < 5; it++) amp = 0.5f * (amp + amp2 / (amp + 1e-9f));
-        if (g_acc.ema <= 0.0f) g_acc.ema = amp;
-        else g_acc.ema += 0.125f * (amp - g_acc.ema);
-    }
-    if (g_acc.ema <= 0.0f) return 0;
-    float nom = nom2;
-    for (int it = 0; it < 5; it++) nom = 0.5f * (nom + nom2 / nom);
-    float g = nom / (g_acc.ema + 1e-9f);
-    *gain = g > RK_ACC_MAX_GAIN ? RK_ACC_MAX_GAIN : g;
+    /* A single adaptive controller owns both ACC gain and the colour fade. */
+    *gain = rk_smart_color_strength(&g_acc.regulation);
     return 1;
 }
 /* PAL V-switch. A PAL burst sits at 180 deg +- 45 deg from U, the sign following the line's V
@@ -2046,6 +2036,9 @@ static void rk_line_back(fm_cvbs_demod_t *d, const struct rk_line_rec *r, struct
         } else {
             d->color_locked = 0;
         }
+    } else if (g_acc_on) {
+        (void)rk_smart_color_update(&g_acc.regulation, 0, 0.0f, is_pal ? RK_ACC_NOM2_PAL : RK_ACC_NOM2_NTSC, (unsigned)g_acc_hold);
+        d->color_locked = 0;
     }
     if (nv12 && !rk_nv12_begin(&o, &r->v, ny, nuv)) return;   /* no slot: burst only */
 
