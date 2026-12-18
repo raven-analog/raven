@@ -1,5 +1,6 @@
 """#23 regression: shared FM_S8 inputs through the decoder's stream API, and the SIMD audit."""
 import hashlib
+import json
 import os
 import subprocess
 import sys
@@ -53,6 +54,8 @@ def test_decoder_regression_on_this_pc():
     """The golden output, edges against the true line starts, the same output however the stream
     is cut (whole, uneven and small blocks, gaps), queued decoding and repeatability."""
     rep = nr.host()
+    for key, observed in rep["golden_mismatches"].items():
+        print(f"GOLDEN_OBSERVED {key} {json.dumps(observed, separators=(',', ':'))}")
     assert rep["problems"] == []
     for name in ("bars_ntsc", "bars_pal", "fade_pal", "clip_ntsc"):
         assert rep["cases"][name]["split7/gaps"]["fields"] >= 5

@@ -52,6 +52,15 @@ int main(void)
     assert(rk_smartagc_window_update(&w, step, 175u, 3u, target, -40, 30, rate) == target);
     assert(w.expected_db == target && w.confirmed_db == target);
 
+    /* Field blank is not signal loss: preserve the amplitude only when the
+     * boundary follows a complete consecutive PAL/NTSC field. */
+    assert(rk_smart_color_field_blank(2, 239, 3, 0, 240, 23));
+    assert(rk_smart_color_field_blank(2, 287, 3, 0, 288, 25));
+    assert(!rk_smart_color_field_blank(2, 120, 3, 0, 240, 23));
+    assert(!rk_smart_color_field_blank(2, 239, 4, 0, 240, 23));
+    assert(!rk_smart_color_field_blank(2, 239, 3, 0, 240, 41));
+    assert(!rk_smart_color_field_blank(2, 239, 3, 8, 240, 23));
+
     struct rk_smart_color c;
     rk_smart_color_reset(&c);
     const float nominal = 0.016f;

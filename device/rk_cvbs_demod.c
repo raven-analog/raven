@@ -119,6 +119,7 @@ static struct {
     float mc[2], ms[2], turn;
     uint64_t mstart[2], last;
     int mvalid[2], cls;
+    unsigned field, row;
 } g_acc;
 
 void rk_cvbs_set_acc(int on)
@@ -397,7 +398,7 @@ static inline float fast_cosf(float x);
  * wrong-hue line on a bad burst, and the hue no longer wobbles with the sampling phase of the
  * 8.95-cycle window. The colour goes after RK_ACC_HOLD lines without a usable burst. */
 static int rk_acc_burst(float *acc_c, float *acc_s, float amp2, uint64_t start, int is_pal, float fs,
-                        float fsc, int line_len, float *gain)
+                        float fsc, int line_len, float *gain, unsigned field, unsigned row)
 {
     /* e^{-j w start}, w start taken modulo one subcarrier cycle in double (start < 2^40) */
     const double cyc = (double)start * ((double)fsc / (double)fs);
@@ -419,16 +420,25 @@ static int rk_acc_burst(float *acc_c, float *acc_s, float amp2, uint64_t start, 
                         d + (uint64_t)line_len / 16u > k1 * (uint64_t)line_len &&
                         d < k1 * (uint64_t)line_len + (uint64_t)line_len / 16u;
     if (!follows) {
-        if (g_acc.last) {
-            /* A discontinuity must not reuse burst amplitude, phase or confidence. */
+        /* Normal vertical blank has no burst observations (NTSC ~23 lines).
+         * Keep amplitude/confidence across a bounded, consecutive field
+         * boundary; reacquire phase from the current burst. A real gap,
+         * skipped field or standard change still resets the entire controller. */
+        const unsigned height = is_pal ? 288u : 240u;
+        const int field_blank = g_acc.last && rk_smart_color_field_blank(g_acc.field, g_acc.row,
+                                        field, row, height, k1);
+        if (g_acc.last && !field_blank) {
             __builtin_memset(&g_acc, 0, sizeof(g_acc));
             g_acc.standard = standard;
         }
+        g_acc.mvalid[0] = g_acc.mvalid[1] = 0;
+        g_acc.turn = 0.0f;
         g_acc.cls = 0;
     } else if (is_pal) {
         g_acc.cls ^= (int)(k1 & 1u);
     }
     g_acc.last = start;
+    g_acc.field = field; g_acc.row = row;
     const int c = is_pal ? g_acc.cls : 0;
 
     /* the flywheel's burst for this line */
@@ -2004,7 +2014,7 @@ static void rk_line_back(fm_cvbs_demod_t *d, const struct rk_line_rec *r, struct
         float acc_c = (float)f->sc * k, acc_s = (float)f->ss * k;
         float amp2 = acc_c * acc_c + acc_s * acc_s;
         d->last_burst_amp = amp2;
-        if (g_acc_on ? rk_acc_burst(&acc_c, &acc_s, amp2, r->start, is_pal, fs, fsc, n, &acc_gain)
+        if (g_acc_on ? rk_acc_burst(&acc_c, &acc_s, amp2, r->start, is_pal, fs, fsc, n, &acc_gain, r->v.frames_completed, r->v.row)
                      : (amp2 > 0.014f && amp2 < 0.16f)) {
             amp2 = acc_c * acc_c + acc_s * acc_s;
             float rr = amp2;

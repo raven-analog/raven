@@ -28,6 +28,17 @@ static inline void rk_smart_color_reset(struct rk_smart_color *c)
     *c = (struct rk_smart_color){0};
 }
 
+/* Only a normal vertical blank between adjacent complete fields may retain
+ * confidence and amplitude. No stale phase is carried over this boundary. */
+static inline int rk_smart_color_field_blank(unsigned last_field, unsigned last_row,
+                                             unsigned field, unsigned row,
+                                             unsigned height, uint64_t elapsed_lines)
+{
+    return height >= 4u && field == last_field + 1u &&
+           last_row >= height - 4u && last_row < height && row < 4u &&
+           elapsed_lines >= 3u && elapsed_lines <= 40u;
+}
+
 /* Acquire after eight coherent observations; after lock, tolerate brief corruption,
  * fade chroma continuously as evidence decays and unlock at zero. The hold setting
  * remains a line-evidence budget; a bad line costs twice as much as recovery did in
