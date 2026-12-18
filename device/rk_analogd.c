@@ -3727,8 +3727,11 @@ int c_main(int argc, char **argv)
                     S.live = 0;
                     continue;
                 }
-                /* all four chains as IQ8X4 records; the hook checks rate and layout first */
-                st_rel(&g_stream_modes, g_s2_bench_modes | rk_fm_block_mode(caps, g_short_blocks));
+                /* all four chains as IQ8X4 records; the hook checks rate and layout first.
+                 * At 20 MHz, use 16 KiB USB blocks (1.06 ms) instead of 8 KiB (0.53 ms) to
+                 * halve AP block-boundary drain/USB stalls while keeping 10 MHz at 8 KiB. */
+                int blk_mode = (g_bw_cur == RK_BW_CODE_20M && g_short_blocks >= 2) ? 1 : g_short_blocks;
+                st_rel(&g_stream_modes, g_s2_bench_modes | rk_fm_block_mode(caps, blk_mode));
                 if (g_agc_src.have && !g_agc_src.sent) {
                     struct odji_rsp rsp;
                     u32 e = 0;
