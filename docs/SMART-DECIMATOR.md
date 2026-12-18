@@ -34,7 +34,7 @@ RF SNR, range, or a measurement of a decoded PAL/NTSC picture.
 | Mean across these five cases | 19.385 | 25.243 | 24.901 | 235.304 |
 
 Baseline logical datavolume assumptions: 184.32 MB/s for 10 MHz and 307.20 MB/s
-for 20 MHz (four IQ8 records per sample instant, 4-byte combined output).
+for 20 MHz (four antenna IQ8 pairs in each 8-byte raw record, 4-byte combined output).
 The adaptive model includes the separate probe reads, so its all-average case
 can cost more than the fixed 20 MHz baseline. The mean is about 23.4% below the
 fixed 20 MHz logical-volume estimate; its mean recovered signal-to-error ratio
