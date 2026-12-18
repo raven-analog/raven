@@ -590,9 +590,9 @@ static const char *waiting_message(int canvas, struct menu_start *start, time_t 
             }
             char tune_cmd[192];
             snprintf(tune_cmd, sizeof tune_cmd,
-                     "set-search-hold %d\nset-dc-cal %d\nset-std %s\nset-picture %s\n"
+                     "set-bw %s\nset-search-hold %d\nset-dc-cal %d\nset-std %s\nset-picture %s\n"
                      "set-mode analog band %c ch %d freq %d\n",
-                     cfg.rf_assist ? 1 : 0, cfg.rf_assist ? 1 : 0,
+                     rk_rf_bw_name(cfg.rf_bw), cfg.rf_assist ? 1 : 0, cfg.rf_assist ? 1 : 0,
                      cfg.std == 2 ? "pal" : (cfg.std == 1 ? "ntsc" : "auto"), rk_picture_name(cfg.picture),
                      RK_BAND_LETTERS[cfg.band], cfg.channel + 1, freq);
             int queued = request_receiver(tune_cmd);
