@@ -56,12 +56,17 @@ static int is_flying_armed(void)
 static int launch_analog_view(int scan_only)
 {
     char exe[512];
+#ifdef RK_N3
+    if (rk_sibling_bin_path("analog_view", "mods/twotoz_analog/bin/analog_view", exe, sizeof exe) < 0)
+        return -1;
+#else
     ssize_t n = readlink("/proc/self/exe", exe, sizeof exe - 1);
     if (n <= 0 || (size_t)n >= sizeof exe) return -1;
     exe[n] = 0;
     char *slash = strrchr(exe, '/');
     if (!slash || (size_t)(slash - exe) + sizeof("/analog_view") > sizeof exe) return -1;
     memcpy(slash, "/analog_view", sizeof("/analog_view"));
+#endif
 
     char stop_p[280];
     rk_run_dir_path(stop_p, sizeof stop_p, "stop.req");
@@ -193,6 +198,10 @@ int main(int argc, char **argv)
 
     {
         char logo[300] = "";   /* <mod>/bin/analog_channels -> <mod>/assets/raven_logo.rgba */
+#ifdef RK_N3
+        rk_mod_asset_path(logo, sizeof logo, "raven_logo.rgba");
+        if (logo[0]) (void)raven_logo_load(logo);
+#else
         ssize_t ln = readlink("/proc/self/exe", logo, sizeof logo - 40);
         if (ln > 0) {
             logo[ln] = 0;
@@ -200,6 +209,7 @@ int main(int argc, char **argv)
             strcat(logo, "/assets/raven_logo.rgba");
             (void)raven_logo_load(logo);
         }
+#endif
     }
 
     static struct view_menu vm;

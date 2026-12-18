@@ -7,9 +7,28 @@
 #define TG_SDK 1
 #define TG_INDEX_FORMAT 1
 
+#define TG_FLAT_PREFIX "/vendor/raven_"
+#ifdef RK_N3
+/* Flat vendor name of an executable/library index path (N3 has no writable /vendor dirs):
+ * 'mods/twotoz_analog/bin/analog_view' -> /vendor/raven_mods_twotoz_analog_bin_analog_view. */
+static inline int tg_flat_path(const char *rel, char *out, int cap)
+{
+    int k = 0;
+    for (const char *p = "/vendor/raven_"; *p && k + 1 < cap; p++) out[k++] = *p;
+    for (; *rel && k + 1 < cap; rel++) out[k++] = *rel == '/' ? '_' : *rel;
+    if (k + 1 >= cap) return -1;
+    out[k] = 0;
+    return k;
+}
+#endif
+
 #define TG_PATH_VENDOR_MOUNT "/vendor"
 #define TG_PATH_VENDOR_ROOT "/vendor/raven"
+#ifdef RK_N3
+#define TG_PATH_CURRENT "/data/raven/current"
+#else
 #define TG_PATH_CURRENT "/vendor/raven/current"
+#endif
 #define TG_PATH_BOOT_RC "/vendor/raven/boot.rc"
 #define TG_PATH_CACHE_DIR "/cache/upgrade_test"
 #define TG_PATH_BOOTMODE "/sys/devices/platform/soc/soc:bootmode/bootmode"

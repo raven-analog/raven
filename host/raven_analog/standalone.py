@@ -95,7 +95,35 @@ def gen_header() -> str:
         f"#define TG_INDEX_FORMAT {d['index_format']}",
         "",
     ]
-    L += [f"#define TG_PATH_{_up(k)} {_str(v)}" for k, v in d["paths"].items()]
+    flat_prefix = d.get("flat_prefix", "/vendor/raven_")
+    L += [
+        f"#define TG_FLAT_PREFIX {_str(flat_prefix)}",
+        "#ifdef RK_N3",
+        "/* Flat vendor name of an executable/library index path (N3 has no writable /vendor dirs):",
+        " * 'mods/twotoz_analog/bin/analog_view' -> /vendor/raven_mods_twotoz_analog_bin_analog_view. */",
+        "static inline int tg_flat_path(const char *rel, char *out, int cap)",
+        "{",
+        "    int k = 0;",
+        f"    for (const char *p = {_str(flat_prefix)}; *p && k + 1 < cap; p++) out[k++] = *p;",
+        "    for (; *rel && k + 1 < cap; rel++) out[k++] = *rel == '/' ? '_' : *rel;",
+        "    if (k + 1 >= cap) return -1;",
+        "    out[k] = 0;",
+        "    return k;",
+        "}",
+        "#endif",
+        "",
+    ]
+    for k, v in d["paths"].items():
+        if k == "current" and d["paths"].get("current_n3"):
+            L += ["#ifdef RK_N3",
+                  f"#define TG_PATH_CURRENT {_str(d['paths']['current_n3'])}",
+                  "#else",
+                  f"#define TG_PATH_CURRENT {_str(v)}",
+                  "#endif"]
+            continue
+        if k == "current_n3":
+            continue
+        L.append(f"#define TG_PATH_{_up(k)} {_str(v)}")
     L.append("")
     L += [f"#define TG_FILE_{_up(k)} {_str(v)}" for k, v in d["files"].items()]
     L.append("")
@@ -314,12 +342,13 @@ class Builder:
     version: str
     files: dict[str, tuple[Path, str, str]] = field(default_factory=dict)   # rel -> (local, mode, label)
     log: callable = print
+    extra_cflags: list[str] = field(default_factory=list)
 
     def common(self) -> list[str]:
         return ["-O2", "-g0", "-Wall", "-Wextra", "-Wno-unused-parameter", "-std=gnu11", "-ffunction-sections",
                 "-fdata-sections", "-fstack-protector-strong", "-D_FORTIFY_SOURCE=2",
                 f'-DTG_BUILD_VERSION="{self.version}"', f'-DRAVEN_VERSION="v{self.version}"',
-                "-I", RT / "sdk", "-I", RT / "common"]
+                "-I", RT / "sdk", "-I", RT / "common", *self.extra_cflags]
 
     LD = ["-Wl,--gc-sections", "-Wl,-z,max-page-size=4096", "-Wl,--build-id=none", "-Wl,-z,relro,-z,now"]
 
@@ -516,7 +545,10 @@ def build(out: Path, channel: str | None = None, log=print, *, profile=STANDALON
     shutil.rmtree(work, ignore_errors=True)
     stage = work / "files"
     stage.mkdir(parents=True)
-    b = Builder(tc, stage, version, log=log)
+    # Compile the whole N3 runtime with -DRK_N3: flat /vendor binaries resolve assets through
+    # TG_PATH_CURRENT (/data/raven/current) and the receiver bins use the /data/raven/run IPC.
+    model_cflags = ["-DRK_N3"] if metadata["model"] == "N3" else []
+    b = Builder(tc, stage, version, log=log, extra_cflags=model_cflags)
     common = RT / "common"
     ui = RT / "lib" / "ui"
 
@@ -548,9 +580,6 @@ def build(out: Path, channel: str | None = None, log=print, *, profile=STANDALON
     pre = manifest["build"]["preload"]
     # The N3 receiver bins put their IPC on the writable /data/raven/run root (analog_conf.h);
     # without -DRK_N3 they fall back to /dev/raven-analog, which is a read-only devtmpfs on the N3.
-    # The flasher's N3 RAM-daemon route launches analog_view straight from /data, so this path has
-    # to resolve to the data run root there.
-    model_cflags = ["-DRK_N3"] if metadata["model"] == "N3" else []
     b.compile("lib", preload_path(MOD), _glob(mod_dir, pre["src"]),
               cflags=[*pre.get("cflags", []), *model_cflags, *[x for i in pre.get("include", []) for x in ("-I", mod_dir / i)]],
               libs=["dl", *pre.get("libs", [])])
