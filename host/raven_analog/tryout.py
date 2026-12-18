@@ -62,6 +62,7 @@ SYNC_FILES = {
     "device/rk_analogd.c": "device/rk_analogd.c",
     "device/rk_cvbs_demod.c": "device/rk_cvbs_demod.c",
     "device/rk_cvbs_stream.h": "device/rk_cvbs_stream.h",
+    "device/rk_smart_color.h": "device/rk_smart_color.h",
     "device/rk_sync_probe.h": "device/rk_sync_probe.h",
     "third_party/opendji/sdr/fm_cvbs_demod.h": "device/fm_cvbs_demod.h",
 }
