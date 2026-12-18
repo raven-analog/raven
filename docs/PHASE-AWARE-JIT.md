@@ -41,3 +41,28 @@ UV pairing, write extent, next-refresh deferral, and existing simulations.
 Host simulation (synthetic costs, not target benchmarks): six scenarios spanning PAL/NTSC,
 2/4/8 source rows and ten arrival phases each exercised the causal tier with zero
 modeled guard violations. Predicted scanout p50 6.0 ms; p99 10.75–11.0 ms.
+
+## Issue #90: deadline admission and tearing investigation
+
+The render-side admission rechecks the remaining budget after selection and pinning.
+If the requested tier no longer fits, it can use a cheaper eligible tier in the same
+window. It never upgrades the selected tier, relaxes the guard, or reports late
+writes as timely row coverage. This addresses an avoidable admission deferral,
+not a proven explanation for the 20 MHz hardware symptom.
+
+Compare 10/20 MHz under the same source and motion. The existing per-second
+`view.stats` now includes cumulative JIT session totals; compare deltas over equal
+intervals within a session:
+
+* `jit_admission_misses_total`: no eligible tier fit at the render-side check.
+* `jit_admission_downgrades_total`: a cheaper tier was attempted after selection.
+* `jit_stale_slot_total` / `jit_stale_metadata_total`: the selected source was no
+  longer usable/current before any write.
+* `jit_late_spans_total`: scaling/flush completed after the deadline, so the
+  write was excluded from timely coverage. This is not a physical tear counter.
+
+The counts are separate from the displayed FPS, reset on JIT restart, and do not
+measure missing decoder offers. Correlate with existing source-side gap/repair
+statistics before attributing the symptom to the display scheduler. No change
+to the input stream, display rate, framebuffer count, or security configuration.
+Hardware validation remains required.
