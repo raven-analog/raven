@@ -73,11 +73,22 @@ int main(void) {
         t += 3000u;
     }
     assert(c.latched_rescue == 1);
+    uint64_t switched = c.switched_ms;
+    uint32_t trips = c.trips;
+    assert(rk_bw_ctrl_refresh_cap(&c, 1, t + 50u) == RK_BW_CODE_10M);
+    assert(c.latched_rescue && c.switched_ms == switched && c.trips == trips);
+    assert(rk_bw_ctrl_refresh_cap(&c, 0, t + 100u) == RK_BW_CODE_10M);
+    assert(rk_bw_ctrl_refresh_cap(&c, 1, t + 150u) == RK_BW_CODE_10M);
+    assert(c.latched_rescue && c.switched_ms == switched && c.trips == trips);
     /* Remains latched in 10 MHz Rescue despite strong RF until user changes mode. */
     t += RK_BW_MIN_DWELL_10M_MS + 1000u;
     assert(rk_bw_ctrl_tick(&c, t, 1, -55, 0u, 0u, 0u) == RK_BW_CODE_10M);
     t += RK_BW_RECOVER_GOOD_MS + 1000u;
     assert(rk_bw_ctrl_tick(&c, t, 1, -55, 0u, 0u, 0u) == RK_BW_CODE_10M);
+    /* A deliberate mode change, unlike a retune, clears the latch. */
+    assert(rk_bw_ctrl_set_mode(&c, RK_BW_MODE_10M, 1, t + 100u) == RK_BW_CODE_10M);
+    assert(!c.latched_rescue);
+    assert(rk_bw_ctrl_set_mode(&c, RK_BW_MODE_AUTO, 1, t + 200u) == RK_BW_CODE_20M);
     return 0;
 }
 """,

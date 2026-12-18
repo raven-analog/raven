@@ -2274,7 +2274,7 @@ static int tune_to(u32 mhz)
     if (s2_ensure() != 0) return -1;
     u32 caps = hook_caps();
     g_bw20_cap = (caps & RK_FM_CAP_BW20) != 0u;
-    (void)rk_bw_ctrl_set_mode(&g_bw_ctrl, g_bw_ctrl.mode, g_bw20_cap, now_ms());
+    (void)rk_bw_ctrl_refresh_cap(&g_bw_ctrl, g_bw20_cap, now_ms());
     struct odji_rsp rsp;
     u32 rb = 0, res[2] = { 0, 0 };
     const u32 bw = rk_bw_ctrl_target(&g_bw_ctrl);

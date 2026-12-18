@@ -80,6 +80,27 @@ static inline uint32_t rk_bw_ctrl_set_mode(struct rk_bw_ctrl *c, int mode, int b
     return c->cur_bw;
 }
 
+/* A channel retune refreshes capability, not the user's selected mode. Discard old
+ * RF observations, but retain dwell, trip accounting and the throughput latch. Auto
+ * remains narrow until its recovery criteria are satisfied if it was in Rescue. */
+static inline uint32_t rk_bw_ctrl_refresh_cap(struct rk_bw_ctrl *c, int bw20_cap,
+                                               uint64_t now_ms)
+{
+    c->bw20_cap = bw20_cap ? 1 : 0;
+    c->bad_since_ms = 0u;
+    c->good_since_ms = 0u;
+    c->err_streak = 0u;
+    uint32_t next = RK_BW_CODE_10M;
+    if (c->bw20_cap && c->mode == RK_BW_MODE_20M) next = RK_BW_CODE_20M;
+    else if (c->bw20_cap && c->mode == RK_BW_MODE_AUTO && !c->latched_rescue &&
+             c->cur_bw == RK_BW_CODE_20M) next = RK_BW_CODE_20M;
+    if (next != c->cur_bw) {
+        c->cur_bw = next;
+        c->switched_ms = now_ms;
+    }
+    return c->cur_bw;
+}
+
 /* Advance auto-rescue hysteresis on each ~1 s status interval and return active target BW code. */
 static inline uint32_t rk_bw_ctrl_tick(struct rk_bw_ctrl *c, uint64_t now_ms,
                                        int locked, int dbm,
