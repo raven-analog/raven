@@ -7,19 +7,10 @@
  * cacheable on this core; the DMA writes it behind the cache). */
 static inline void cp_dcache_inv(uintptr_t a, uint32_t n)
 {
-    volatile uint32_t *const dcimvac = (volatile uint32_t *)(uintptr_t)0xe000ef5cu;
     uintptr_t end = a + n;
-    a &= ~(uintptr_t)31u;
     __asm__ volatile("dsb sy" ::: "memory");
-    while (a + 128u <= end) {
-        *dcimvac = (uint32_t)a;
-        *dcimvac = (uint32_t)(a + 32u);
-        *dcimvac = (uint32_t)(a + 64u);
-        *dcimvac = (uint32_t)(a + 96u);
-        a += 128u;
-    }
-    for (; a < end; a += 32u)
-        *dcimvac = (uint32_t)a;
+    for (a &= ~(uintptr_t)31u; a < end; a += 32u)
+        CP_REG(0xe000ef5cu) = (uint32_t)a;    /* DCIMVAC */
     __asm__ volatile("dsb sy\n isb sy" ::: "memory");
 }
 #define RK_CP_SERVE_INV(a, n) cp_dcache_inv((a), (n))

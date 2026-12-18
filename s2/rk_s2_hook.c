@@ -69,30 +69,23 @@ typedef int      (*dev_write_fn)(void *dev, uint32_t off, const void *buf, uint3
  * agent reflashes stock firmware. Give up the CPU for one tick every RK_STREAM_YIELD_MS
  * ticks; 0 disables it. */
 #ifndef RK_STREAM_YIELD_MS
-#if RK_RING_LEN < 0xb4000u
-/* On short-ring profiles (N3: 4 ms vs G3: 6 ms), yield 1 tick every 20 ms (50 Hz) so
- * low-priority stock tasks (wq, logtask, dev_info_db) never starve while raven_sdr runs
- * above noisy background loggers/reporters (ui_rpt @ 0x14, local_cmd @ 0x0e, logtask @ 0x06). */
+/* Yield 1 tick every 20 ms (50 Hz) so low-priority stock tasks (wq, logtask, dev_info_db)
+ * never starve while raven_sdr runs at 0x15 above noisy background loggers/reporters
+ * (ui_rpt @ 0x14, local_cmd @ 0x0e, logtask @ 0x06). Needed on both N3 (4 ms ring) and
+ * G3 20 MHz (3 ms ring, where prio 1 preemptions overflow the ring). */
 #define RK_STREAM_YIELD_MS 20
-#else
-#define RK_STREAM_YIELD_MS 100
-#endif
 #endif
 /* Priority of the hook's tasks. At 0x1a the stream sat above nearly every stock task, so the
  * die ran at 99-100 % CPU and a low-priority stock task holding a read lock on the device
  * database (dev_info_db) could not run to release it. dev_mgr_t's write lock waits 100 s
  * (rw_lock.c line 143), then asserts and the die resets (2026-12-11, three of three stalls).
  * kal_task_create hands this value to FreeRTOS as is (higher = more urgent, idle = 0). At 1
- * every stock task preempts the stream when it has work; the stream still gets the rest.
- * On N3's 4 ms ring, stock tasks at 0x06..0x14 preempt raven_sdr for 7-18 ms (~39 % CPU),
- * overflowing the ring; 0x15 sits just above ui_rpt (0x14) and below ipc_sendbuf (0x18) /
- * ipc_recuperet (0x1a) / KAL manager (0x1f), paired with RK_STREAM_YIELD_MS=20. */
+ * stock tasks at 0x06..0x14 preempt raven_sdr for 7-18 ms (~39 % CPU), overflowing short
+ * rings (N3 4 ms, G3 20 MHz 3 ms); 0x15 sits just above ui_rpt (0x14) and below
+ * ipc_sendbuf (0x18) / ipc_recuperet (0x1a) / KAL manager (0x1f), paired with
+ * RK_STREAM_YIELD_MS=20 (verified >129 s soak on N3; G3 soak verification pending). */
 #ifndef RK_TASK_PRIO
-#if RK_RING_LEN < 0xb4000u
 #define RK_TASK_PRIO 0x15u
-#else
-#define RK_TASK_PRIO 1u
-#endif
 #endif
 #define DSB() __asm__ volatile("dsb sy\n\t" ::: "memory")
 #define DSB_ISB() __asm__ volatile("dsb sy\n\tisb sy\n\t" ::: "memory")
@@ -1286,8 +1279,8 @@ __attribute__((noinline)) static void run_iq_stream_blk(void *dev, uint32_t ant_
 #if RK_STREAM_YIELD_MS
         /* Prefer yielding when caught up to DMA (ready < want below) so a 1-tick
          * yield on the 3 ms 20 MHz ring never starts with a high backlog; force a
-         * bounded yield after a 20 ms grace window so stock tasks never starve. */
-        if (XTASK_GET_TICK() - yield_tick >= RK_STREAM_YIELD_MS + 20u) {
+         * bounded yield after a 10 ms grace window so stock tasks never starve. */
+        if (XTASK_GET_TICK() - yield_tick >= RK_STREAM_YIELD_MS + 10u) {
             VTASK_DELAY(1);
             yield_tick = XTASK_GET_TICK();
         }
@@ -1321,10 +1314,7 @@ __attribute__((noinline)) static void run_iq_stream_blk(void *dev, uint32_t ant_
             uint64_t backlog = wnow - rd_abs;
             if (backlog * sb > g_prof.max_backlog_bytes)
                 g_prof.max_backlog_bytes = (uint32_t)(backlog * sb);
-            /* At 20 MHz (sb=16) the 737 KiB ring holds 3.0 ms; allow up to 7/8 (2.625 ms,
-             * still 375 us ahead of DMA wrap) to absorb USB/IRQ bursts without tearing gaps. */
-            const uint32_t overrun_limit = (sb > 8u) ? (ring_n * 7u / 8u) : (ring_n * 3u / 4u);
-            if (backlog > overrun_limit) {
+            if (backlog > ring_n * 3u / 4u) {
                 /* behind: the ring is being overwritten under us. Resync cleanly to a fresh
                  * point near the write pointer, drop any in-flight CP chunk so it cannot write
                  * into the restarted block, and flag `skipped` on this block's header instead
@@ -1354,7 +1344,7 @@ __attribute__((noinline)) static void run_iq_stream_blk(void *dev, uint32_t ant_
             if (want > until_end) want = until_end;
             if (ready < want) {
 #if RK_STREAM_YIELD_MS
-                if (XTASK_GET_TICK() - yield_tick >= RK_STREAM_YIELD_MS && backlog < 512u) {
+                if (XTASK_GET_TICK() - yield_tick >= RK_STREAM_YIELD_MS) {
                     uint32_t y0 = rk_dwt_cycles();
                     VTASK_DELAY(1);
                     wait_start = rk_dwt_cycles();
