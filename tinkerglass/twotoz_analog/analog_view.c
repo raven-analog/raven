@@ -1200,6 +1200,13 @@ static int run_video0_loop(struct menu_start *start, int lock_fd)
             unsigned height = native_frame && field && native_frame->hdr.mode == MODE_ANALOG
                 ? native_frame->hdr.h : 0u;
             if (beam.state_mu_init) pthread_mutex_lock(&beam.state_mu);
+            /* Observe standard once per actual completed field under the same lock as the worker. */
+            if (use_beam && !aspect.crop && shared_canvas && V0.active) {
+                uint32_t epoch = __atomic_load_n(&shared_canvas->beam.reset, __ATOMIC_ACQUIRE);
+                uint32_t ns = __atomic_load_n(&shared_canvas->beam.field_ns, __ATOMIC_RELAXED);
+                if (rk_beam_std_observe(&beam.std_tracker, epoch, field, height, ns))
+                    beam.std_changed_pending = 1;
+            }
             if (beam.front && (!height || height != beam_height))
                 v0_beam_disarm(&beam, &shared_canvas->beam, 1, 0);
             beam_height = height;

@@ -250,6 +250,18 @@ int main(void) {
         (void)rk_beam_std_update(&st, 240u, 16683333u);
     assert(st.active_h == 240u);
 
+    /* Duplicate wakeups must not count as distinct camera field observations. */
+    rk_beam_std_init(&st);
+    for (unsigned i = 0; i < 50u; ++i)
+        assert(!rk_beam_std_observe(&st, 1u, 42u, 288u, 20000000u));
+    assert(st.active_h == 240u && st.cand_count == 1u);
+    for (unsigned i = 43u; i < 49u; ++i)
+        assert(!rk_beam_std_observe(&st, 1u, i, 288u, 20000000u));
+    assert(rk_beam_std_observe(&st, 1u, 49u, 288u, 20000000u));
+    assert(st.active_h == 288u);
+    assert(!rk_beam_std_observe(&st, 2u, 49u, 240u, 16683333u));
+    assert(st.cand_count == 1u && st.active_h == 288u);
+
     /* 2. Target-relative initial window rejects 4.3ms lead, accepts near aim, and predicts target phase */
     int32_t wmin = 0, wmax = 0;
     rk_beam_init_window_bounds(RK_BEAM_AIM_LEAD_US, 1, &wmin, &wmax);
@@ -303,6 +315,16 @@ int main(void) {
     assert(v0_establish_session_timing() < 0);
     assert(V0.timing_owner == 0);
 
+    /* A write can change the panel even when timing readback then fails. */
+    reset_mock_panel("38460");
+    V0.disp = (void *)0x1234;
+    v0_init_panel_timing_state();
+    g_fail_timing_get = 1;
+    assert(v0_establish_session_timing() < 0);
+    assert(g_timing_set_calls > 0);
+    assert(g_mode_set_restore_calls == 1 && g_panel_mode == V0_MODE_PANEL);
+    assert(V0.timing_owner == 0 && g_output_state == 1);
+
     /* 5. N3 profile (29024) succeeds cleanly with timing_required == 0 */
     reset_mock_panel("29024");
     V0.disp = (void *)0x1234;
@@ -344,3 +366,15 @@ def test_session_timing_invariants():
     assert "int is_reset = (reset != beam->reset);" in vb
     # analog_view passes panel_sync flag before v0_open_plane
     assert av.index("V0.timing_allow_sync = allow_panel_sync;") < av.index("v0_open_plane(")
+
+
+def test_session_timing_review_regressions():
+    vp = (MOD / "video0_plane.h").read_text(encoding="utf-8")
+    vb = (MOD / "video0_beam.h").read_text(encoding="utf-8")
+    av = (MOD / "analog_view.c").read_text(encoding="utf-8")
+    establish = vp[vp.index("static int v0_establish_session_timing"):vp.index("static v0_buf_t *v0_borrow_free_buf")]
+    assert establish.index("V0.timing_modified = 1;") < establish.index("v0_apply_timing_words(")
+    assert "rk_beam_std_observe(&beam.std_tracker, epoch, field, height, ns)" in av
+    assert "rk_beam_std_update(&beam->std_tracker, height, field_ns)" not in vb
+    assert "V0.session_h = sample.cur_h;" in vb
+    assert "v0_beam_session_h" not in vb

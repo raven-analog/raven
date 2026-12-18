@@ -215,6 +215,7 @@ struct v0_beam_state {
     struct rk_beam_clock clock;
     struct rk_beam_pacer pacer;
     struct rk_beam_std_tracker std_tracker;
+    int std_changed_pending;
     v0_buf_t *front;
     v0_buf_t *stage;
     uint64_t arming_started_us, arming_push_us, last_progress, target, last_cmd_us;
@@ -384,8 +385,6 @@ static void v0_beam_release_stage(struct v0_beam_state *beam)
     }
 }
 
-static uint32_t v0_beam_session_h, v0_beam_session_v;
-
 static void v0_beam_start_mode(struct v0_beam_state *beam, int allow_panel_sync, int mode)
 {
     *beam = (struct v0_beam_state){ .clock_fd = -1, .cmd_fd = -1, .pipe_wr = -1,
@@ -396,11 +395,8 @@ static void v0_beam_start_mode(struct v0_beam_state *beam, int allow_panel_sync,
     rk_beam_pacer_init(&beam->pacer);
     rk_beam_pacer_set_init_window(&beam->pacer, RK_BEAM_INIT_WINDOW_FIELDS);
     rk_beam_std_init(&beam->std_tracker);
-    if (!V0.timing_modified) {
-        v0_beam_session_h = 0u;
-        v0_beam_session_v = 0u;
-    }
-    if (v0_beam_session_h && v0_beam_session_v && (uint64_t)v0_beam_session_h * v0_beam_session_v >= 4350000ull) {
+    if (V0.timing_modified && V0.session_h && V0.session_v &&
+        (uint64_t)V0.session_h * V0.session_v >= 4350000ull) {
         beam->std_tracker.active_h = 288u;
         beam->std_tracker.confirmed = 1u;
     }
@@ -546,6 +542,8 @@ static int v0_beam_send_panel_cmd(struct v0_beam_state *beam, struct rk_beam_rin
         .v = v,
         .target_at_us = target_at_us,
     };
+    /* A queued command may partially alter timing before failing verification. */
+    V0.timing_modified = 1;
     if (beam->clock_thread_up) {
         pthread_mutex_lock(&beam->mu);
         beam->pll_trim_req = beam->pacer.pll_locked ? beam->pacer.pll_trim_ppm : 0.0;
@@ -555,9 +553,7 @@ static int v0_beam_send_panel_cmd(struct v0_beam_state *beam, struct rk_beam_rin
         beam->cmd_gen--;
         return 0;
     }
-    V0.timing_modified = 1;
-    v0_beam_session_h = h;
-    v0_beam_session_v = v;
+    /* Requested timing stays in set_h/set_v until verified in the acknowledgement. */
     beam->pending_op = op;
     beam->set_h = h;
     beam->set_v = v;
@@ -746,22 +742,20 @@ static void v0_beam_update(struct v0_beam_state *beam, struct rk_beam_ring *ring
     uint64_t now = v0_now_us();
     uint32_t field_ns = __atomic_load_n(&ring->field_ns, __ATOMIC_RELAXED);
     uint32_t reset = __atomic_load_n(&ring->reset, __ATOMIC_ACQUIRE);
-    int std_changed = rk_beam_std_update(&beam->std_tracker, height, field_ns);
+    int std_changed = beam->std_changed_pending && beam->std_tracker.epoch == reset;
+    beam->std_changed_pending = 0;
+    rk_beam_std_epoch(&beam->std_tracker, reset);
     unsigned eff_height = beam->std_tracker.active_h ? beam->std_tracker.active_h : 240u;
     int is_reset = (reset != beam->reset);
     if (is_reset || std_changed) {
         beam->reset = reset;
-        if (is_reset) {
-            beam->std_tracker.cand_h = 0u;
-            beam->std_tracker.cand_count = 0u;
-        }
         beam->syncing_since = now;
         v0_beam_release_front(beam);
         rk_beam_pacer_reset_signal(&beam->pacer);
         if (beam->mode == 1) beam->pacer.phase_aligned = 1u;
         beam->height = eff_height;
         beam->aborted_field = 0;
-        beam->last_row0_ready_us = 0u;
+        if (is_reset) beam->last_row0_ready_us = 0u;
     }
     /* A command write only queues a request. Require a successful result,
      * matching timing readback and stable sync before arming the front buffer. */
@@ -782,6 +776,8 @@ static void v0_beam_update(struct v0_beam_state *beam, struct rk_beam_ring *ring
             v0_beam_disarm(beam, ring, 1, 1);
             return;
         }
+        V0.session_h = sample.cur_h;
+        V0.session_v = sample.cur_v;
         if (beam->pending_op == V0_BEAM_CMD_PHASE && beam->pacer.need_phase_sync)
             rk_beam_pacer_mark_synced(&beam->pacer);
         beam->pending_op = V0_BEAM_CMD_NONE;

@@ -459,14 +459,15 @@ static int v0_establish_session_timing(void)
     if (V0.timing_required && !V0.timing_ready)
         return v0_fail("establish analog 59.94 Hz panel timing", ENODEV);
     if (!V0.timing_ready) return 0;
+    /* A timing write may succeed even if its verification fails. Assume restore is
+     * required before the first attempted change, not only after readback succeeds. */
+    V0.timing_modified = 1;
     if (v0_apply_timing_words(RK_BEAM_NTSC_H_NOM, RK_BEAM_NTSC_V_NOM) != 0) {
-        if (V0.timing_required) {
-            v0_restore_panel_mode();
+        v0_restore_panel_mode();
+        if (V0.timing_required)
             return v0_fail("set nominal 59.94 Hz panel timing", EIO);
-        }
         return 0;
     }
-    V0.timing_modified = 1;
     V0.timing_owner = 1;
     V0.session_h = RK_BEAM_NTSC_H_NOM;
     V0.session_v = RK_BEAM_NTSC_V_NOM;

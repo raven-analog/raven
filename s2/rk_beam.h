@@ -491,6 +491,8 @@ struct rk_beam_std_tracker {
     unsigned cand_h;
     unsigned cand_count;
     uint8_t  confirmed;  /* 1 once any locked standard has been confirmed in this session */
+    uint32_t last_field_seq;
+    uint32_t epoch;
 };
 
 static inline void rk_beam_std_init(struct rk_beam_std_tracker *s)
@@ -533,6 +535,31 @@ static inline int rk_beam_std_update(struct rk_beam_std_tracker *s, unsigned obs
     s->cand_count = 0u;
     s->confirmed = 1u;
     return 1;
+}
+
+/* Count only actual completed camera field observations, never worker iterations.
+ * Reset the tentative evidence on discontinuity while preserving the confirmed mode. */
+static inline void rk_beam_std_epoch(struct rk_beam_std_tracker *s, uint32_t epoch)
+{
+    if (s->epoch == epoch) return;
+    s->epoch = epoch;
+    s->last_field_seq = 0u;
+    s->cand_h = 0u;
+    s->cand_count = 0u;
+}
+
+static inline int rk_beam_std_observe(struct rk_beam_std_tracker *s, uint32_t epoch,
+                                      uint32_t seq, unsigned height, uint32_t field_ns)
+{
+    rk_beam_std_epoch(s, epoch);
+    if (!seq || !height || !field_ns) {
+        s->cand_h = 0u;
+        s->cand_count = 0u;
+        return 0;
+    }
+    if (seq == s->last_field_seq) return 0;
+    s->last_field_seq = seq;
+    return rk_beam_std_update(s, height, field_ns);
 }
 
 static inline void rk_beam_init_window_bounds(int32_t aim_us, int pll_locked,
