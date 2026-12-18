@@ -993,9 +993,10 @@ static int run_video0_loop(struct menu_start *start, int lock_fd)
     unsigned beam_height = 0u;
     uint32_t beam_shown = 0u;
     struct v0_aspect aspect = {0};
-    /* No legacy IPC/config override: preserve stock timing and just observe scanout. */
-    const int use_beam = RK_LAT_JIT;
-    v0_double_buffer = 0;
+    rk_conf_t saved;
+    (void)rk_conf_load(&saved);
+    int use_beam = rk_latency_normalize(saved.low_latency);
+    v0_double_buffer = (use_beam == RK_LAT_DOUBLE);
     int threads_fd = open(RK_ANALOG_IPC "/scale_threads", O_RDONLY | O_CLOEXEC);
     char threads_setting = '2';
     if (threads_fd >= 0) {
@@ -1065,6 +1066,20 @@ static int run_video0_loop(struct menu_start *start, int lock_fd)
             fprintf(stderr, "menu: exit to digital\n");
             break;
         }
+        if (use_beam != vm.m.beam) {
+            /* Stop and join before the front can return to the whole-frame pool. */
+            stop_jit_mode(&jit);
+            use_beam = rk_latency_normalize(vm.m.beam);
+            v0_double_buffer = (use_beam == RK_LAT_DOUBLE);
+            beam_height = 0u;
+            fps = (struct fps_counter){0};
+            vm.m.beam_state = RAVEN_SYNCING;
+            vm.dirty = 1;
+            if (use_beam == RK_LAT_JIT && V0.active && shared_canvas) {
+                aspect = (struct v0_aspect){0};
+                start_jit_mode(&jit);
+            }
+        }
         if (housekeep_due || ((beam.worker_up || !beam.target) && vm.dirty)) {
             if (use_beam == 3) {
                 int got_mu = !jit.state_mu_init || pthread_mutex_trylock(&jit.state_mu) == 0;
@@ -1072,11 +1087,7 @@ static int run_video0_loop(struct menu_start *start, int lock_fd)
                     /* The worker may have finished a band since loop_us, before we got state_mu. */
                     uint64_t snapshot_us = v0_now_us();
                     int active_now = v0_jit_recent(&jit, snapshot_us);
-                    int is_fallback = !shared_canvas || jit.fallback_whole ||
-                                      !jit.g3_qualified || (V0.active && jit.clock_fd < 0);
-                    int state = aspect.crop ? RAVEN_CROPPED :
-                        is_fallback ? RAVEN_FALLBACK :
-                        active_now ? RAVEN_ACTIVE : RAVEN_SYNCING;
+                    int state = active_now ? RAVEN_ACTIVE : RAVEN_SYNCING;
                     if (vm.m.beam_state != state) { vm.m.beam_state = state; vm.dirty = 1; }
                     if (shared_canvas) {
                         v0_jit_publish_age_stats(&jit, &shared_canvas->jit, snapshot_us);
@@ -1087,13 +1098,10 @@ static int run_video0_loop(struct menu_start *start, int lock_fd)
                             snprintf(vm.diag.beam_info, sizeof vm.diag.beam_info,
                                      "jit %.1f/%.1fms b%u c%u", (double)p50 * 1e-3,
                                      (double)p99 * 1e-3, bilin, jit.causal_spans);
-                        else if (is_fallback)
-                            snprintf(vm.diag.beam_info, sizeof vm.diag.beam_info,
-                                     "jit fb g3:%d j:%u", jit.g3_qualified, jit.jitter_ema_us);
                         else
                             snprintf(vm.diag.beam_info, sizeof vm.diag.beam_info,
                                      "jit wait p:%u", jit.clock.period_us);
-                        vm.diag.beam_ok = (state != RAVEN_FALLBACK);
+                        vm.diag.beam_ok = jit.g3_qualified && jit.clock_fd >= 0;
                     }
                     if (jit.state_mu_init) pthread_mutex_unlock(&jit.state_mu);
                 }
@@ -1189,6 +1197,9 @@ static int run_video0_loop(struct menu_start *start, int lock_fd)
             unsigned h = native_frame->hdr.mode == MODE_ANALOG && canvas_sequence()
                 ? native_frame->hdr.h : 0;
             unsigned was_cropped = aspect.crop;
+            /* Automatic zoom needs a whole-field read. Keep the uncropped
+             * 4:3 view in JIT Auto so letterbox detection cannot switch paths. */
+            if (use_beam == RK_LAT_JIT && !mode) mode = 1;
             v0_aspect_update(&aspect, mode, native_frame->hdr.freq_mhz, h, native_frame->pixels.y);
             v0_width = aspect.width;
             v0_pq_level = rk_canvas_pq_level(native_frame->hdr.reserved[RK_CANVAS_PQ]);
@@ -1258,13 +1269,13 @@ static int run_video0_loop(struct menu_start *start, int lock_fd)
                 beam_height = height;
                 if (jit.worker_up)
                     __atomic_store_n(&jit.worker_height, height, __ATOMIC_RELEASE);
-                else if (!aspect.crop && V0.active && shared_canvas && height && !jit.fallback_whole)
+                else if (!aspect.crop && V0.active && shared_canvas && height)
                     v0_jit_update(&jit, &shared_canvas->jit, &shared_canvas->beam, height);
                 /* The submitted front owns VIDEO0 during arming as well as active scanout. */
                 fps.output += v0_jit_take_output(&jit);
                 worker_owns_field = (jit.front != NULL);
                 if (!worker_owns_field && jit.seed && rk_jit_clock_is_stock_100hz(&jit.clock) &&
-                    jit.g3_qualified && !jit.fallback_whole) {
+                    jit.g3_qualified && height) {
                     seed_ret_before = v0_returned_count();
                     beam_target = &seeded_front;
                 }
@@ -1392,6 +1403,11 @@ static int run_video0_loop(struct menu_start *start, int lock_fd)
                 if (use_beam == 3) {
                     if (jit.state_mu_init) pthread_mutex_lock(&jit.state_mu);
                     uint64_t pushed_us = v0_now_us();
+                    /* A previous JIT session may have left metadata in the shared
+                     * ring. Start from the submitted image and accept new bands only. */
+                    for (unsigned i = 0; i < RK_JIT_MAX_BANDS; ++i)
+                        jit.rendered_gen[i] = __atomic_load_n(&shared_canvas->jit.bands[i].gen,
+                                                             __ATOMIC_ACQUIRE);
                     jit.front = seeded_front;
                     jit.active = 0;
                     jit.arming_started_us = pushed_us;

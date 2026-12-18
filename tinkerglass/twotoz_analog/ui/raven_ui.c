@@ -335,7 +335,7 @@ void raven_draw_menu(tg_ui *ui, const raven_model *m, int sel)
     hint(ui, MENU_X, y + 24, MENU_W, "OK select   ‹ › change   BACK close");
 }
 
-#define RX_H (132 + (RAVEN_RX_COUNT + 1) * ROW_H + 24 + 80)
+#define RX_H (132 + RAVEN_RX_COUNT * ROW_H + 24 + 80)
 #define DIAG_H (132 + 11 * 64 + 24 + 80)
 
 void raven_receiver_rows(int *top, int *bottom)
@@ -361,11 +361,15 @@ void raven_draw_receiver(tg_ui *ui, const raven_model *m, int sel)
     row(ui, MENU_X, y, MENU_W, ROW_H, "RF Bandwidth",
         m->rf_bw == 1 ? "20 MHz" : m->rf_bw == 2 ? "Auto Rescue" : "10 MHz Rescue",
         ROW_CHOICE, sel == RAVEN_RX_RF_BW, RV_TEXT); y += ROW_H;
-    const char *lat_val = m->beam_state == RAVEN_ACTIVE ? "JIT 100Hz · Active"
-         : m->beam_state == RAVEN_FALLBACK ? "JIT 100Hz · Fallb"
-         : m->beam_state == RAVEN_CROPPED ? "JIT 100Hz · Crop" : "JIT 100Hz · Wait";
+    const char *lat_val = m->beam == 0 ? "Double Buffer" :
+        m->beam_state == RAVEN_ACTIVE ? "JIT 100Hz · Active" : "JIT 100Hz · Wait";
     row(ui, MENU_X, y, MENU_W, ROW_H, "Display", lat_val,
-        ROW_PLAIN, 0, RV_MUTED); y += ROW_H;
+#ifdef RK_N3
+        ROW_PLAIN, 0, RV_MUTED);
+#else
+        ROW_CHOICE, sel == RAVEN_RX_DISPLAY, RV_TEXT);
+#endif
+    y += ROW_H;
     row(ui, MENU_X, y, MENU_W, ROW_H, "Aspect ratio",
         m->aspect == 1 ? "4:3" : m->aspect == 2 ? "16:9" : "Auto",
         ROW_CHOICE, sel == RAVEN_RX_ASPECT, RV_TEXT); y += ROW_H;

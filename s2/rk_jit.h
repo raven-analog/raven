@@ -7,8 +7,8 @@
  * - Uses bounded per-band latest-generation metadata (no strict FIFO dependency).
  * - Schedules per-span writes only into verified safe scanout windows ahead of
  *   hardware prefetch and after previous-refresh DMA completion.
- * - Falls back per-span to bilinear scaling when deadlines tighten, or to coherent
- *   whole-field stock-100Hz presentation if stock scanout stability is lost.
+ * - Retains JIT ownership during clock uncertainty and resumes on a safe edge.
+ *   Double Buffer is selected explicitly in the Receiver menu.
  */
 #ifndef RK_JIT_H
 #define RK_JIT_H
@@ -37,7 +37,6 @@
 
 #define RK_JIT_SAD_MOTION_THRESH    192u   /* 16x mean luma SAD (~12 counts/px) indicating motion */
 #define RK_JIT_COHERENCE_DEFER_US   1200u  /* strictly bounded local motion deferral cap */
-#define RK_JIT_CLOCK_LOST_US        100000u /* elapsed time, independent of producer wake rate */
 
 #define RK_JIT_AGE_BINS             64u
 #define RK_JIT_AGE_BIN_US           250u   /* 0..16 ms in 250 us bins */

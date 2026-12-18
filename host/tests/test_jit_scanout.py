@@ -293,12 +293,12 @@ int main(void) {
     struct v0_jit_state jit;
     test_build_id = "29024";
     v0_jit_start(&jit, &shared.jit);
-    assert(!jit.g3_qualified && jit.fallback_whole && shared.jit.enabled == 0u);
+    assert(!jit.g3_qualified && shared.jit.enabled == 0u);
     v0_jit_stop(&jit, &shared.jit);
 
     test_build_id = "38460";
     v0_jit_start(&jit, &shared.jit);
-    assert(jit.g3_qualified && shared.jit.enabled == 1u && !jit.fallback_whole);
+    assert(jit.g3_qualified && shared.jit.enabled == 1u);
     v0_jit_stop(&jit, &shared.jit);
 
     /* 3. Deadline-aware bilinear fallback produces accurate span pixels when bicubic slack is tight */
@@ -395,7 +395,7 @@ int main(void) {
     assert(v0_jit_take_output(&jit) == 1u && !v0_jit_take_output(&jit));
     v0_jit_stop(&jit, &shared.jit);
 
-    /* 5. Excessive jitter triggers coherent stock-100Hz whole-field fallback without crashing */
+    /* 5. Jitter and late writes retain the selected JIT front until a fresh safe edge. */
     test_build_id = "38460";
     v0_jit_start(&jit, &shared.jit);
     jit.clock = clk;
@@ -405,14 +405,25 @@ int main(void) {
         jit.clock.edge_us = v0_now_us();
         v0_jit_update(&jit, &shared.jit, &shared.beam, 240u);
     }
-    assert(!jit.fallback_whole && jit.front == &front_buf);
-    jit.unsafe_since_us = v0_now_us() - RK_JIT_CLOCK_LOST_US;
+    assert(jit.front == &front_buf && shared.jit.enabled && !shared.jit.fallback_frames);
+    jit.active = 1;
+    jit.frames = shared.frames;
+    jit.jitter_ema_us = RK_JIT_JITTER_BASE_US;
+    jit.resume_after_us = v0_now_us();
+    jit.clock.edge_us = jit.resume_after_us - 1u;
+    unsigned shown_before = shared.jit.shown_spans;
     v0_jit_update(&jit, &shared.jit, &shared.beam, 240u);
-    assert(jit.fallback_whole == 1 && jit.front == NULL && shared.jit.fallback_frames >= 1u);
+    assert(shared.jit.shown_spans == shown_before && jit.front == &front_buf);
+    jit.resume_after_us = v0_now_us() - 4000u;
+    jit.clock.edge_us = v0_now_us() - 3000u;
+    v0_jit_update(&jit, &shared.jit, &shared.beam, 240u);
+    assert(shared.jit.shown_spans == shown_before + 1u && jit.front == &front_buf);
+    assert(!jit.resume_after_us && shared.jit.enabled);
     v0_jit_stop(&jit, &shared.jit);
+    assert(!shared.jit.enabled && !jit.front);
 
     v0_jit_start(&jit, &shared.jit);
-    jit.cost_failed = 1;
+    jit.resume_after_us = v0_now_us();
 #ifndef _WIN32
     int fds[2];
     assert(pipe(fds) == 0 && fcntl(fds[0], F_SETFL, O_NONBLOCK) == 0);
@@ -421,7 +432,7 @@ int main(void) {
     assert(write(fds[1], &clock_sample, sizeof clock_sample) == sizeof clock_sample);
 #endif
     v0_jit_update(&jit, &shared.jit, &shared.beam, 240u);
-    assert(jit.fallback_whole && !shared.jit.enabled);
+    assert(shared.jit.enabled && !shared.jit.fallback_frames);
 #ifndef _WIN32
     assert(read(fds[0], &clock_sample, sizeof clock_sample) < 0 && errno == EAGAIN);
     close(fds[1]);
@@ -576,14 +587,14 @@ def test_jit_invariants_and_isolation():
     assert "V0H.output_ctrl" not in v0_jit
     assert "rk_pll_trim_set" not in v0_jit
     assert "rk_pll_trim_open" not in v0_jit
-    # JIT is the only selectable mode; no legacy override.
-    assert "c->low_latency = RK_LAT_JIT;" in conf
+    # Manual JIT/Double Buffer only, no legacy override.
+    assert "c->low_latency = rk_latency_normalize(RK_LAT_JIT);" in conf
     assert "c->low_latency = rk_latency_normalize(ll);" in conf
     assert "JIT 100Hz" in ui_c
-    assert '"Double buffer"' not in ui_c
+    assert '"Double Buffer"' in ui_c and "sel == RAVEN_RX_DISPLAY" in ui_c
     assert '"/beam_racing"' not in view_c
-    assert "const int use_beam = RK_LAT_JIT;" in view_c
-    assert "v0_double_buffer = 0;" in view_c
+    assert "use_beam = rk_latency_normalize(vm.m.beam);" in view_c
+    assert "v0_double_buffer = (use_beam == RK_LAT_DOUBLE);" in view_c
     assert "start_jit_mode" in view_c and "v0_jit_worker_start" in view_c
 
 
@@ -612,4 +623,5 @@ def test_jit_deadline_cost_is_not_ema_only():
     assert "now, cubic_bound, bilin_bound," in jit
     assert "deadline_us - t0 < bound_us" in jit
     assert "if (rendered < 0)" in jit
-    assert "if (t1 > deadline_us) jit->cost_failed = 1;" in jit
+    assert "if (t1 > deadline_us) jit->resume_after_us = t1;" in jit
+    assert "fallback_whole" not in jit

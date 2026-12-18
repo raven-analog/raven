@@ -289,7 +289,24 @@ session.
   reported to E3T. Measure whether the RTOS scheduler lets both tasks keep up.
   The USB task still uses a tick wait when it has no READY buffer.
 
-### Experimental camera-synchronized beam racing and panel timing
+### Manual display mode (Goggles 3, build 38460)
+
+In **Receiver > Display**, use left, right or OK to switch between **JIT 100Hz**
+(default) and **Double Buffer**. Verify that changing modes preserves the RF
+bandwidth and tune. Restart analog and check that the choice persists. Repeat
+with PAL and NTSC on 10 MHz, 20 MHz and Auto Rescue. N3 uses Double Buffer.
+
+JIT retains the front during timing uncertainty. A late write requires a fresh
+clock edge before more writes. Check that the image resumes without selecting
+Double Buffer. During acquisition and signal loss the viewer can still present
+the receiver preview. Aspect Auto keeps the uncropped 4:3 image in JIT.
+Double Buffer allows automatic letterbox zoom and at most two outstanding
+VIDEO0 buffers. The second FPS number counts on-time panel coverage in JIT
+and accepted full fields in Double Buffer.
+
+### Historical camera-synchronized beam racing and panel timing
+
+The following procedure applies only to builds that expose Beam Racing.
 
 Enable **Receiver → Low latency (beta)**; the choice is saved as `low_latency=` in
 `analog.conf` and applies at the next start too. `/dev/raven-analog/beam_racing`

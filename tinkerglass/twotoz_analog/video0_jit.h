@@ -4,8 +4,8 @@
  *
  * Strictly separate from synchronized Beam Racing and media0_pll genlock:
  * - Observes stock VSync edges read-only (never calls timing_set, output_ctrl(0), or pll_trim).
- * - Requires G3 (build 38460) stock ~100 Hz timing; falls back coherently to whole-field on
- *   unqualified profiles (e.g. N3) or excessive scanout jitter.
+ * - Requires G3 (build 38460) stock ~100 Hz timing. Excessive jitter pauses writes
+ *   without surrendering the front. N3 uses Double Buffer.
  * - Schedules latest-generation bands (2/4/8 source rows) into verified safe scanout windows.
  */
 #ifndef RK_VIDEO0_JIT_H
@@ -42,8 +42,7 @@ struct v0_jit_state {
 
     struct rk_beam_clock clock;
     uint32_t jitter_ema_us;
-    uint64_t unsafe_since_us;
-    int fallback_whole;
+    uint64_t resume_after_us; /* demand a newer observed edge after a late write */
     int g3_qualified;
     int active;
 
@@ -66,7 +65,6 @@ struct v0_jit_state {
     uint32_t bilin_peak_us;
     uint32_t causal_peak_us;
     uint32_t causal_spans;
-    int cost_failed;
     uint32_t output_rows; /* committed panel luma rows, drained under state_mu */
     uint32_t next_wait_us;
     uint64_t age_report_us;
@@ -211,12 +209,7 @@ static void v0_jit_start(struct v0_jit_state *jit, struct rk_jit_ring *ring)
         __atomic_store_n(&ring->enabled, jit->g3_qualified ? 1u : 0u, __ATOMIC_RELEASE);
     }
 
-    if (!jit->g3_qualified) {
-        /* N3 stock timing is not assumed to match G3 100 Hz; hold coherent whole-field fallback. */
-        jit->fallback_whole = 1;
-        return;
-    }
-
+    if (!jit->g3_qualified) return;
     if (!V0.disp || !V0H.wait_sync || !V0H.timing_get) return;
     int fds[2] = {-1, -1};
     if (pipe(fds) < 0) return;
@@ -330,6 +323,10 @@ static int v0_jit_render_band(struct v0_jit_state *jit, struct rk_jit_ring *ring
 
     uint64_t t1 = v0_now_us();
     uint32_t dur = (t1 > t0) ? (uint32_t)(t1 - t0) : 1u;
+    /* A scheduling interruption longer than the write window cannot be
+     * admitted as a permanent scaler cost: it would prevent all retries. */
+    if (t1 > deadline_us && dur > jit->clock.period_us / 2u)
+        dur = bound_us - RK_JIT_FLUSH_GUARD_DEF_US;
     if (quality == RK_JIT_CAUSAL) {
         if (dur > jit->causal_peak_us) jit->causal_peak_us = dur;
         jit->causal_spans++;
@@ -357,9 +354,7 @@ static int v0_jit_render_band(struct v0_jit_state *jit, struct rk_jit_ring *ring
     __atomic_add_fetch(&ring->shown_spans, 1u, __ATOMIC_RELAXED);
     jit->completed_us = t1;
     if (t1 <= deadline_us) jit->output_rows += bot_y - top_y;
-    /* Cannot undo an already-completed overrun. Stop active writes for this JIT
-     * session rather than continue on an unqualified cost assumption. */
-    if (t1 > deadline_us) jit->cost_failed = 1;
+    if (t1 > deadline_us) jit->resume_after_us = t1;
     return 1;
 }
 
@@ -405,22 +400,14 @@ static void v0_jit_update(struct v0_jit_state *jit, struct rk_jit_ring *ring,
             __atomic_store_n(&ring->jitter_ema_us, jit->jitter_ema_us, __ATOMIC_RELAXED);
         }
         if (n == 0) {
-            jit->fallback_whole = 1;
-            v0_jit_release_front(jit);
+            jit->clock.edge_us = 0;
+            jit->seed = 0;
             close(jit->clock_fd);
             jit->clock_fd = -1;
             return;
         }
     }
 
-    /* Always drain the nonblocking clock pipe first. Otherwise a readable
-     * pipe spins the FIFO worker and starves whole-field presentation. */
-    if (jit->cost_failed) {
-        __atomic_store_n(&ring->enabled, 0u, __ATOMIC_RELEASE);
-        jit->fallback_whole = 1;
-        if (jit->front) v0_jit_release_front(jit);
-        return;
-    }
     if (height != 240u && height != 288u) {
         if (jit->front) v0_jit_release_front(jit);
         return;
@@ -435,19 +422,13 @@ static void v0_jit_update(struct v0_jit_state *jit, struct rk_jit_ring *ring,
                    jit->jitter_ema_us <= RK_JIT_JITTER_MAX_US &&
                    jit->clock.edge_us && now >= jit->clock.edge_us &&
                    now - jit->clock.edge_us <= 4u * jit->clock.period_us;
-    if (!clock_ok) {
-        /* Thousands of band notifications can arrive in a second. Count
-         * elapsed loss of clock, never wakeups. No writes during uncertainty. */
-        if (!jit->unsafe_since_us) jit->unsafe_since_us = now;
-        if (!jit->fallback_whole && now - jit->unsafe_since_us >= RK_JIT_CLOCK_LOST_US) {
-            jit->fallback_whole = 1;
-            v0_jit_release_front(jit);
-            __atomic_add_fetch(&ring->fallback_frames, 1u, __ATOMIC_RELAXED);
-        }
+    /* The selected renderer owns the front until a user switch or a
+     * source reset. Do not write during clock loss or on a stale edge. */
+    if (!clock_ok || jit->clock.edge_us <= jit->resume_after_us) {
+        jit->seed = 0;
         return;
     }
-    jit->unsafe_since_us = 0u;
-    jit->fallback_whole = 0;
+    jit->resume_after_us = 0;
 
     if (!jit->front) {
         jit->seed = 1;
@@ -509,11 +490,8 @@ static void v0_jit_update(struct v0_jit_state *jit, struct rk_jit_ring *ring,
         if (skipped) __atomic_add_fetch(&ring->coalesced_spans, skipped, __ATOMIC_RELAXED);
         jit->rendered_gen[idx] = b->gen; /* successful write or stale/reused slot */
         rk_jit_pending_clear(pending, (unsigned)idx);
-        if (jit->cost_failed) {
-            __atomic_store_n(&ring->enabled, 0u, __ATOMIC_RELEASE);
-            jit->fallback_whole = 1;
-            v0_jit_release_front(jit);
-            __atomic_add_fetch(&ring->fallback_frames, 1u, __ATOMIC_RELAXED);
+        if (jit->resume_after_us) {
+            __atomic_add_fetch(&ring->deferred_spans, 1u, __ATOMIC_RELAXED);
             jit->next_wait_us = 2000u;
             break;
         }

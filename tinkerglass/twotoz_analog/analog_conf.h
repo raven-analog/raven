@@ -86,22 +86,27 @@ typedef struct {
     int topbar;     /* OSD Mode: 0 off, 1 auto (default), 2 classic, 3 rapid */
     int picture;    /* docs/PICTURE-PLAN.md: 0 auto (default), 1 sharp, 2 rescue */
     int rf_bw;      /* 0: 10 MHz Rescue (default), 1: 20 MHz, 2: Auto (20 MHz w/ 10 MHz Rescue) */
-    int low_latency; /* legacy persisted field; normalized to 3 (stock JIT) */
+    int low_latency; /* 0 Double Buffer, 3 stock 100 Hz JIT */
 } rk_conf_t;
 
 enum { RK_LAT_DOUBLE = 0, RK_LAT_GENLOCK = 1, RK_LAT_BEAM = 2, RK_LAT_JIT = 3 };
 
-/* Migrate older persisted modes; stock 100 Hz JIT is the only selection. */
+/* Only G3 has a qualified JIT scan clock. Old Beam/Genlock settings
+ * migrate to JIT while an explicit Double Buffer selection survives. */
 static inline int rk_latency_normalize(int mode)
 {
+#ifdef RK_N3
     (void)mode;
-    return RK_LAT_JIT;
+    return RK_LAT_DOUBLE;
+#else
+    return mode == RK_LAT_DOUBLE ? RK_LAT_DOUBLE : RK_LAT_JIT;
+#endif
 }
 
 static inline int rk_latency_next(int mode, int dir)
 {
-    (void)mode; (void)dir;
-    return RK_LAT_JIT;
+    (void)dir;
+    return rk_latency_normalize(mode == RK_LAT_JIT ? RK_LAT_DOUBLE : RK_LAT_JIT);
 }
 
 static inline const char *rk_rf_bw_name(int rf_bw)
@@ -292,7 +297,7 @@ static inline void rk_conf_parse(rk_conf_t *c, const char *text)
     c->topbar = 1;
     c->picture = 0;
     c->rf_bw = 0;
-    c->low_latency = RK_LAT_JIT;
+    c->low_latency = rk_latency_normalize(RK_LAT_JIT);
     if (!text) return;
 
     const char *b = rk_kv_find(text, "band");

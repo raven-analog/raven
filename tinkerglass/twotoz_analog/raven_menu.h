@@ -218,6 +218,7 @@ static void vm_sync_conf(struct view_menu *vm)
     vm->m.topbar = vm->conf.topbar;
     vm->m.picture = vm->conf.picture;
     vm->m.rf_bw = vm->conf.rf_bw;
+    vm->m.beam = vm->conf.low_latency;
 }
 
 /* --- actions ---------------------------------------------------------------------------- */
@@ -533,6 +534,9 @@ static void vm_rx_change(struct view_menu *vm, int dir)
 {
     char cmd[64];
     switch (vm->rx_sel) {
+    case RAVEN_RX_DISPLAY:
+        vm->m.beam = vm->conf.low_latency = rk_latency_next(vm->conf.low_latency, dir);
+        break;
     case RAVEN_RX_ASPECT:
         vm->m.aspect = vm->conf.aspect = (vm->conf.aspect + 3 + dir) % 3;
         break;
