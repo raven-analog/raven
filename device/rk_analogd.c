@@ -1005,7 +1005,7 @@ static void jit_offer_row(const struct rk_cvbs_line *l, unsigned slot_idx,
     unsigned end = row + 1u;
     if ((end % span) != 0u && end != height) return;
     unsigned first = (row / span) * span;
-    if (first >= end || !rk_jit_rows_ready(g_field_written, height, first, end)) return;
+    if (first >= end || !rk_jit_pair_ready(g_field_written, height, first, end)) return;
     unsigned band_idx = first / RK_JIT_SPAN_ROWS_MIN;
     if (band_idx >= RK_JIT_MAX_BANDS) return;
 
@@ -1022,6 +1022,7 @@ static void jit_offer_row(const struct rk_cvbs_line *l, unsigned slot_idx,
         .vshift = (int16_t)l->vshift,
         .luma_sad = sad,
         .locked = (uint8_t)(l->hsync_locked && ldi(&g_stream_synced) ? 1u : 0u),
+        .pair_only = !rk_jit_rows_ready(g_field_written, height, first, end),
         .ready_us = now_us(),
     };
     rk_jit_band_write(&g_shared_canvas->jit, band_idx, &b);

@@ -204,6 +204,31 @@ int main(void) {
             }
         }
     }
+    /* Poison unavailable rows: causal sampling may only use the published pair,
+     * even if output geometry normally samples earlier/later source lines. */
+    memset(test_input, 0xEE, sizeof test_input);
+    memset(test_input + 10u*640u, 81, 2u*640u);
+    for (unsigned widx = 0; widx < 3u; ++widx) {
+        unsigned w = widx == 0 ? 1440u : (widx == 1 ? 1920u : 1280u);
+        v0_bilinear_map_init(&map, w);
+        memset(map_out, 0, sizeof map_out);
+        v0_resample_causal(w, test_input, 288u, 10u, 12u, 35u, 50u, 0u,
+                           map_out, 1920u, NULL, NULL, NULL, &map);
+        for (unsigned y = 35; y < 50; ++y)
+            for (unsigned x = 0; x < w; ++x)
+                assert(map_out[y*1920u + (1920u-w)/2u+x] == 81u);
+        assert(map_out[34u*1920u+500u] == 0u && map_out[50u*1920u+500u] == 0u);
+        for (unsigned x = 0; x < 640u; x += 2u) {
+            test_input[10u*640u+x] = 90u;
+            test_input[10u*640u+x+1u] = 166u;
+        }
+        v0_resample_causal(w, test_input, 144u, 10u, 11u, 35u, 50u, 1u,
+                           map_out, 1920u, NULL, NULL, NULL, &map);
+        for (unsigned y = 35; y < 50; ++y)
+            for (unsigned x = 0; x < w; ++x)
+                assert(map_out[y*1920u + (1920u-w)/2u+x] == (x&1u ? 166u : 90u));
+        memset(test_input + 10u*640u, 81, 2u*640u);
+    }
     v0_vshift = 0;
     assert(rk_jit_cost_bound_us(180u, 90u) == 260u);
     assert(rk_jit_cost_bound_us(180u, 600u) == 680u);
@@ -219,6 +244,10 @@ int main(void) {
     written[4] = written[5] = 1u;
     written[0] = 0u;
     assert(!rk_jit_rows_ready(written, 288u, 4u, 6u));
+    assert(rk_jit_pair_ready(written, 288u, 4u, 6u));
+    written[5] = 0u;
+    assert(!rk_jit_pair_ready(written, 288u, 4u, 6u));
+    written[5] = 1u;
     written[0] = 1u;
     assert(rk_jit_rows_ready(written, 288u, 4u, 6u));
     /* 1. Dekker zero-copy pin safety between rk_canvas_reserve and jit.reader_slot */
@@ -252,6 +281,18 @@ int main(void) {
     struct rk_jit_opportunity opp = {0};
     assert(rk_jit_safe_opportunity(&clk, dl - 100u, top, bot, 220u, 70u, RK_JIT_JITTER_BASE_US, &opp) == 1);
     assert(opp.safe_now == 1 && opp.use_bilinear == 1 && opp.edge_us == 1010000u);
+    assert(rk_jit_safe_opportunity_tiers(&clk, dl - 100u, top, bot, 220u, 150u, 70u, 0,
+                                         RK_JIT_JITTER_BASE_US, &opp));
+    assert(opp.safe_now && opp.edge_us == 1010000u && opp.quality == RK_JIT_CAUSAL);
+    assert(rk_jit_safe_opportunity_tiers(&clk, dl - 500u, top, bot, 220u, 150u, 70u, 1,
+                                         RK_JIT_JITTER_BASE_US, &opp));
+    assert(opp.safe_now && opp.quality == RK_JIT_CAUSAL);
+    assert(rk_jit_safe_opportunity_tiers(&clk, dl - 500u, top, bot, 220u, 150u, 70u, 0,
+                                         RK_JIT_JITTER_BASE_US, &opp));
+    assert(opp.quality == RK_JIT_CUBIC);
+    assert(rk_jit_safe_opportunity_tiers(&clk, dl - 50u, top, bot, 220u, 150u, 70u, 0,
+                                         RK_JIT_JITTER_BASE_US, &opp));
+    assert(opp.edge_us == 1020000u && !opp.safe_now);
 
     static struct rk_nv12_pixels src_px;
     memset(src_px.y, 180, sizeof(src_px.y));
@@ -283,10 +324,10 @@ int main(void) {
     /* Publish band 10 twice before band 0 ever arrives -> band 10 renders latest gen without waiting! */
     struct rk_jit_band b10 = { .field = 1u, .slot_gen = 7u, .slot = 1u, .row = 20u, .end = 24u, .height = 240u, .ready_us = base_us - 1000u };
     rk_jit_band_write(&shared.jit, 20u / RK_JIT_SPAN_ROWS_MIN, &b10);
-    b10.field = 2u; b10.ready_us = base_us - 200u;
+    b10.field = 2u; b10.pair_only = 1u; b10.ready_us = base_us - 200u;
     rk_jit_band_write(&shared.jit, 20u / RK_JIT_SPAN_ROWS_MIN, &b10);
     v0_jit_update(&jit, &shared.jit, &shared.beam, 240u);
-    assert(shared.jit.shown_spans == 1u);
+    assert(shared.jit.shown_spans == 1u && jit.causal_spans == 1u);
     assert(jit.rendered_gen[20u / RK_JIT_SPAN_ROWS_MIN] == 2u);
     assert(g_dst_y[90][400] > 0);
     v0_jit_stop(&jit, &shared.jit);
@@ -317,9 +358,10 @@ int main(void) {
             unsigned S = span_opts[si];
             uint32_t hist[RK_JIT_AGE_BINS] = {0};
             uint32_t scan_hist[RK_JIT_AGE_BINS] = {0};
-            uint32_t total_writes = 0u, total_bilin = 0u, max_wait = 0u;
+            uint32_t total_writes = 0u, total_bilin = 0u, total_causal = 0u, max_wait = 0u;
             uint32_t cubic_cost = (S == 2u) ? 95u : (S == 4u ? 140u : 240u);
             uint32_t bilin_cost = (S == 2u) ? 45u : (S == 4u ? 65u : 110u);
+            uint32_t causal_cost = (S == 2u) ? 30u : (S == 4u ? 40u : 65u);
 
             for (unsigned phase_ms = 0u; phase_ms < 10u; phase_ms++) {
                 struct rk_jit_band sim_bands[RK_JIT_MAX_BANDS];
@@ -349,6 +391,7 @@ int main(void) {
                             sim_bands[next_cam_band].end = (uint16_t)end;
                             sim_bands[next_cam_band].height = (uint16_t)H;
                             sim_bands[next_cam_band].ready_us = arrival;
+                            sim_bands[next_cam_band].pair_only = field_idx == 4u && next_cam_band == 4u;
                             sim_bands[next_cam_band].luma_sad = (field_idx % 2u) ? 260u : 20u;
                         }
                         if (++next_cam_band >= nb) { next_cam_band = 0u; field_idx++; }
@@ -358,8 +401,8 @@ int main(void) {
                     uint32_t jit_cpu = ((sim_clk.edge_us / 10000u) & 1u) ? 40u : 0u;
                     struct rk_jit_opportunity sopp = {0};
                     uint32_t wait_us = 500u;
-                    int pick = rk_jit_pick_next_band(sim_bands, ren_gen, nb, H, &sim_clk, t,
-                                                     cubic_cost + jit_cpu, bilin_cost + jit_cpu,
+                    int pick = rk_jit_pick_next_pending_tiers(sim_bands, ren_gen, NULL, nb, H, &sim_clk, t,
+                                                     cubic_cost + jit_cpu, bilin_cost + jit_cpu, causal_cost + jit_cpu,
                                                      RK_JIT_JITTER_BASE_US, 1, &sopp, &wait_us);
                     uint32_t p_mask[RK_JIT_MASK_WORDS] = {0};
                     for (unsigned bi = 0u; bi < nb; ++bi)
@@ -367,18 +410,19 @@ int main(void) {
                             rk_jit_pending_mark(p_mask, bi);
                     struct rk_jit_opportunity sparse = {0};
                     uint32_t sparse_wait = 500u;
-                    int sparse_pick = rk_jit_pick_next_pending(sim_bands, ren_gen, p_mask, nb, H, &sim_clk, t,
-                        cubic_cost + jit_cpu, bilin_cost + jit_cpu, RK_JIT_JITTER_BASE_US, 1, &sparse, &sparse_wait);
+                    int sparse_pick = rk_jit_pick_next_pending_tiers(sim_bands, ren_gen, p_mask, nb, H, &sim_clk, t,
+                        cubic_cost + jit_cpu, bilin_cost + jit_cpu, causal_cost + jit_cpu, RK_JIT_JITTER_BASE_US, 1, &sparse, &sparse_wait);
                     assert(sparse_pick == pick && sparse_wait == wait_us);
                     if (pick >= 0) {
-                        assert(sparse.deadline_us == sopp.deadline_us && sparse.use_bilinear == sopp.use_bilinear);
-                        uint32_t dur = (sopp.use_bilinear ? bilin_cost : cubic_cost) + jit_cpu;
+                        assert(sparse.deadline_us == sopp.deadline_us && sparse.quality == sopp.quality);
+                        uint32_t dur = (sopp.quality == RK_JIT_CAUSAL ? causal_cost : sopp.use_bilinear ? bilin_cost : cubic_cost) + jit_cpu;
+                        assert(!sim_bands[pick].pair_only || sopp.quality == RK_JIT_CAUSAL);
                         unsigned wtop = rk_scale_row_start(sim_bands[pick].row, H, RK_BEAM_PANEL_ROWS);
                         unsigned wbot = rk_scale_row_start(sim_bands[pick].end, H, RK_BEAM_PANEL_ROWS);
                         /* Verify strict scanout hazard guard: [t, t+dur] never intersects [prev_scan_done-after .. scan_at] */
                         uint64_t scan_at = rk_beam_row_time(&sim_clk, sopp.edge_us, wtop);
-                        uint64_t prev_end = rk_beam_row_time(&sim_clk, sopp.edge_us - sim_clk.period_us, wbot);
-                        if (t < prev_end || t + dur > scan_at)
+                        uint64_t prev_end = rk_beam_row_time(&sim_clk, sopp.edge_us - sim_clk.period_us, (wbot+1u)&~1u);
+                        if (t < prev_end + RK_JIT_AFTER_GUARD_US || t + dur > scan_at - RK_JIT_PREFETCH_GUARD_US - RK_JIT_JITTER_BASE_US)
                             global_hazards++;
                         t += dur;
                         ren_gen[pick] = sim_bands[pick].gen;
@@ -393,6 +437,7 @@ int main(void) {
                         if (age > max_wait) max_wait = age;
                         total_writes++;
                         if (sopp.use_bilinear) total_bilin++;
+                        if (sopp.quality == RK_JIT_CAUSAL) total_causal++;
                     } else {
                         uint32_t step = (wait_us > 0u && wait_us < 500u) ? wait_us : 200u;
                         t += step;
@@ -405,11 +450,11 @@ int main(void) {
             uint32_t sp50 = rk_jit_hist_pct_us(scan_hist, 5000u);
             uint32_t sp95 = rk_jit_hist_pct_us(scan_hist, 9500u);
             uint32_t sp99 = rk_jit_hist_pct_us(scan_hist, 9900u);
-            printf("SIM std=%s span=%u writes=%u bilin=%u hazards=%u write_p50/p95/p99=%u/%u/%uus scan_p50/p95/p99=%u/%u/%uus max_w=%uus\n",
-                   H == 240u ? "NTSC" : "PAL", S, total_writes, total_bilin, global_hazards,
+            printf("SIM std=%s span=%u writes=%u bilin=%u causal=%u hazards=%u write_p50/p95/p99=%u/%u/%uus scan_p50/p95/p99=%u/%u/%uus max_w=%uus\n",
+                   H == 240u ? "NTSC" : "PAL", S, total_writes, total_bilin, total_causal, global_hazards,
                    p50, p95, p99, sp50, sp95, sp99, max_wait);
             assert(global_hazards == 0u);
-            assert(total_writes > 500u);
+            assert(total_writes > 500u && total_causal > 0u);
             assert(p50 <= 9000u && p99 <= 14500u);
             assert(sp50 >= 4000u && sp99 <= 14000u);
         }
@@ -448,12 +493,14 @@ def test_jit_invariants_and_isolation():
     assert "V0H.output_ctrl" not in v0_jit
     assert "rk_pll_trim_set" not in v0_jit
     assert "rk_pll_trim_open" not in v0_jit
-    # JIT is the default, with persisted Beam and double-buffer selection.
+    # JIT is the only selectable mode; no legacy override.
     assert "c->low_latency = RK_LAT_JIT;" in conf
     assert "c->low_latency = rk_latency_normalize(ll);" in conf
     assert "JIT 100Hz" in ui_c
-    assert '"Double buffer"' in ui_c
-    assert "v0_double_buffer = (use_beam == RK_LAT_DOUBLE);" in view_c
+    assert '"Double buffer"' not in ui_c
+    assert '"/beam_racing"' not in view_c
+    assert "const int use_beam = RK_LAT_JIT;" in view_c
+    assert "v0_double_buffer = 0;" in view_c
     assert "start_jit_mode" in view_c and "v0_jit_worker_start" in view_c
 
 
@@ -472,7 +519,8 @@ def test_jit_canonical_publication():
     device = (ROOT / "device" / "rk_analogd.c").read_text(encoding="utf-8")
     offer = device[device.index("static void jit_offer_row"):device.index("static void scale_decoded_line")]
     assert "const uint32_t span = RK_JIT_SPAN_ROWS_MIN;" in offer
-    assert "rk_jit_rows_ready(g_field_written, height, first, end)" in offer
+    assert "rk_jit_pair_ready(g_field_written, height, first, end)" in offer
+    assert ".pair_only = !rk_jit_rows_ready(g_field_written, height, first, end)" in offer
     assert "__atomic_load_n(&g_shared_canvas->jit.span_rows" not in offer
 
 

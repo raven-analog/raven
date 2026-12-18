@@ -83,17 +83,17 @@ int main(void)
     rk_conf_parse(&conf, "");
     assert(conf.low_latency == RK_LAT_JIT);
     rk_conf_parse(&conf, "low_latency=0\n");
-    assert(conf.low_latency == RK_LAT_DOUBLE);
+    assert(conf.low_latency == RK_LAT_JIT);
     rk_conf_parse(&conf, "low_latency=1\n");
-    assert(conf.low_latency == RK_LAT_GENLOCK);
+    assert(conf.low_latency == RK_LAT_JIT);
     rk_conf_parse(&conf, "low_latency=2\n");
-    assert(conf.low_latency == RK_LAT_BEAM);
+    assert(conf.low_latency == RK_LAT_JIT);
     rk_conf_parse(&conf, "low_latency=99\n");
     assert(conf.low_latency == RK_LAT_JIT);
-    assert(rk_latency_next(RK_LAT_JIT, 1) == RK_LAT_BEAM);
-    assert(rk_latency_next(RK_LAT_BEAM, 1) == RK_LAT_DOUBLE);
+    assert(rk_latency_next(RK_LAT_JIT, 1) == RK_LAT_JIT);
+    assert(rk_latency_next(RK_LAT_BEAM, 1) == RK_LAT_JIT);
     assert(rk_latency_next(RK_LAT_DOUBLE, 1) == RK_LAT_JIT);
-    assert(rk_latency_next(RK_LAT_JIT, -1) == RK_LAT_DOUBLE);
+    assert(rk_latency_next(RK_LAT_JIT, -1) == RK_LAT_JIT);
     return 0;
 }
 ''', encoding="utf-8")

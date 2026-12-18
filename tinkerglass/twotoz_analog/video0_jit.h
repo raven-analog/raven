@@ -64,6 +64,8 @@ struct v0_jit_state {
     uint32_t bilin_cost_us;
     uint32_t cubic_peak_us;
     uint32_t bilin_peak_us;
+    uint32_t causal_peak_us;
+    uint32_t causal_spans;
     int cost_failed;
     uint32_t next_wait_us;
     uint64_t age_report_us;
@@ -266,7 +268,7 @@ static void v0_jit_stop(struct v0_jit_state *jit, struct rk_jit_ring *ring)
 static int v0_jit_render_band(struct v0_jit_state *jit, struct rk_jit_ring *ring,
                               const struct rk_beam_ring *beam_ring,
                               const struct rk_jit_band *b,
-                              unsigned height, int use_bilinear, uint64_t deadline_us)
+                              unsigned height, enum rk_jit_quality quality, uint64_t deadline_us, uint64_t edge_us)
 {
     if (!jit->front || !jit->frames || b->slot < 1u || b->slot > RK_BEAM_CANVAS_SLOTS)
         return 0;
@@ -289,14 +291,19 @@ static int v0_jit_render_band(struct v0_jit_state *jit, struct rk_jit_ring *ring
 
     v0_vshift = b->vshift;
     uint64_t t0 = v0_now_us();
-    uint32_t bound_us = use_bilinear ? rk_jit_cost_bound_us(RK_JIT_BILIN_COST_DEF_US, jit->bilin_peak_us)
+    uint32_t bound_us = quality == RK_JIT_CAUSAL ? rk_jit_cost_bound_us(RK_JIT_CAUSAL_COST_DEF_US, jit->causal_peak_us)
+                      : quality == RK_JIT_BILINEAR ? rk_jit_cost_bound_us(RK_JIT_BILIN_COST_DEF_US, jit->bilin_peak_us)
                                    : rk_jit_cost_bound_us(RK_JIT_CUBIC_COST_DEF_US, jit->cubic_peak_us);
     /* Selection and pinning also consume time: recheck immediately before the first write. */
     if (t0 >= deadline_us || deadline_us - t0 < bound_us) {
         __atomic_store_n(&ring->reader_slot, 0u, __ATOMIC_SEQ_CST);
         return -1; /* still pending, not rendered or stale */
     }
-    if (use_bilinear) {
+    if (quality == RK_JIT_CAUSAL) {
+        v0_scale_nv12_span_causal(px->y, px->uv, height, b->row, b->end,
+                                  top_y, bot_y, top_uv, bot_uv,
+                                  jit->front->y, jit->front->uv, jit->front->stride);
+    } else if (quality == RK_JIT_BILINEAR) {
         v0_scale_nv12_span_bilinear(px->y, px->uv, height, b->end,
                                     top_y, bot_y, top_uv, bot_uv,
                                     jit->front->y, jit->front->uv, jit->front->stride);
@@ -313,7 +320,10 @@ static int v0_jit_render_band(struct v0_jit_state *jit, struct rk_jit_ring *ring
 
     uint64_t t1 = v0_now_us();
     uint32_t dur = (t1 > t0) ? (uint32_t)(t1 - t0) : 1u;
-    if (use_bilinear) {
+    if (quality == RK_JIT_CAUSAL) {
+        if (dur > jit->causal_peak_us) jit->causal_peak_us = dur;
+        jit->causal_spans++;
+    } else if (quality == RK_JIT_BILINEAR) {
         if (dur > jit->bilin_peak_us) jit->bilin_peak_us = dur;
         jit->bilin_cost_us = (jit->bilin_cost_us * 7u + dur) / 8u;
         __atomic_store_n(&ring->bilinear_ema_us, jit->bilin_cost_us, __ATOMIC_RELAXED);
@@ -327,8 +337,11 @@ static int v0_jit_render_band(struct v0_jit_state *jit, struct rk_jit_ring *ring
     /* Keep producer geometry canonical; future adaptive work may coalesce adjacent
      * canonical bands in the consumer without changing publication ownership. */
 
-    if (b->ready_us && t1 >= b->ready_us) {
-        uint32_t age = (uint32_t)(t1 - b->ready_us);
+    /* Estimated physical mid-band scanout, not CPU write completion or optical latency. */
+    uint64_t scan_us = rk_beam_row_time(&jit->clock, edge_us, (top_y + bot_y)/2u);
+    if (b->ready_us && scan_us >= b->ready_us && t1 <= deadline_us) {
+        uint64_t age64 = scan_us - b->ready_us;
+        uint32_t age = age64 > UINT32_MAX ? UINT32_MAX : (uint32_t)age64;
         rk_jit_hist_record(ring, age);
     }
     __atomic_add_fetch(&ring->shown_spans, 1u, __ATOMIC_RELAXED);
@@ -439,8 +452,9 @@ static void v0_jit_update(struct v0_jit_state *jit, struct rk_jit_ring *ring,
         uint32_t wait_us = 2000u;
         uint32_t cubic_bound = rk_jit_cost_bound_us(RK_JIT_CUBIC_COST_DEF_US, jit->cubic_peak_us);
         uint32_t bilin_bound = rk_jit_cost_bound_us(RK_JIT_BILIN_COST_DEF_US, jit->bilin_peak_us);
-        int idx = rk_jit_pick_next_pending(jit->snap, jit->rendered_gen, pending, num_bands, height,
-                                        &jit->clock, now, cubic_bound, bilin_bound,
+        uint32_t causal_bound = rk_jit_cost_bound_us(RK_JIT_CAUSAL_COST_DEF_US, jit->causal_peak_us);
+        int idx = rk_jit_pick_next_pending_tiers(jit->snap, jit->rendered_gen, pending, num_bands, height,
+                                        &jit->clock, now, cubic_bound, bilin_bound, causal_bound,
                                         jit->jitter_ema_us, 1, &opp, &wait_us);
         jit->next_wait_us = wait_us;
         if (idx < 0) {
@@ -451,7 +465,7 @@ static void v0_jit_update(struct v0_jit_state *jit, struct rk_jit_ring *ring,
         const struct rk_jit_band *b = &jit->snap[idx];
         uint32_t skipped = (b->gen > jit->rendered_gen[idx] + 1u && jit->rendered_gen[idx] > 0u)
             ? (b->gen - jit->rendered_gen[idx] - 1u) : 0u;
-        int rendered = v0_jit_render_band(jit, ring, beam_ring, b, height, opp.use_bilinear, opp.deadline_us);
+        int rendered = v0_jit_render_band(jit, ring, beam_ring, b, height, opp.quality, opp.deadline_us, opp.edge_us);
         if (rendered < 0) {
             __atomic_add_fetch(&ring->deferred_spans, 1u, __ATOMIC_RELAXED);
             jit->next_wait_us = 50u; /* recompute safe window, don't default to 5 ms */

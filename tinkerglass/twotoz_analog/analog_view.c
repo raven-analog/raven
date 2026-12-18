@@ -992,32 +992,17 @@ static int run_video0_loop(struct menu_start *start, int lock_fd)
     struct v0_jit_state jit = {.clock_fd = -1, .pipe_wr = -1, .wake_in_fd = -1, .wake_out_fd = -1};
     unsigned beam_height = 0u;
     uint32_t beam_shown = 0u;
-    int beam_fd = open(RK_ANALOG_IPC "/beam_racing", O_RDONLY | O_CLOEXEC);
-    char beam_setting = '0';
     struct v0_aspect aspect = {0};
-    /* 0 double buffer, 1 legacy genlock, 2 Beam, 3 JIT 100Hz (default). */
-    int use_beam;
-    if (beam_fd >= 0 && read(beam_fd, &beam_setting, 1) == 1 &&
-        (beam_setting == '0' || beam_setting == '1' || beam_setting == '2' || beam_setting == '3')) {
-        use_beam = beam_setting - '0';
-    } else {
-        rk_conf_t saved;
-        (void)rk_conf_load(&saved);
-        use_beam = rk_latency_normalize(saved.low_latency);
-    }
-    if (beam_fd >= 0) close(beam_fd);
-    v0_double_buffer = (use_beam == RK_LAT_DOUBLE);
+    /* No legacy IPC/config override: preserve stock timing and just observe scanout. */
+    const int use_beam = RK_LAT_JIT;
+    v0_double_buffer = 0;
     int threads_fd = open(RK_ANALOG_IPC "/scale_threads", O_RDONLY | O_CLOEXEC);
     char threads_setting = '2';
     if (threads_fd >= 0) {
         v0_scale_one_thread = read(threads_fd, &threads_setting, 1) == 1 && threads_setting == '1';
         close(threads_fd);
     }
-    int psync_fd = open(RK_ANALOG_IPC "/panel_sync", O_RDONLY | O_CLOEXEC);
-    char psync_setting = '1';
-    int allow_panel_sync =
-        !(psync_fd >= 0 && read(psync_fd, &psync_setting, 1) == 1 && psync_setting == '0');
-    if (psync_fd >= 0) close(psync_fd);
+    const int allow_panel_sync = 0; /* legacy paths are unreachable */
 
     if (v0_load_hal() < 0) {
         stock_ui_restore();
@@ -1080,16 +1065,6 @@ static int run_video0_loop(struct menu_start *start, int lock_fd)
             fprintf(stderr, "menu: exit to digital\n");
             break;
         }
-        if (use_beam != vm.m.beam) {
-            use_beam = vm.m.beam;
-            stop_jit_mode(&jit);
-            stop_beam_mode(&beam);
-            v0_double_buffer = (use_beam == RK_LAT_DOUBLE);
-            if (V0.active && shared_canvas && !aspect.crop) {
-                if (use_beam == 3) start_jit_mode(&jit);
-                else if (use_beam > 0) start_beam_mode(&beam, allow_panel_sync, use_beam);
-            }
-        }
         if (housekeep_due || ((beam.worker_up || !beam.target) && vm.dirty)) {
             if (use_beam == 3) {
                 int got_mu = !jit.state_mu_init || pthread_mutex_trylock(&jit.state_mu) == 0;
@@ -1107,14 +1082,16 @@ static int run_video0_loop(struct menu_start *start, int lock_fd)
                         uint32_t p50 = __atomic_load_n(&shared_canvas->jit.age_p50_us, __ATOMIC_RELAXED);
                         uint32_t p99 = __atomic_load_n(&shared_canvas->jit.age_p99_us, __ATOMIC_RELAXED);
                         uint32_t bilin = __atomic_load_n(&shared_canvas->jit.bilinear_spans, __ATOMIC_RELAXED);
-                        uint32_t sr = __atomic_load_n(&shared_canvas->jit.span_rows, __ATOMIC_RELAXED);
-                        snprintf(vm.diag.beam_info, sizeof vm.diag.beam_info,
-                                 state == RAVEN_ACTIVE ? "jit r%u %.1f/%.1fms b%u"
-                                 : is_fallback ? "jit fb g3:%d j:%u" : "jit wait p:%u",
-                                 sr, (double)p50 * 1e-3, (double)p99 * 1e-3, bilin);
-                        if (is_fallback)
+                        if (state == RAVEN_ACTIVE)
+                            snprintf(vm.diag.beam_info, sizeof vm.diag.beam_info,
+                                     "jit %.1f/%.1fms b%u c%u", (double)p50 * 1e-3,
+                                     (double)p99 * 1e-3, bilin, jit.causal_spans);
+                        else if (is_fallback)
                             snprintf(vm.diag.beam_info, sizeof vm.diag.beam_info,
                                      "jit fb g3:%d j:%u", jit.g3_qualified, jit.jitter_ema_us);
+                        else
+                            snprintf(vm.diag.beam_info, sizeof vm.diag.beam_info,
+                                     "jit wait p:%u", jit.clock.period_us);
                         vm.diag.beam_ok = (state != RAVEN_FALLBACK);
                     }
                     if (jit.state_mu_init) pthread_mutex_unlock(&jit.state_mu);

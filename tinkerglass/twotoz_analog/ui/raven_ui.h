@@ -97,7 +97,7 @@ enum raven_row {
 };
 enum raven_beam_state { RAVEN_SYNCING, RAVEN_ACTIVE, RAVEN_FALLBACK, RAVEN_CROPPED };
 enum raven_rx_row {
-    RAVEN_RX_STD, RAVEN_RX_PICTURE, RAVEN_RX_LATENCY, RAVEN_RX_ASPECT, RAVEN_RX_DIAG, RAVEN_RX_ABOUT, RAVEN_RX_COUNT
+    RAVEN_RX_STD, RAVEN_RX_PICTURE, RAVEN_RX_ASPECT, RAVEN_RX_DIAG, RAVEN_RX_ABOUT, RAVEN_RX_COUNT
 };
 
 /* Load mod/assets/raven_logo.rgba (NC01). 0 ok; without it the header draws the name as text. */

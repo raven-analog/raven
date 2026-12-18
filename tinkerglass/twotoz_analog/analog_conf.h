@@ -85,23 +85,22 @@ typedef struct {
     int aspect;     /* 0 Auto, 1 4:3, 2 16:9 */
     int topbar;     /* OSD Mode: 0 off, 1 auto (default), 2 classic, 3 rapid */
     int picture;    /* docs/PICTURE-PLAN.md: 0 auto (default), 1 sharp, 2 rescue */
-    int low_latency; /* 0 double buffer, 1 legacy genlock, 2 Beam, 3 JIT (default) */
+    int low_latency; /* legacy persisted field; normalized to 3 (stock JIT) */
 } rk_conf_t;
 
 enum { RK_LAT_DOUBLE = 0, RK_LAT_GENLOCK = 1, RK_LAT_BEAM = 2, RK_LAT_JIT = 3 };
 
+/* Migrate older persisted modes; stock 100 Hz JIT is the only selection. */
 static inline int rk_latency_normalize(int mode)
 {
-    return mode >= RK_LAT_DOUBLE && mode <= RK_LAT_JIT ? mode : RK_LAT_JIT;
+    (void)mode;
+    return RK_LAT_JIT;
 }
 
-/* Expose the three renderer choices; retain explicit old Genlock configs/IPC. */
 static inline int rk_latency_next(int mode, int dir)
 {
-    if (mode == RK_LAT_JIT) return dir < 0 ? RK_LAT_DOUBLE : RK_LAT_BEAM;
-    if (mode == RK_LAT_BEAM) return dir < 0 ? RK_LAT_JIT : RK_LAT_DOUBLE;
-    if (mode == RK_LAT_DOUBLE) return dir < 0 ? RK_LAT_BEAM : RK_LAT_JIT;
-    return dir < 0 ? RK_LAT_DOUBLE : RK_LAT_JIT;
+    (void)mode; (void)dir;
+    return RK_LAT_JIT;
 }
 
 static inline const char *rk_picture_name(int picture)
