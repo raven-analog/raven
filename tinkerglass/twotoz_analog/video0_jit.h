@@ -66,6 +66,9 @@ struct v0_jit_state {
     uint32_t bilin_peak_us;
     uint32_t causal_peak_us;
     uint32_t causal_spans;
+    /* Session totals: sampled by housekeeping without taking the worker mutex. */
+    uint32_t admission_misses, admission_downgrades;
+    uint32_t stale_slot_spans, stale_metadata_spans, late_spans;
     uint32_t output_rows; /* committed panel luma rows, drained under state_mu */
     uint32_t next_wait_us;
     uint64_t age_report_us;
@@ -279,6 +282,7 @@ static int v0_jit_render_band(struct v0_jit_state *jit, struct rk_jit_ring *ring
     if (beam_ring &&
         __atomic_load_n(&beam_ring->slot_gen[b->slot - 1u], __ATOMIC_SEQ_CST) != b->slot_gen) {
         __atomic_store_n(&ring->reader_slot, 0u, __ATOMIC_SEQ_CST);
+        __atomic_add_fetch(&jit->stale_slot_spans, 1u, __ATOMIC_RELAXED);
         return 0;
     }
 
@@ -288,6 +292,7 @@ static int v0_jit_render_band(struct v0_jit_state *jit, struct rk_jit_ring *ring
     if (band >= RK_JIT_MAX_BANDS ||
         __atomic_load_n(&ring->bands[band].seq, __ATOMIC_ACQUIRE) != b->seq) {
         __atomic_store_n(&ring->reader_slot, 0u, __ATOMIC_SEQ_CST);
+        __atomic_add_fetch(&jit->stale_metadata_spans, 1u, __ATOMIC_RELAXED);
         return 0;
     }
 
@@ -300,13 +305,17 @@ static int v0_jit_render_band(struct v0_jit_state *jit, struct rk_jit_ring *ring
     if (bot_uv > V0_PANEL_H / 2u) bot_uv = V0_PANEL_H / 2u;
 
     v0_vshift = b->vshift;
+    const enum rk_jit_quality requested = quality;
+    uint32_t cubic_bound = rk_jit_cost_bound_us(RK_JIT_CUBIC_COST_DEF_US, jit->cubic_peak_us);
+    uint32_t bilin_bound = rk_jit_cost_bound_us(RK_JIT_BILIN_COST_DEF_US, jit->bilin_peak_us);
+    uint32_t causal_bound = rk_jit_cost_bound_us(RK_JIT_CAUSAL_COST_DEF_US, jit->causal_peak_us);
     uint64_t t0 = v0_now_us();
-    uint32_t bound_us = quality == RK_JIT_CAUSAL ? rk_jit_cost_bound_us(RK_JIT_CAUSAL_COST_DEF_US, jit->causal_peak_us)
-                      : quality == RK_JIT_BILINEAR ? rk_jit_cost_bound_us(RK_JIT_BILIN_COST_DEF_US, jit->bilin_peak_us)
-                                   : rk_jit_cost_bound_us(RK_JIT_CUBIC_COST_DEF_US, jit->cubic_peak_us);
-    /* Selection and pinning also consume time: recheck immediately before the first write. */
-    if (t0 >= deadline_us || deadline_us - t0 < bound_us) {
+    /* Selection and pinning also consume time. Downgrade within the same safe
+     * window if possible; never relax the deadline or the selected tier ceiling. */
+    if (t0 >= deadline_us || !rk_jit_fit_quality(requested, deadline_us - t0,
+            cubic_bound, bilin_bound, causal_bound, &quality, NULL)) {
         __atomic_store_n(&ring->reader_slot, 0u, __ATOMIC_SEQ_CST);
+        __atomic_add_fetch(&jit->admission_misses, 1u, __ATOMIC_RELAXED);
         return -1; /* still pending, not rendered or stale */
     }
     if (quality == RK_JIT_CAUSAL) {
@@ -358,7 +367,11 @@ static int v0_jit_render_band(struct v0_jit_state *jit, struct rk_jit_ring *ring
     __atomic_add_fetch(&ring->shown_spans, 1u, __ATOMIC_RELAXED);
     jit->completed_us = t1;
     if (t1 <= deadline_us) jit->output_rows += bot_y - top_y;
-    if (t1 > deadline_us) jit->resume_after_us = t1;
+    if (quality != requested) __atomic_add_fetch(&jit->admission_downgrades, 1u, __ATOMIC_RELAXED);
+    if (t1 > deadline_us) {
+        __atomic_add_fetch(&jit->late_spans, 1u, __ATOMIC_RELAXED);
+        jit->resume_after_us = t1;
+    }
     return 1;
 }
 
