@@ -131,6 +131,19 @@ static uint8_t g_dst_y[V0_PANEL_H][2048];
 static uint8_t g_dst_uv[V0_PANEL_H / 2][2048];
 
 int main(void) {
+    /* Incomplete source rows and support must not publish a stale slot. */
+    uint8_t written[288] = {0};
+    written[0] = written[1] = 1u;
+    assert(rk_jit_rows_ready(written, 288u, 0u, 2u));
+    written[3] = 1u;
+    assert(!rk_jit_rows_ready(written, 288u, 2u, 4u));
+    written[2] = 1u;
+    assert(rk_jit_rows_ready(written, 288u, 2u, 4u));
+    written[4] = written[5] = 1u;
+    written[0] = 0u;
+    assert(!rk_jit_rows_ready(written, 288u, 4u, 6u));
+    written[0] = 1u;
+    assert(rk_jit_rows_ready(written, 288u, 4u, 6u));
     /* 1. Dekker zero-copy pin safety between rk_canvas_reserve and jit.reader_slot */
     static struct rk_canvas_shared shared;
     uint32_t reserved[RK_CANVAS_SLOTS] = {0};
@@ -351,3 +364,22 @@ def test_jit_invariants_and_isolation():
     assert "(ll == 3) ? 3 : (ll == 1 || ll == 0) ? 1 : 2;" in conf
     assert "JIT 100Hz" in ui_c
     assert "start_jit_mode" in view_c and "v0_jit_worker_start" in view_c
+
+
+def test_jit_presentation_and_telemetry_regressions():
+    view = (MOD / "analog_view.c").read_text(encoding="utf-8")
+    jit = (MOD / "video0_jit.h").read_text(encoding="utf-8")
+    assert "worker_owns_field = (jit.front != NULL);" in view
+    render = jit[jit.index("static int v0_jit_render_band"):jit.index("static void v0_jit_publish_age_stats")]
+    assert "rk_jit_hist_record(ring, age);" in render
+    assert "rk_jit_hist_pct_us" not in render
+    assert "v0_jit_publish_age_stats(&jit, &shared_canvas->jit, loop_us);" in view
+    assert "now - jit->age_report_us < 1000000u" in jit
+
+
+def test_jit_canonical_publication():
+    device = (ROOT / "device" / "rk_analogd.c").read_text(encoding="utf-8")
+    offer = device[device.index("static void jit_offer_row"):device.index("static void scale_decoded_line")]
+    assert "const uint32_t span = RK_JIT_SPAN_ROWS_MIN;" in offer
+    assert "rk_jit_rows_ready(g_field_written, height, first, end)" in offer
+    assert "__atomic_load_n(&g_shared_canvas->jit.span_rows" not in offer

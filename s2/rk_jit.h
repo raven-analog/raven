@@ -19,7 +19,7 @@
 
 #define RK_JIT_MAX_BANDS            144u   /* covers PAL 288 rows at minimum 2-row micro-stripes */
 #define RK_JIT_SPAN_ROWS_MIN        2u
-#define RK_JIT_SPAN_ROWS_DEF        4u
+#define RK_JIT_SPAN_ROWS_DEF        2u
 #define RK_JIT_SPAN_ROWS_MAX        8u
 
 #define RK_JIT_STOCK_PERIOD_MIN_US  8500u  /* G3 stock ~100 Hz bounds (approx 10,000 us) */
@@ -59,7 +59,7 @@ struct rk_jit_band {
 struct rk_jit_ring {
     uint32_t enabled;         /* 0/1 toggled by opt-in JIT viewer */
     uint32_t reader_slot;     /* 1-based NV12 canvas slot pinned by JIT consumer */
-    uint32_t span_rows;       /* configured micro-stripe source rows (2, 4, or 8) */
+    uint32_t span_rows;       /* canonical producer micro-stripe rows (currently 2) */
     uint32_t shown_spans;     /* spans written JIT into safe scanout windows */
     uint32_t coalesced_spans; /* stale intermediate generations skipped in favor of newest */
     uint32_t deferred_spans;  /* spans deferred out of unsafe active scanout zones */
@@ -74,6 +74,19 @@ struct rk_jit_ring {
     uint32_t age_hist[RK_JIT_AGE_BINS];
     struct rk_jit_band bands[RK_JIT_MAX_BANDS];
 };
+
+/* NV12 scaling clamps future taps to end, but can read preceding luma/chroma rows.
+ * Conservatively require two preceding chroma pairs (four luma rows), including
+ * both luma rows of every UV pair. Missing data retains the previous display band. */
+static inline int rk_jit_rows_ready(const uint8_t *written, unsigned height,
+                                    unsigned first, unsigned end)
+{
+    if (!written || first >= end || end > height || (first & 1u) || (end & 1u)) return 0;
+    unsigned support = first >= 4u ? first - 4u : 0u;
+    for (unsigned row = support; row < end; ++row)
+        if (!written[row]) return 0;
+    return 1;
+}
 
 static inline uint32_t rk_jit_clamp_span_rows(uint32_t rows)
 {

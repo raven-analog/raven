@@ -992,19 +992,19 @@ static void beam_offer_row(const struct rk_cvbs_line *l, unsigned slot_idx,
     }
 }
 
-/* Publish latest-generation micro-spans (2/4/8 source rows) into bounded per-band metadata
+/* Publish canonical two-row micro-spans into bounded per-band metadata
  * independently of FIFO order, field boundaries, or VTX sync lock (preserves real static). */
 static void jit_offer_row(const struct rk_cvbs_line *l, unsigned slot_idx,
                           unsigned row, unsigned height, u32 field)
 {
     if (!g_shared_canvas || (height != 240u && height != 288u) || row >= height) return;
     if (!ld_acq(&g_shared_canvas->jit.enabled)) return;
-    uint32_t span = rk_jit_clamp_span_rows(
-        __atomic_load_n(&g_shared_canvas->jit.span_rows, __ATOMIC_RELAXED));
+    /* Canonical two-row bands avoid mixed-size overlapping metadata across fields. */
+    const uint32_t span = RK_JIT_SPAN_ROWS_MIN;
     unsigned end = row + 1u;
     if ((end % span) != 0u && end != height) return;
     unsigned first = (row / span) * span;
-    if (first >= end) return;
+    if (first >= end || !rk_jit_rows_ready(g_field_written, height, first, end)) return;
     unsigned band_idx = first / RK_JIT_SPAN_ROWS_MIN;
     if (band_idx >= RK_JIT_MAX_BANDS) return;
 

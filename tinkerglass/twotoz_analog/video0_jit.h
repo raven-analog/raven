@@ -62,6 +62,7 @@ struct v0_jit_state {
     uint32_t cubic_cost_us;
     uint32_t bilin_cost_us;
     uint32_t next_wait_us;
+    uint64_t age_report_us;
 
     pthread_t worker_tid;
     pthread_mutex_t state_mu;
@@ -310,20 +311,27 @@ static int v0_jit_render_band(struct v0_jit_state *jit, struct rk_jit_ring *ring
         __atomic_store_n(&ring->scaler_ema_us, jit->cubic_cost_us, __ATOMIC_RELAXED);
     }
 
-    uint32_t next_span = rk_jit_adaptive_span_rows(jit->cubic_cost_us, jit->jitter_ema_us,
-                                                   jit->clock.period_us);
-    __atomic_store_n(&ring->span_rows, next_span, __ATOMIC_RELAXED);
+    /* Keep producer geometry canonical; future adaptive work may coalesce adjacent
+     * canonical bands in the consumer without changing publication ownership. */
 
     if (b->ready_us && t1 >= b->ready_us) {
         uint32_t age = (uint32_t)(t1 - b->ready_us);
         rk_jit_hist_record(ring, age);
-        __atomic_store_n(&ring->age_p50_us, rk_jit_hist_pct_us(ring->age_hist, 5000u), __ATOMIC_RELAXED);
-        __atomic_store_n(&ring->age_p95_us, rk_jit_hist_pct_us(ring->age_hist, 9500u), __ATOMIC_RELAXED);
-        __atomic_store_n(&ring->age_p99_us, rk_jit_hist_pct_us(ring->age_hist, 9900u), __ATOMIC_RELAXED);
     }
     __atomic_add_fetch(&ring->shown_spans, 1u, __ATOMIC_RELAXED);
     jit->completed_us = t1;
     return 1;
+}
+
+/* Called by the view housekeeping path under state_mu, never the deadline worker. */
+static void v0_jit_publish_age_stats(struct v0_jit_state *jit, struct rk_jit_ring *ring, uint64_t now)
+{
+    if (jit->age_report_us && now >= jit->age_report_us && now - jit->age_report_us < 1000000u)
+        return;
+    jit->age_report_us = now;
+    __atomic_store_n(&ring->age_p50_us, rk_jit_hist_pct_us(ring->age_hist, 5000u), __ATOMIC_RELAXED);
+    __atomic_store_n(&ring->age_p95_us, rk_jit_hist_pct_us(ring->age_hist, 9500u), __ATOMIC_RELAXED);
+    __atomic_store_n(&ring->age_p99_us, rk_jit_hist_pct_us(ring->age_hist, 9900u), __ATOMIC_RELAXED);
 }
 
 static void v0_jit_update(struct v0_jit_state *jit, struct rk_jit_ring *ring,

@@ -1101,6 +1101,7 @@ static int run_video0_loop(struct menu_start *start, int lock_fd)
                         active_now ? RAVEN_ACTIVE : RAVEN_SYNCING;
                     if (vm.m.beam_state != state) { vm.m.beam_state = state; vm.dirty = 1; }
                     if (shared_canvas) {
+                        v0_jit_publish_age_stats(&jit, &shared_canvas->jit, loop_us);
                         uint32_t p50 = __atomic_load_n(&shared_canvas->jit.age_p50_us, __ATOMIC_RELAXED);
                         uint32_t p99 = __atomic_load_n(&shared_canvas->jit.age_p99_us, __ATOMIC_RELAXED);
                         uint32_t bilin = __atomic_load_n(&shared_canvas->jit.bilinear_spans, __ATOMIC_RELAXED);
@@ -1279,7 +1280,8 @@ static int run_video0_loop(struct menu_start *start, int lock_fd)
                     __atomic_store_n(&jit.worker_height, height, __ATOMIC_RELEASE);
                 else if (!aspect.crop && V0.active && shared_canvas && height && !jit.fallback_whole)
                     v0_jit_update(&jit, &shared_canvas->jit, &shared_canvas->beam, height);
-                worker_owns_field = (jit.front != NULL && jit.active);
+                /* The submitted front owns VIDEO0 during arming as well as active scanout. */
+                worker_owns_field = (jit.front != NULL);
                 if (!worker_owns_field && jit.seed && rk_jit_clock_is_stock_100hz(&jit.clock) &&
                     jit.g3_qualified && !jit.fallback_whole) {
                     seed_ret_before = v0_returned_count();
