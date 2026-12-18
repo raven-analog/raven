@@ -462,32 +462,68 @@ static inline void v0_bilinear_map_init(struct v0_bilinear_map *map, unsigned wi
     map->neon_valid = 1;
 }
 
-#ifdef __aarch64__
-/* Exact separable quarter-phase bilinear math, retaining full precision until
- * the final rounded /16. No full-size intermediate rows, no per-pixel division. */
-static inline void v0_bilinear_row_neon(const struct v0_bilinear_map *map,
-                                        const uint8_t *in0, const uint8_t *in1,
-                                        unsigned uv, unsigned w1, uint8_t *out)
+/* Two horizontal rows in Q2 (0..1020); never round before vertical
+ * interpolation. A pair of adjacent source rows always maps to distinct
+ * entries modulo 2. Scope the cache to a single pinned span. */
+struct v0_bilinear_rows {
+    uint16_t row[2][1920] __attribute__((aligned(64)));
+    unsigned tag[2];
+};
+
+static inline void v0_bilinear_horizontal(const struct v0_bilinear_map *map,
+                                          const uint8_t *in, unsigned uv, uint16_t *out)
 {
-    const uint16_t w0 = (uint16_t)(4u - w1), yw1 = (uint16_t)w1;
+#ifdef __aarch64__
     const uint8x16_t four = vdupq_n_u8(4u);
     for (unsigned x = 0; x < map->width; x += 16u) {
         const struct v0_bilinear_taps *t = &map->taps[uv][x / 16u];
-        uint8x16_t s0 = vld1q_u8(in0 + t->offset), s1 = vld1q_u8(in1 + t->offset);
-        uint8x16_t ia = vld1q_u8(t->a), ib = vld1q_u8(t->b);
+        uint8x16_t src = vld1q_u8(in + t->offset);
+        uint8x16_t a = vqtbl1q_u8(src, vld1q_u8(t->a));
+        uint8x16_t b = vqtbl1q_u8(src, vld1q_u8(t->b));
         uint8x16_t frac = vld1q_u8(t->frac), inv = vsubq_u8(four, frac);
-        uint8x16_t a0 = vqtbl1q_u8(s0, ia), b0 = vqtbl1q_u8(s0, ib);
-        uint8x16_t a1 = vqtbl1q_u8(s1, ia), b1 = vqtbl1q_u8(s1, ib);
-        uint16x8_t h0l = vmlal_u8(vmull_u8(vget_low_u8(a0), vget_low_u8(inv)), vget_low_u8(b0), vget_low_u8(frac));
-        uint16x8_t h0h = vmlal_high_u8(vmull_high_u8(a0, inv), b0, frac);
-        uint16x8_t h1l = vmlal_u8(vmull_u8(vget_low_u8(a1), vget_low_u8(inv)), vget_low_u8(b1), vget_low_u8(frac));
-        uint16x8_t h1h = vmlal_high_u8(vmull_high_u8(a1, inv), b1, frac);
-        uint16x8_t lo = vmlaq_n_u16(vmulq_n_u16(h0l, w0), h1l, yw1);
-        uint16x8_t hi = vmlaq_n_u16(vmulq_n_u16(h0h, w0), h1h, yw1);
-        vst1q_u8(out + x, vrshrn_high_n_u16(vrshrn_n_u16(lo, 4), hi, 4));
+        vst1q_u16(out + x, vmlal_u8(vmull_u8(vget_low_u8(a), vget_low_u8(inv)),
+                                   vget_low_u8(b), vget_low_u8(frac)));
+        vst1q_u16(out + x + 8u, vmlal_high_u8(vmull_high_u8(a, inv), b, frac));
     }
-}
+#else
+    /* Host uses exactly the same tap map, including the bounded gathers. */
+    for (unsigned x = 0; x < map->width; x += 16u) {
+        const struct v0_bilinear_taps *t = &map->taps[uv][x / 16u];
+        const uint8_t *src = in + t->offset;
+        for (unsigned k = 0; k < 16u; ++k)
+            out[x+k] = (uint16_t)(src[t->a[k]] * (4u - t->frac[k]) + src[t->b[k]] * t->frac[k]);
+    }
 #endif
+}
+
+static inline void v0_bilinear_vertical(const uint16_t *a, const uint16_t *b,
+                                        unsigned width, unsigned w1, uint8_t *out)
+{
+    const unsigned w0 = 4u - w1;
+    unsigned x = 0;
+#ifdef __aarch64__
+    for (; x + 16u <= width; x += 16u) {
+        uint16x8_t lo = vmlaq_n_u16(vmulq_n_u16(vld1q_u16(a+x), (uint16_t)w0),
+                                  vld1q_u16(b+x), (uint16_t)w1);
+        uint16x8_t hi = vmlaq_n_u16(vmulq_n_u16(vld1q_u16(a+x+8u), (uint16_t)w0),
+                                  vld1q_u16(b+x+8u), (uint16_t)w1);
+        vst1q_u8(out+x, vrshrn_high_n_u16(vrshrn_n_u16(lo, 4), hi, 4));
+    }
+#endif
+    for (; x < width; ++x) out[x] = (uint8_t)((a[x] * w0 + b[x] * w1 + 8u) >> 4);
+}
+
+static inline const uint16_t *v0_bilinear_get_row(struct v0_bilinear_rows *rows,
+                                                  const struct v0_bilinear_map *map,
+                                                  const uint8_t *base, unsigned row, unsigned uv)
+{
+    const unsigned slot = row & 1u;
+    if (rows->tag[slot] != row) {
+        v0_bilinear_horizontal(map, base + (size_t)row * 640u, uv, rows->row[slot]);
+        rows->tag[slot] = row;
+    }
+    return rows->row[slot];
+}
 
 /* Deadline-aware bilinear NV12 plane scaler used only when scanout slack prevents bicubic.
  * Preserves source center alignment, vshift, padding, and live OSD/menu blending callbacks. */
@@ -504,6 +540,8 @@ static inline void v0_resample_bilinear_cached(unsigned out_width, const uint8_t
     unsigned max_row = avail_end && avail_end < height ? avail_end : height;
     const int shift = uv ? 0 : (v0_vshift < -3 ? -3 : (v0_vshift > 3 ? 3 : v0_vshift));
     unsigned panel = 1080u >> uv, pad = (1920u - out_width) / 2u;
+    struct v0_bilinear_rows rows;
+    rows.tag[0] = rows.tag[1] = ~0u;
 
     for (unsigned y = top; y < bottom; y++) {
         int q = (int)(((2u * y + 1u) * height * 2u + panel / 2u) / panel) - 2 - shift;
@@ -522,12 +560,11 @@ static inline void v0_resample_bilinear_cached(unsigned out_width, const uint8_t
             memset(row_full, uv ? 128 : 16, pad);
             memset(row_full + 1920u - pad, uv ? 128 : 16, pad);
         }
-#ifdef __aarch64__
         if (map && map->width == out_width && map->neon_valid) {
-            v0_bilinear_row_neon(map, in0, in1, uv, w1, out);
-        } else
-#endif
-        if (uv) {
+            const uint16_t *a = v0_bilinear_get_row(&rows, map, src_base, r0, uv);
+            const uint16_t *b = v0_bilinear_get_row(&rows, map, src_base, r1, uv);
+            v0_bilinear_vertical(a, b, out_width, w1, out);
+        } else if (uv) {
             unsigned cw = out_width / 2u;
             for (unsigned cx = 0; cx < cw; cx++) {
                 uint32_t sx_q = xq ? xq[cx] : (cx * 320u * 4u + cw / 2u) / cw;

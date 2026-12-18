@@ -18,6 +18,7 @@
 #include "rk_beam.h"
 
 #define RK_JIT_MAX_BANDS            144u   /* covers PAL 288 rows at minimum 2-row micro-stripes */
+#define RK_JIT_MASK_WORDS            ((RK_JIT_MAX_BANDS + 31u) / 32u)
 #define RK_JIT_SPAN_ROWS_MIN        2u
 #define RK_JIT_SPAN_ROWS_DEF        2u
 #define RK_JIT_SPAN_ROWS_MAX        8u
@@ -120,24 +121,29 @@ static inline void rk_jit_band_write(struct rk_jit_ring *ring, unsigned idx,
     struct rk_jit_band *b = &ring->bands[idx];
     uint32_t s = __atomic_load_n(&b->seq, __ATOMIC_RELAXED);
     if (s & 1u) s++;
-    __atomic_store_n(&b->seq, s + 1u, __ATOMIC_RELEASE);
-    uint32_t next_gen = b->gen + 1u;
+    __atomic_store_n(&b->seq, s + 1u, __ATOMIC_RELAXED);
+    /* Publish odd before any payload store, including on weakly ordered ARM. */
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    uint32_t next_gen = __atomic_load_n(&b->gen, __ATOMIC_RELAXED) + 1u;
     if (!next_gen) next_gen = 1u;
-    b->gen = next_gen;
-    b->field = src->field;
-    b->slot_gen = src->slot_gen;
-    b->slot = src->slot;
-    b->row = src->row;
-    b->end = src->end;
-    b->height = src->height;
-    b->vshift = src->vshift;
-    b->luma_sad = src->luma_sad;
-    b->locked = src->locked;
-    b->ready_us = src->ready_us;
+    __atomic_store_n(&b->gen, next_gen, __ATOMIC_RELAXED);
+#define RK_JIT_STORE(F) __atomic_store_n(&b->F, src->F, __ATOMIC_RELAXED)
+    RK_JIT_STORE(field);
+    RK_JIT_STORE(slot_gen);
+    RK_JIT_STORE(slot);
+    RK_JIT_STORE(row);
+    RK_JIT_STORE(end);
+    RK_JIT_STORE(height);
+    RK_JIT_STORE(vshift);
+    RK_JIT_STORE(luma_sad);
+    RK_JIT_STORE(locked);
+    RK_JIT_STORE(ready_us);
+#undef RK_JIT_STORE
     __atomic_store_n(&b->seq, s + 2u, __ATOMIC_RELEASE);
 }
 
-/* Wait-free seqlock snapshot of latest generation for band `idx`. Returns 1 when consistent & valid. */
+/* Read only the payload, never a non-atomic copy of seq or concurrently
+ * updated fields. Bounded retries; a contended slot stays pending. */
 static inline int rk_jit_band_read(const struct rk_jit_ring *ring, unsigned idx,
                                    struct rk_jit_band *out)
 {
@@ -146,12 +152,65 @@ static inline int rk_jit_band_read(const struct rk_jit_ring *ring, unsigned idx,
     for (unsigned tries = 0u; tries < 4u; tries++) {
         uint32_t s0 = __atomic_load_n(&b->seq, __ATOMIC_ACQUIRE);
         if (s0 & 1u) continue;
-        *out = *b;
+#define RK_JIT_LOAD(F) out->F = __atomic_load_n(&b->F, __ATOMIC_RELAXED)
+        RK_JIT_LOAD(gen);
+        RK_JIT_LOAD(field);
+        RK_JIT_LOAD(slot_gen);
+        RK_JIT_LOAD(slot);
+        RK_JIT_LOAD(row);
+        RK_JIT_LOAD(end);
+        RK_JIT_LOAD(height);
+        RK_JIT_LOAD(vshift);
+        RK_JIT_LOAD(luma_sad);
+        RK_JIT_LOAD(locked);
+        RK_JIT_LOAD(ready_us);
+#undef RK_JIT_LOAD
+        __atomic_thread_fence(__ATOMIC_ACQUIRE);
         uint32_t s1 = __atomic_load_n(&b->seq, __ATOMIC_ACQUIRE);
-        if (s0 == s1)
+        if (s0 == s1) {
+            out->seq = s1;
             return out->gen != 0u && out->slot >= 1u && out->slot <= RK_BEAM_CANVAS_SLOTS;
+        }
     }
     return 0;
+}
+
+/* The local snapshot doubles as a cache of committed seqlock versions.
+ * No cross-process ABI additions, bitmap writes or producer-side wakeup cost.
+ * On contention discard the local snapshot and retry next time. */
+static inline int rk_jit_band_refresh(const struct rk_jit_ring *ring, unsigned idx,
+                                      struct rk_jit_band *snap)
+{
+    if (!ring || !snap || idx >= RK_JIT_MAX_BANDS) return 0;
+    uint32_t seq = __atomic_load_n(&ring->bands[idx].seq, __ATOMIC_ACQUIRE);
+    if (!(seq & 1u) && seq == snap->seq && (snap->gen || !seq))
+        return 0; /* unchanged, including initially empty bands */
+    if (!rk_jit_band_read(ring, idx, snap)) {
+        snap->gen = 0u;
+        snap->seq = UINT32_MAX;
+        return 0;
+    }
+    return 1;
+}
+
+static inline void rk_jit_pending_mark(uint32_t *mask, unsigned i)
+{
+    mask[i / 32u] |= (uint32_t)1u << (i % 32u);
+}
+static inline void rk_jit_pending_clear(uint32_t *mask, unsigned i)
+{
+    mask[i / 32u] &= ~((uint32_t)1u << (i % 32u));
+}
+static inline unsigned rk_jit_pending_next(const uint32_t *mask, unsigned first, unsigned limit)
+{
+    if (limit > RK_JIT_MAX_BANDS) limit = RK_JIT_MAX_BANDS;
+    if (first >= limit) return limit;
+    unsigned w = first / 32u;
+    uint32_t bits = mask[w] & (UINT32_MAX << (first % 32u));
+    while (!bits && ++w < (limit + 31u) / 32u) bits = mask[w];
+    if (!bits) return limit;
+    unsigned i = w * 32u + (unsigned)__builtin_ctz(bits);
+    return i < limit ? i : limit;
 }
 
 /* Cheap low-overhead luma SAD (scaled x16 per sampled pixel, stride 4 px) between valid
@@ -275,8 +334,8 @@ static inline unsigned rk_jit_panel_row(unsigned row, unsigned src_height)
 /* Deadline-driven Earliest-Deadline-First + starvation-bounded + motion-coherence band picker.
  * Scans pending bands without any strict FIFO blocking across field boundaries.
  * Returns index in [0..num_bands-1], or -1 if none ready right now (setting *out_wait_us). */
-static inline int rk_jit_pick_next_band(const struct rk_jit_band *bands,
-                                        const uint32_t *rendered_gen,
+static inline int rk_jit_pick_next_pending(const struct rk_jit_band *bands,
+                                        const uint32_t *rendered_gen, const uint32_t *pending,
                                         unsigned num_bands, unsigned src_height,
                                         const struct rk_beam_clock *clock, uint64_t now_us,
                                         uint32_t cubic_cost_us, uint32_t bilin_cost_us,
@@ -292,7 +351,9 @@ static inline int rk_jit_pick_next_band(const struct rk_jit_band *bands,
     struct rk_jit_opportunity best_opp = {0};
     uint32_t min_wait = UINT32_MAX;
 
-    for (unsigned i = 0u; i < num_bands; i++) {
+    for (unsigned i = pending ? rk_jit_pending_next(pending, 0u, num_bands) : 0u;
+         i < num_bands;
+         i = pending ? rk_jit_pending_next(pending, i + 1u, num_bands) : i + 1u) {
         const struct rk_jit_band *b = &bands[i];
         if (!b->gen || b->gen == rendered_gen[i] || b->height != src_height) continue;
         if (b->end <= b->row || b->end > src_height) continue;
@@ -348,6 +409,20 @@ static inline int rk_jit_pick_next_band(const struct rk_jit_band *bands,
         *out_wait_us = min_wait;
     }
     return best_idx;
+}
+
+/* Reference / simulations may still enumerate the whole table. */
+static inline int rk_jit_pick_next_band(const struct rk_jit_band *bands,
+                                        const uint32_t *rendered_gen,
+                                        unsigned num_bands, unsigned src_height,
+                                        const struct rk_beam_clock *clock, uint64_t now_us,
+                                        uint32_t cubic_cost_us, uint32_t bilin_cost_us,
+                                        uint32_t jitter_guard_us, int coherence_enable,
+                                        struct rk_jit_opportunity *out_opp, uint32_t *out_wait_us)
+{
+    return rk_jit_pick_next_pending(bands, rendered_gen, NULL, num_bands, src_height, clock, now_us,
+                                    cubic_cost_us, bilin_cost_us, jitter_guard_us, coherence_enable,
+                                    out_opp, out_wait_us);
 }
 
 #endif

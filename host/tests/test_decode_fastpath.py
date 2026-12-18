@@ -1,0 +1,141 @@
+"""Exact decoder kernels: scalar oracle against the selected host/NEON path."""
+from pathlib import Path
+import importlib.util
+import shutil
+import subprocess
+import sys
+
+ROOT = Path(__file__).resolve().parents[2]
+
+
+def test_exact_decode_kernels(tmp_path):
+    src = tmp_path / "exact_decode.c"
+    exe = tmp_path / "exact_decode"
+    src.write_text(r'''
+#include <assert.h>
+#include <string.h>
+#include "rk_cvbs_demod.c"
+
+static void test_q12(void)
+{
+    for (int sign = -25939; sign <= 25939; sign += 51878) {
+        for (int i = -128; i < 128; i += 8) {
+            int8_t samples[8];
+            int16_t got[8];
+            for (int j = 0; j < 8; ++j) samples[j] = (int8_t)(i + j);
+#if RK_NEON
+            vst1q_s16(got, rk_decode_q12x8(vld1_s8(samples), (int16_t)sign));
+#else
+            for (int j = 0; j < 8; ++j) got[j] = rk_decode_q12((uint8_t)samples[j], sign);
+#endif
+            for (int j = 0; j < 8; ++j) {
+                int32_t ref = (samples[j] * sign + 128) >> 8;
+                int32_t mulh = (((int32_t)samples[j] * 128) * sign + 16384) >> 15;
+                assert(got[j] == ref && mulh == ref);
+            }
+        }
+    }
+}
+
+static void test_luma(void)
+{
+    int16_t input[CVBS_OUT_W], got[CVBS_OUT_W];
+    for (unsigned i = 0; i < CVBS_OUT_W; ++i)
+        input[i] = (int16_t)((i * 19723u + 12345u) & 65535u);
+    rk_pq_tables();
+    assert(rk_decode_luma_pairs(g_pq_taps[1][2], g_pq_taps[1][3]) == 1u);
+    assert(rk_decode_luma_pairs(g_pq_taps[4][2], g_pq_taps[4][3]) == 2u);
+    assert(rk_decode_luma_pairs(g_pq_taps[8][2], g_pq_taps[8][3]) == 3u);
+    for (int k = 1; k <= 8; ++k) {
+        memcpy(got, input, sizeof got);
+        rk_pq_luma(got, k * RK_PQ_ONE / 8);
+        for (int x = 0; x < CVBS_OUT_W; ++x) {
+            int32_t acc = input[x] * g_pq_taps[k][0];
+            for (int t = 1; t <= 3; ++t) {
+                int a = x - t < 0 ? 0 : x - t;
+                int b = x + t >= CVBS_OUT_W ? CVBS_OUT_W - 1 : x+t;
+                acc += (input[a] + input[b]) * g_pq_taps[k][t];
+            }
+            assert(got[x] == (int16_t)((acc + 8192) >> 14));
+        }
+    }
+}
+
+static void test_short_lines(void)
+{
+    static fm_cvbs_demod_t demod;
+    static int16_t lb[2048 + 4];
+    int16_t y[CVBS_OUT_W], k[CVBS_OUT_W], cp[CVBS_OUT_W], cq[CVBS_OUT_W];
+    int16_t tail[8];
+    const unsigned prefix_cases[] = {0, 1, 7, 8, 31, 127, 500, 639, 640};
+    for (int i = 0; i < 2052; ++i) lb[i] = (int16_t)((i * 3137u) % 20001u - 10000u);
+    for (int pal = 0; pal <= 1; ++pal) {
+        fm_cvbs_init(&demod, 15360000u, 1);
+        rk_fx_tables(&demod, 15360000u, pal);
+        rk_fx_pixel(743.625f, 0.5f * 15360000.0f / (pal ? 4433618.75f : 3579545.45f),
+                    TWO_PI_F * (pal ? 4433618.75f : 3579545.45f) / 15360000.0f,
+                    0, &tail[0], &tail[1], &tail[2], &tail[3], &tail[4], &tail[5], &tail[6], &tail[7]);
+        for (unsigned n = 0; n < sizeof(prefix_cases)/sizeof(prefix_cases[0]); ++n) {
+            int prefix = (int)prefix_cases[n];
+            rk_fx_comb_chroma(lb, TX.i0, TX.f0, TX.ip, TX.fp, TX.in, TX.fn,
+                              prefix, tail, TX.c, TX.s, y, k, cp, cq);
+            for (int x = 0; x < CVBS_OUT_W; ++x) {
+                int t = x >= prefix;
+                int32_t raw = rk_fx_lerp(lb, t ? tail[0] : TX.i0[x], t ? tail[1] : TX.f0[x]);
+                int32_t rp = rk_fx_lerp(lb, t ? tail[2] : TX.ip[x], t ? tail[3] : TX.fp[x]);
+                int32_t rn = rk_fx_lerp(lb, t ? tail[4] : TX.in[x], t ? tail[5] : TX.fn[x]);
+                int32_t ya = (2 * raw + rp + rn + 2) >> 2;
+                int32_t col = raw - ya;
+                assert(y[x] == ya && k[x] == col);
+                int32_t p = (col * (t ? tail[6] : TX.c[x]) + 8192) >> 14;
+                int32_t q = (col * (t ? tail[7] : TX.s[x]) + 8192) >> 14;
+                assert(cp[x] == p && cq[x] == q);
+            }
+            /* Detail-disabled path may skip ccol without changing the other outputs. */
+            int16_t y2[CVBS_OUT_W], p2[CVBS_OUT_W], q2[CVBS_OUT_W];
+            rk_fx_comb_chroma(lb, TX.i0, TX.f0, TX.ip, TX.fp, TX.in, TX.fn,
+                              prefix, tail, TX.c, TX.s, y2, NULL, p2, q2);
+            assert(!memcmp(y,y2,sizeof y) && !memcmp(cp,p2,sizeof cp) && !memcmp(cq,q2,sizeof cq));
+        }
+    }
+}
+
+static void test_rotation(void)
+{
+    int16_t p[CVBS_OUT_W], q[CVBS_OUT_W];
+    int32_t u[CVBS_OUT_W], v[CVBS_OUT_W];
+    for (unsigned x = 0; x < CVBS_OUT_W; ++x) {
+        p[x] = (int16_t)(x * 3217u);
+        q[x] = (int16_t)(x * 7151u);
+    }
+    int32_t coefs[][2] = {{10036,0},{-10036,0},{7096,-7096},{0,10036},{320,-431}};
+    for (unsigned i=0;i<sizeof coefs/sizeof coefs[0];++i) {
+        int32_t a=coefs[i][0],b=coefs[i][1];
+        for(int flip=0;flip<=1;++flip) {
+            rk_fx_rotate(p,q,a,b,flip,u,v);
+            for(unsigned x=0;x<CVBS_OUT_W;++x) {
+                int32_t ue=((int32_t)p[x]*a+(int32_t)q[x]*b+2048)>>12;
+                int32_t ve=((int32_t)p[x]*b-(int32_t)q[x]*a+2048)>>12;
+                if(flip) ve=-ve;
+                if(ue>65535)ue=65535;else if(ue < -65535)ue=-65535;
+                if(ve>65535)ve=65535;else if(ve < -65535)ve=-65535;
+                assert(u[x]==ue && v[x]==ve);
+            }
+        }
+    }
+}
+
+int main(void)
+{
+    test_q12();
+    test_luma();
+    test_short_lines();
+    test_rotation();
+    return 0;
+}
+''', encoding="utf-8")
+    cc = [sys.executable, "-m", "ziglang", "cc"] if importlib.util.find_spec("ziglang") else [shutil.which("cc") or "cc"]
+    subprocess.run([*cc, "-O2", "-UNDEBUG", "-Wall", "-Wextra",
+                    f"-I{ROOT / 'device'}", f"-I{ROOT / 'third_party' / 'opendji' / 'sdr'}",
+                    str(src), "-o", str(exe)], check=True)
+    subprocess.run([str(exe)], check=True)

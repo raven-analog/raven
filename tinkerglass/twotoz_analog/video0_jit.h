@@ -23,6 +23,7 @@
 #include <unistd.h>
 #ifndef _WIN32
 #include <poll.h>
+#include <sys/select.h>
 #include <sys/eventfd.h>
 #endif
 #include "rk_jit.h"
@@ -353,6 +354,7 @@ static void v0_jit_update(struct v0_jit_state *jit, struct rk_jit_ring *ring,
                           const struct rk_beam_ring *beam_ring, unsigned height)
 {
     if (!jit || !ring || !jit->g3_qualified) return;
+    jit->next_wait_us = 2000u; /* bounded housekeeping wakeup even on early returns */
     if (jit->cost_failed) {
         jit->fallback_whole = 1;
         if (jit->front) v0_jit_release_front(jit);
@@ -419,12 +421,16 @@ static void v0_jit_update(struct v0_jit_state *jit, struct rk_jit_ring *ring,
     v0_bilinear_map_init(&v0_bilinear_filter_g, v0_width);
     v0_filter_init(&v0_filter_g, v0_width);
 
-    /* Snapshot latest generation metadata without any FIFO stalling. */
+    /* Cheap seq-only check for the unchanged majority; copy new metadata
+     * only once and enumerate actual pending spans on subsequent EDF picks. */
     unsigned num_bands = (height + RK_JIT_SPAN_ROWS_MIN - 1u) / RK_JIT_SPAN_ROWS_MIN;
     if (num_bands > RK_JIT_MAX_BANDS) num_bands = RK_JIT_MAX_BANDS;
+    uint32_t pending[RK_JIT_MASK_WORDS] = {0};
     for (unsigned i = 0u; i < num_bands; i++) {
-        if (!rk_jit_band_read(ring, i, &jit->snap[i]))
-            jit->snap[i].gen = 0u;
+        (void)rk_jit_band_refresh(ring, i, &jit->snap[i]);
+        if (jit->snap[i].gen && jit->snap[i].gen != jit->rendered_gen[i] &&
+            jit->snap[i].height == height)
+            rk_jit_pending_mark(pending, i);
     }
 
     for (unsigned step = 0u; step < 8u; step++) {
@@ -433,7 +439,7 @@ static void v0_jit_update(struct v0_jit_state *jit, struct rk_jit_ring *ring,
         uint32_t wait_us = 2000u;
         uint32_t cubic_bound = rk_jit_cost_bound_us(RK_JIT_CUBIC_COST_DEF_US, jit->cubic_peak_us);
         uint32_t bilin_bound = rk_jit_cost_bound_us(RK_JIT_BILIN_COST_DEF_US, jit->bilin_peak_us);
-        int idx = rk_jit_pick_next_band(jit->snap, jit->rendered_gen, num_bands, height,
+        int idx = rk_jit_pick_next_pending(jit->snap, jit->rendered_gen, pending, num_bands, height,
                                         &jit->clock, now, cubic_bound, bilin_bound,
                                         jit->jitter_ema_us, 1, &opp, &wait_us);
         jit->next_wait_us = wait_us;
@@ -448,20 +454,50 @@ static void v0_jit_update(struct v0_jit_state *jit, struct rk_jit_ring *ring,
         int rendered = v0_jit_render_band(jit, ring, beam_ring, b, height, opp.use_bilinear, opp.deadline_us);
         if (rendered < 0) {
             __atomic_add_fetch(&ring->deferred_spans, 1u, __ATOMIC_RELAXED);
+            jit->next_wait_us = 50u; /* recompute safe window, don't default to 5 ms */
             break; /* pin/scheduling overhead exhausted deadline; keep latest generation pending */
         }
         if (skipped) __atomic_add_fetch(&ring->coalesced_spans, skipped, __ATOMIC_RELAXED);
         jit->rendered_gen[idx] = b->gen; /* successful write or stale/reused slot */
+        rk_jit_pending_clear(pending, (unsigned)idx);
         if (jit->cost_failed) {
             jit->fallback_whole = 1;
             v0_jit_release_front(jit);
             __atomic_add_fetch(&ring->fallback_frames, 1u, __ATOMIC_RELAXED);
+            jit->next_wait_us = 2000u;
             break;
         }
     }
+    /* A complete eight-span slice must not turn a pending ninth span into
+     * a default 5-ms sleep. Yield briefly, then refresh newest generations. */
+    if (!jit->next_wait_us)
+        jit->next_wait_us = rk_jit_pending_next(pending, 0u, num_bands) < num_bands ? 50u : 2000u;
 }
 
 #ifndef _WIN32
+/* POSIX sub-ms timeout; the clock observation pipe can also wake the worker.
+ * Fall back to poll for the uncommon fd >= FD_SETSIZE case. No busy spin. */
+static int v0_jit_wait(struct v0_jit_state *jit)
+{
+    uint32_t us = jit->next_wait_us;
+    if (!us) us = 50u;
+    if (us > 5000u) us = 5000u;
+    int wake_fd = jit->wake_in_fd, clock_fd = jit->clock_fd;
+    if (wake_fd >= 0 && wake_fd < FD_SETSIZE && clock_fd < FD_SETSIZE) {
+        fd_set readfds;
+        FD_ZERO(&readfds);
+        FD_SET(wake_fd, &readfds);
+        if (clock_fd >= 0) FD_SET(clock_fd, &readfds);
+        struct timespec timeout = { .tv_sec = 0, .tv_nsec = (long)us * 1000L };
+        int nfd = (wake_fd > clock_fd ? wake_fd : clock_fd) + 1;
+        int n = pselect(nfd, &readfds, NULL, NULL, &timeout, NULL);
+        return n > 0 && FD_ISSET(wake_fd, &readfds);
+    }
+    struct pollfd fds[2] = {{ .fd = wake_fd, .events = POLLIN },
+                            { .fd = clock_fd, .events = POLLIN }};
+    return poll(fds, 2, (int)((us + 999u) / 1000u)) > 0 && (fds[0].revents & POLLIN);
+}
+
 static void *v0_jit_worker_thread(void *arg)
 {
     struct v0_jit_state *jit = (struct v0_jit_state *)arg;
@@ -469,12 +505,9 @@ static void *v0_jit_worker_thread(void *arg)
     if (pthread_setschedparam(pthread_self(), SCHED_FIFO, &sp) != 0)
         (void)setpriority(PRIO_PROCESS, 0, -16);
     while (!jit->stop_req) {
-        int timeout_ms = (jit->next_wait_us && jit->next_wait_us < 10000u)
-            ? (int)((jit->next_wait_us + 999u) / 1000u) : 5;
-        struct pollfd pfd = { .fd = jit->wake_in_fd, .events = POLLIN };
-        int r = poll(&pfd, 1, timeout_ms);
+        int wake_ready = v0_jit_wait(jit);
         if (jit->stop_req) break;
-        if (r > 0 && (pfd.revents & POLLIN)) {
+        if (wake_ready) {
             uint64_t wake;
             (void)read(jit->wake_in_fd, &wake, sizeof(wake));
         }

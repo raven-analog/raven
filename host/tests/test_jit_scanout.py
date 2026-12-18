@@ -131,6 +131,30 @@ static uint8_t g_dst_y[V0_PANEL_H][2048];
 static uint8_t g_dst_uv[V0_PANEL_H / 2][2048];
 
 int main(void) {
+    /* Version cache and sparse iteration: no lost newest generation, including
+     * an interrupted snapshot and the final PAL band. */
+    static struct rk_jit_ring meta;
+    struct rk_jit_band local = {0};
+    struct rk_jit_band src = { .slot = 1u, .row = 286u, .end = 288u, .height = 288u, .field = 1u };
+    assert(!rk_jit_band_refresh(&meta, 143u, &local));
+    rk_jit_band_write(&meta, 143u, &src);
+    assert(rk_jit_band_refresh(&meta, 143u, &local) && local.gen == 1u);
+    assert(!rk_jit_band_refresh(&meta, 143u, &local) && local.gen == 1u);
+    __atomic_store_n(&meta.bands[143].seq, 3u, __ATOMIC_RELAXED);
+    assert(!rk_jit_band_refresh(&meta, 143u, &local) && !local.gen);
+    src.field = 2u;
+    rk_jit_band_write(&meta, 143u, &src);
+    assert(rk_jit_band_refresh(&meta, 143u, &local) && local.gen == 2u && local.field == 2u);
+    uint32_t mask[RK_JIT_MASK_WORDS] = {0};
+    rk_jit_pending_mark(mask, 31u);
+    rk_jit_pending_mark(mask, 32u);
+    rk_jit_pending_mark(mask, 143u);
+    assert(rk_jit_pending_next(mask, 0u, 144u) == 31u);
+    assert(rk_jit_pending_next(mask, 32u, 144u) == 32u);
+    rk_jit_pending_clear(mask, 32u);
+    assert(rk_jit_pending_next(mask, 32u, 144u) == 143u);
+    assert(rk_jit_pending_next(mask, 32u, 120u) == 120u);
+
     /* Double buffer limits active owners, not allocation/retirement. */
     assert(v0_double_buffer_available());
     V0.buf[0].state = V0_QUEUED;
@@ -171,6 +195,12 @@ int main(void) {
                 v0_resample_bilinear(w, test_input, H, H, 36u, 48u, uv, ref_out, 1920u, NULL, NULL, NULL);
                 v0_resample_bilinear_cached(w, test_input, H, H, 36u, 48u, uv, map_out, 1920u, NULL, NULL, NULL, &map);
                 assert(!memcmp(ref_out + 36u * 1920u, map_out + 36u * 1920u, 12u * 1920u));
+                /* A growing JIT source clamps to the actual published row;
+                 * repeated cached rows must not read future pixels. */
+                unsigned avail = 11u;
+                v0_resample_bilinear(w, test_input, H, avail, 0u, 72u, uv, ref_out, 1920u, NULL, NULL, NULL);
+                v0_resample_bilinear_cached(w, test_input, H, avail, 0u, 72u, uv, map_out, 1920u, NULL, NULL, NULL, &map);
+                assert(!memcmp(ref_out, map_out, 72u * 1920u));
             }
         }
     }
@@ -331,7 +361,17 @@ int main(void) {
                     int pick = rk_jit_pick_next_band(sim_bands, ren_gen, nb, H, &sim_clk, t,
                                                      cubic_cost + jit_cpu, bilin_cost + jit_cpu,
                                                      RK_JIT_JITTER_BASE_US, 1, &sopp, &wait_us);
+                    uint32_t p_mask[RK_JIT_MASK_WORDS] = {0};
+                    for (unsigned bi = 0u; bi < nb; ++bi)
+                        if (sim_bands[bi].gen && sim_bands[bi].gen != ren_gen[bi])
+                            rk_jit_pending_mark(p_mask, bi);
+                    struct rk_jit_opportunity sparse = {0};
+                    uint32_t sparse_wait = 500u;
+                    int sparse_pick = rk_jit_pick_next_pending(sim_bands, ren_gen, p_mask, nb, H, &sim_clk, t,
+                        cubic_cost + jit_cpu, bilin_cost + jit_cpu, RK_JIT_JITTER_BASE_US, 1, &sparse, &sparse_wait);
+                    assert(sparse_pick == pick && sparse_wait == wait_us);
                     if (pick >= 0) {
+                        assert(sparse.deadline_us == sopp.deadline_us && sparse.use_bilinear == sopp.use_bilinear);
                         uint32_t dur = (sopp.use_bilinear ? bilin_cost : cubic_cost) + jit_cpu;
                         unsigned wtop = rk_scale_row_start(sim_bands[pick].row, H, RK_BEAM_PANEL_ROWS);
                         unsigned wbot = rk_scale_row_start(sim_bands[pick].end, H, RK_BEAM_PANEL_ROWS);
@@ -390,7 +430,7 @@ int main(void) {
     res = subprocess.run(cmd, capture_output=True, text=True)
     assert res.returncode == 0, f"compile failed:\n{res.stdout}\n{res.stderr}"
     run = subprocess.run([str(exe)], capture_output=True, text=True)
-    assert run.returncode == 0, f"binary failed ({run.returncode}):\n{run.stdout}\n{res.stderr}"
+    assert run.returncode == 0, f"binary failed ({run.returncode}):\n{run.stdout}\n{run.stderr}\n{res.stderr}"
     assert run.stdout.count("hazards=0") == 6
     print(run.stdout.strip())
 
