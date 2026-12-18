@@ -157,8 +157,6 @@ int main(void) {
     rows[4] = 1;
     assert(rk_canvas_bridge_pair(&repair, rows, 288, 4));
     assert(repair.y[4*w] == 90); /* preserve the good line */
-    assert(!rk_jit_catch_up(7, 0) && rk_jit_catch_up(8, 0));
-    assert(rk_jit_catch_up(4, 1) && !rk_jit_catch_up(3, 1));
 
     static struct rk_jit_ring meta;
     struct rk_jit_band local = {0};
@@ -221,13 +219,13 @@ int main(void) {
             for (int shift = -3; shift <= 3; shift += 3) {
                 v0_vshift = shift;
                 v0_resample_bilinear(w, test_input, H, H, 36u, 48u, uv, ref_out, 1920u, NULL, NULL, NULL);
-                v0_resample_bilinear_cached(w, test_input, H, H, 36u, 48u, uv, map_out, 1920u, NULL, NULL, NULL, &map);
+                v0_resample_bilinear_cached(w, test_input, H, 0u, H, 36u, 48u, uv, map_out, 1920u, NULL, NULL, NULL, &map);
                 assert(!memcmp(ref_out + 36u * 1920u, map_out + 36u * 1920u, 12u * 1920u));
                 /* A growing JIT source clamps to the actual published row;
                  * repeated cached rows must not read future pixels. */
                 unsigned avail = 11u;
                 v0_resample_bilinear(w, test_input, H, avail, 0u, 72u, uv, ref_out, 1920u, NULL, NULL, NULL);
-                v0_resample_bilinear_cached(w, test_input, H, avail, 0u, 72u, uv, map_out, 1920u, NULL, NULL, NULL, &map);
+                v0_resample_bilinear_cached(w, test_input, H, 0u, avail, 0u, 72u, uv, map_out, 1920u, NULL, NULL, NULL, &map);
                 assert(!memcmp(ref_out, map_out, 72u * 1920u));
             }
         }
@@ -322,14 +320,28 @@ int main(void) {
                                          RK_JIT_JITTER_BASE_US, &opp));
     assert(opp.edge_us == 1020000u && !opp.safe_now);
 
+    struct rk_jit_band fixed = { .bw20 = 1u };
+    for (unsigned isolated = 0; isolated <= 1; ++isolated) {
+        fixed.pair_only = isolated;
+        for (unsigned slack = 50; slack <= 500; slack += 50) {
+            assert(rk_jit_band_window(&fixed, &clk, dl - slack, top, bot,
+                                      220u, 150u, 40u, RK_JIT_JITTER_BASE_US, &opp));
+            assert(opp.quality == RK_JIT_BILINEAR);
+            assert(opp.safe_now == (slack >= 150));
+        }
+    }
+
     static struct rk_nv12_pixels src_px;
     memset(src_px.y, 180, sizeof(src_px.y));
     memset(src_px.uv, 112, sizeof(src_px.uv));
     memset(g_dst_y, 0, sizeof(g_dst_y));
     memset(g_dst_uv, 0, sizeof(g_dst_uv));
-    v0_scale_nv12_span_bilinear(src_px.y, src_px.uv, 240u, 40u,
+    memset(src_px.y, 0, 24u * 640u);
+    memset(src_px.uv, 0, 12u * 640u);
+    v0_scale_nv12_span_bilinear(src_px.y, src_px.uv, 240u, 24u, 40u,
                                 108u, 144u, 54u, 72u,
                                 &g_dst_y[0][0], &g_dst_uv[0][0], 2048u);
+    assert(g_dst_y[108][500] == 180 && g_dst_uv[54][500] == 112);
     assert(g_dst_y[120][500] == 180 && g_dst_uv[60][500] == 112);
     assert(g_dst_y[107][500] == 0 && g_dst_y[144][500] == 0);
 
@@ -372,6 +384,11 @@ int main(void) {
     assert(shared.jit.shown_spans == 1u && jit.causal_spans == 1u);
     assert(jit.rendered_gen[20u / RK_JIT_SPAN_ROWS_MIN] == 2u);
     assert(g_dst_y[90][400] > 0);
+    assert(jit.output_rows == 18u && !v0_jit_take_output(&jit));
+    jit.output_rows += 60u * V0_PANEL_H;
+    assert(v0_jit_take_output(&jit) == 60u && jit.output_rows == 18u);
+    jit.output_rows += V0_PANEL_H - 18u;
+    assert(v0_jit_take_output(&jit) == 1u && !v0_jit_take_output(&jit));
     v0_jit_stop(&jit, &shared.jit);
 
     /* 5. Excessive jitter triggers coherent stock-100Hz whole-field fallback without crashing */
@@ -380,11 +397,31 @@ int main(void) {
     jit.clock = clk;
     jit.jitter_ema_us = RK_JIT_JITTER_MAX_US + 500u;
     jit.front = &front_buf;
-    for (unsigned k = 0; k < RK_JIT_MAX_CONSEC_UNSAFE; k++) {
+    for (unsigned k = 0; k < 100u; k++) {
         jit.clock.edge_us = v0_now_us();
         v0_jit_update(&jit, &shared.jit, &shared.beam, 240u);
     }
+    assert(!jit.fallback_whole && jit.front == &front_buf);
+    jit.unsafe_since_us = v0_now_us() - RK_JIT_CLOCK_LOST_US;
+    v0_jit_update(&jit, &shared.jit, &shared.beam, 240u);
     assert(jit.fallback_whole == 1 && jit.front == NULL && shared.jit.fallback_frames >= 1u);
+    v0_jit_stop(&jit, &shared.jit);
+
+    v0_jit_start(&jit, &shared.jit);
+    jit.cost_failed = 1;
+#ifndef _WIN32
+    int fds[2];
+    assert(pipe(fds) == 0 && fcntl(fds[0], F_SETFL, O_NONBLOCK) == 0);
+    jit.clock_fd = fds[0];
+    struct v0_jit_clock_msg clock_sample = { .clock = clk };
+    assert(write(fds[1], &clock_sample, sizeof clock_sample) == sizeof clock_sample);
+#endif
+    v0_jit_update(&jit, &shared.jit, &shared.beam, 240u);
+    assert(jit.fallback_whole && !shared.jit.enabled);
+#ifndef _WIN32
+    assert(read(fds[0], &clock_sample, sizeof clock_sample) < 0 && errno == EAGAIN);
+    close(fds[1]);
+#endif
     v0_jit_stop(&jit, &shared.jit);
 
     /* 6. Discrete-event simulation across PAL & NTSC, all phases (0..9ms), micro-stripes (2/4/8),

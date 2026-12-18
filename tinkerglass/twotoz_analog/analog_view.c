@@ -1261,6 +1261,7 @@ static int run_video0_loop(struct menu_start *start, int lock_fd)
                 else if (!aspect.crop && V0.active && shared_canvas && height && !jit.fallback_whole)
                     v0_jit_update(&jit, &shared_canvas->jit, &shared_canvas->beam, height);
                 /* The submitted front owns VIDEO0 during arming as well as active scanout. */
+                fps.output += v0_jit_take_output(&jit);
                 worker_owns_field = (jit.front != NULL);
                 if (!worker_owns_field && jit.seed && rk_jit_clock_is_stock_100hz(&jit.clock) &&
                     jit.g3_qualified && !jit.fallback_whole) {
@@ -1474,7 +1475,7 @@ static int run_video0_loop(struct menu_start *start, int lock_fd)
         int frame_fd = shared_sequence ? (beam_wake_fd >= 0 ? beam_wake_fd : canvas_event) : frame_watch;
         if (frame_fd >= 0) {
             int clk_fd = (use_beam == 3)
-                ? (jit.fallback_whole ? -1 : jit.clock_fd)
+                ? (jit.worker_up ? -1 : jit.clock_fd)
                 : (beam.failed ? -1 : beam.clock_fd);
             struct pollfd pfd[] = {{.fd = frame_fd, .events = POLLIN},
                                   {.fd = clk_fd, .events = POLLIN},

@@ -42,7 +42,7 @@ struct v0_jit_state {
 
     struct rk_beam_clock clock;
     uint32_t jitter_ema_us;
-    uint32_t consec_unsafe;
+    uint64_t unsafe_since_us;
     int fallback_whole;
     int g3_qualified;
     int active;
@@ -67,7 +67,7 @@ struct v0_jit_state {
     uint32_t causal_peak_us;
     uint32_t causal_spans;
     int cost_failed;
-    int catch_up;
+    uint32_t output_rows; /* committed panel luma rows, drained under state_mu */
     uint32_t next_wait_us;
     uint64_t age_report_us;
 
@@ -314,7 +314,7 @@ static int v0_jit_render_band(struct v0_jit_state *jit, struct rk_jit_ring *ring
                                   top_y, bot_y, top_uv, bot_uv,
                                   jit->front->y, jit->front->uv, jit->front->stride);
     } else if (quality == RK_JIT_BILINEAR) {
-        v0_scale_nv12_span_bilinear(px->y, px->uv, height, b->end,
+        v0_scale_nv12_span_bilinear(px->y, px->uv, height, b->pair_only ? b->row : 0u, b->end,
                                     top_y, bot_y, top_uv, bot_uv,
                                     jit->front->y, jit->front->uv, jit->front->stride);
     } else {
@@ -356,10 +356,20 @@ static int v0_jit_render_band(struct v0_jit_state *jit, struct rk_jit_ring *ring
     }
     __atomic_add_fetch(&ring->shown_spans, 1u, __ATOMIC_RELAXED);
     jit->completed_us = t1;
+    if (t1 <= deadline_us) jit->output_rows += bot_y - top_y;
     /* Cannot undo an already-completed overrun. Stop active writes for this JIT
      * session rather than continue on an unqualified cost assumption. */
     if (t1 > deadline_us) jit->cost_failed = 1;
     return 1;
+}
+
+/* A JIT front is submitted once. Count successful scanout coverage in
+ * field equivalents, carrying fractional fields across FPS intervals. */
+static unsigned v0_jit_take_output(struct v0_jit_state *jit)
+{
+    unsigned fields = jit->output_rows / V0_PANEL_H;
+    jit->output_rows %= V0_PANEL_H;
+    return fields;
 }
 
 /* Snapshot under state_mu. A completion newer than an earlier clock sample
@@ -386,11 +396,6 @@ static void v0_jit_update(struct v0_jit_state *jit, struct rk_jit_ring *ring,
 {
     if (!jit || !ring || !jit->g3_qualified) return;
     jit->next_wait_us = 2000u; /* bounded housekeeping wakeup even on early returns */
-    if (jit->cost_failed) {
-        jit->fallback_whole = 1;
-        if (jit->front) v0_jit_release_front(jit);
-        return;
-    }
     if (jit->clock_fd >= 0) {
         struct v0_jit_clock_msg sample = {0};
         ssize_t n;
@@ -408,6 +413,14 @@ static void v0_jit_update(struct v0_jit_state *jit, struct rk_jit_ring *ring,
         }
     }
 
+    /* Always drain the nonblocking clock pipe first. Otherwise a readable
+     * pipe spins the FIFO worker and starves whole-field presentation. */
+    if (jit->cost_failed) {
+        __atomic_store_n(&ring->enabled, 0u, __ATOMIC_RELEASE);
+        jit->fallback_whole = 1;
+        if (jit->front) v0_jit_release_front(jit);
+        return;
+    }
     if (height != 240u && height != 288u) {
         if (jit->front) v0_jit_release_front(jit);
         return;
@@ -423,14 +436,17 @@ static void v0_jit_update(struct v0_jit_state *jit, struct rk_jit_ring *ring,
                    jit->clock.edge_us && now >= jit->clock.edge_us &&
                    now - jit->clock.edge_us <= 4u * jit->clock.period_us;
     if (!clock_ok) {
-        if (++jit->consec_unsafe >= RK_JIT_MAX_CONSEC_UNSAFE) {
+        /* Thousands of band notifications can arrive in a second. Count
+         * elapsed loss of clock, never wakeups. No writes during uncertainty. */
+        if (!jit->unsafe_since_us) jit->unsafe_since_us = now;
+        if (!jit->fallback_whole && now - jit->unsafe_since_us >= RK_JIT_CLOCK_LOST_US) {
             jit->fallback_whole = 1;
             v0_jit_release_front(jit);
             __atomic_add_fetch(&ring->fallback_frames, 1u, __ATOMIC_RELAXED);
         }
         return;
     }
-    jit->consec_unsafe = 0u;
+    jit->unsafe_since_us = 0u;
     jit->fallback_whole = 0;
 
     if (!jit->front) {
@@ -457,16 +473,13 @@ static void v0_jit_update(struct v0_jit_state *jit, struct rk_jit_ring *ring,
     unsigned num_bands = (height + RK_JIT_SPAN_ROWS_MIN - 1u) / RK_JIT_SPAN_ROWS_MIN;
     if (num_bands > RK_JIT_MAX_BANDS) num_bands = RK_JIT_MAX_BANDS;
     uint32_t pending[RK_JIT_MASK_WORDS] = {0};
-    unsigned pending20 = 0;
     for (unsigned i = 0u; i < num_bands; i++) {
         (void)rk_jit_band_refresh(ring, i, &jit->snap[i]);
         if (jit->snap[i].gen && jit->snap[i].gen != jit->rendered_gen[i] &&
             jit->snap[i].height == height) {
             rk_jit_pending_mark(pending, i);
-            pending20 += jit->snap[i].bw20 != 0;
         }
     }
-    jit->catch_up = rk_jit_catch_up(pending20, jit->catch_up);
 
     for (unsigned step = 0u; step < 8u; step++) {
         now = v0_now_us();
@@ -475,9 +488,6 @@ static void v0_jit_update(struct v0_jit_state *jit, struct rk_jit_ring *ring,
         uint32_t cubic_bound = rk_jit_cost_bound_us(RK_JIT_CUBIC_COST_DEF_US, jit->cubic_peak_us);
         uint32_t bilin_bound = rk_jit_cost_bound_us(RK_JIT_BILIN_COST_DEF_US, jit->bilin_peak_us);
         uint32_t causal_bound = rk_jit_cost_bound_us(RK_JIT_CAUSAL_COST_DEF_US, jit->causal_peak_us);
-        /* Leave deadline and cache-flush guards intact. Use the faster
-         * measured tier only when the 20 MHz backlog warrants it. */
-        if (jit->catch_up && bilin_bound < cubic_bound) cubic_bound = UINT32_MAX;
         int idx = rk_jit_pick_next_pending_tiers(jit->snap, jit->rendered_gen, pending, num_bands, height,
                                         &jit->clock, now, cubic_bound, bilin_bound, causal_bound,
                                         jit->jitter_ema_us, 1, &opp, &wait_us);
@@ -500,6 +510,7 @@ static void v0_jit_update(struct v0_jit_state *jit, struct rk_jit_ring *ring,
         jit->rendered_gen[idx] = b->gen; /* successful write or stale/reused slot */
         rk_jit_pending_clear(pending, (unsigned)idx);
         if (jit->cost_failed) {
+            __atomic_store_n(&ring->enabled, 0u, __ATOMIC_RELEASE);
             jit->fallback_whole = 1;
             v0_jit_release_front(jit);
             __atomic_add_fetch(&ring->fallback_frames, 1u, __ATOMIC_RELAXED);

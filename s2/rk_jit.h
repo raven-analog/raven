@@ -37,7 +37,7 @@
 
 #define RK_JIT_SAD_MOTION_THRESH    192u   /* 16x mean luma SAD (~12 counts/px) indicating motion */
 #define RK_JIT_COHERENCE_DEFER_US   1200u  /* strictly bounded local motion deferral cap */
-#define RK_JIT_MAX_CONSEC_UNSAFE    10u
+#define RK_JIT_CLOCK_LOST_US        100000u /* elapsed time, independent of producer wake rate */
 
 #define RK_JIT_AGE_BINS             64u
 #define RK_JIT_AGE_BIN_US           250u   /* 0..16 ms in 250 us bins */
@@ -99,13 +99,6 @@ static inline int rk_jit_rows_ready(const uint8_t *written, unsigned height,
     for (unsigned row = support; row < end; ++row)
         if (!written[row]) return 0;
     return 1;
-}
-
-/* Eight pairs are about 1 ms of PAL/NTSC input. Shed cubic work at one
- * worker slice of backlog and restore it below half that threshold. */
-static inline int rk_jit_catch_up(unsigned pending20, int previous)
-{
-    return pending20 >= (previous ? 4u : 8u);
 }
 
 /* Conservative session high-water estimate, separate from the reporting EMA.
@@ -372,6 +365,19 @@ static inline unsigned rk_jit_panel_row(unsigned row, unsigned src_height)
     return (row * RK_BEAM_PANEL_ROWS + src_height - 1u) / src_height;
 }
 
+/* 20 MHz has a fixed bilinear path. If it cannot meet this deadline,
+ * wait for a safe window. Pair-only reads are clamped by the scaler. */
+static inline int rk_jit_band_window(const struct rk_jit_band *b,
+                                     const struct rk_beam_clock *clock, uint64_t now,
+                                     unsigned top, unsigned bottom, uint32_t cubic,
+                                     uint32_t bilin, uint32_t causal, uint32_t jitter,
+                                     struct rk_jit_opportunity *opp)
+{
+    return rk_jit_safe_opportunity_tiers(clock, now, top, bottom,
+        b->bw20 ? UINT32_MAX : cubic, bilin, b->bw20 ? UINT32_MAX : causal,
+        !b->bw20 && b->pair_only, jitter, opp);
+}
+
 /* Deadline-driven Earliest-Deadline-First + starvation-bounded + motion-coherence band picker.
  * Scans pending bands without any strict FIFO blocking across field boundaries.
  * Returns index in [0..num_bands-1], or -1 if none ready right now (setting *out_wait_us). */
@@ -408,8 +414,8 @@ static inline int rk_jit_pick_next_pending_tiers(const struct rk_jit_band *bands
         if (wtop >= wbot) continue;
 
         struct rk_jit_opportunity opp = {0};
-        if (!rk_jit_safe_opportunity_tiers(clock, now_us, wtop, wbot,
-                    cubic_cost_us, bilin_cost_us, causal_cost_us, b->pair_only, jitter_guard_us, &opp))
+        if (!rk_jit_band_window(b, clock, now_us, wtop, wbot,
+                    cubic_cost_us, bilin_cost_us, causal_cost_us, jitter_guard_us, &opp))
             continue;
 
         if (!opp.safe_now) {
@@ -425,8 +431,8 @@ static inline int rk_jit_pick_next_pending_tiers(const struct rk_jit_band *bands
                 unsigned ptop = rk_jit_panel_row(prev->row, src_height);
                 unsigned pbot = (rk_jit_panel_row(prev->end, src_height) + 1u) & ~1u;
                 struct rk_jit_opportunity popp = {0};
-                if (rk_jit_safe_opportunity_tiers(clock, now_us, ptop, pbot,
-                       cubic_cost_us, bilin_cost_us, causal_cost_us, prev->pair_only, jitter_guard_us, &popp) &&
+                if (rk_jit_band_window(prev, clock, now_us, ptop, pbot,
+                       cubic_cost_us, bilin_cost_us, causal_cost_us, jitter_guard_us, &popp) &&
                     !popp.safe_now && popp.wait_us <= RK_JIT_COHERENCE_DEFER_US &&
                     opp.slack_us > (int32_t)(popp.wait_us + 250u)) {
                     if (popp.wait_us < min_wait) min_wait = popp.wait_us;

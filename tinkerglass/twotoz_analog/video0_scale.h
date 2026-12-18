@@ -526,10 +526,10 @@ static inline const uint16_t *v0_bilinear_get_row(struct v0_bilinear_rows *rows,
     return rows->row[slot];
 }
 
-/* Deadline-aware bilinear NV12 plane scaler used only when scanout slack prevents bicubic.
+/* Bilinear NV12 scaler. Clamp both ends to the available source rows.
  * Preserves source center alignment, vshift, padding, and live OSD/menu blending callbacks. */
 static inline void v0_resample_bilinear_cached(unsigned out_width, const uint8_t *src_base,
-                                        unsigned height, unsigned avail_end,
+                                        unsigned height, unsigned avail_first, unsigned avail_end,
                                         unsigned top, unsigned bottom,
                                         unsigned uv, uint8_t *dst, unsigned stride,
                                         void *ctx, int (*active)(void *, unsigned, unsigned),
@@ -546,7 +546,7 @@ static inline void v0_resample_bilinear_cached(unsigned out_width, const uint8_t
 
     for (unsigned y = top; y < bottom; y++) {
         int q = (int)(((2u * y + 1u) * height * 2u + panel / 2u) / panel) - 2 - shift;
-        if (q < 0) q = 0;
+        if (q < (int)avail_first * 4) q = (int)avail_first * 4;
         if (q > (int)(max_row - 1u) * 4) q = (int)(max_row - 1u) * 4;
         unsigned r0 = (unsigned)q / 4u;
         unsigned r1 = (r0 + 1u < max_row) ? (r0 + 1u) : r0;
@@ -661,7 +661,7 @@ static inline void v0_resample_bilinear(unsigned out_width, const uint8_t *src_b
                                         int (*active)(void *, unsigned, unsigned),
                                         void (*blend)(void *, unsigned, unsigned, uint8_t *))
 {
-    v0_resample_bilinear_cached(out_width, src_base, height, avail_end, top, bottom, uv,
+    v0_resample_bilinear_cached(out_width, src_base, height, 0u, avail_end, top, bottom, uv,
                                 dst, stride, ctx, active, blend, NULL);
 }
 #endif
