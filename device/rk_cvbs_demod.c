@@ -419,20 +419,26 @@ static int rk_acc_burst(float *acc_c, float *acc_s, float amp2, uint64_t start, 
     const int follows = g_acc.last && k1 >= 1u && k1 <= 2u &&
                         d + (uint64_t)line_len / 16u > k1 * (uint64_t)line_len &&
                         d < k1 * (uint64_t)line_len + (uint64_t)line_len / 16u;
+    int field_blank = 0;
     if (!follows) {
         /* Normal vertical blank has no burst observations (NTSC ~23 lines).
          * Keep amplitude/confidence across a bounded, consecutive field
-         * boundary; reacquire phase from the current burst. A real gap,
+         * boundary; PAL must reacquire line class, NTSC can predict phase. A real gap,
          * skipped field or standard change still resets the entire controller. */
         const unsigned height = is_pal ? 288u : 240u;
-        const int field_blank = g_acc.last && rk_smart_color_field_blank(g_acc.field, g_acc.row,
+        field_blank = g_acc.last && rk_smart_color_field_blank(g_acc.field, g_acc.row,
                                         field, row, height, k1);
         if (g_acc.last && !field_blank) {
             __builtin_memset(&g_acc, 0, sizeof(g_acc));
             g_acc.standard = standard;
         }
-        g_acc.mvalid[0] = g_acc.mvalid[1] = 0;
-        g_acc.turn = 0.0f;
+        /* NTSC burst runs continuously through a normal vertical blank.
+         * Retain its phasor/turn so a bad first burst cannot seed bad hue.
+         * PAL's alternating class needs a new seed after blanking. */
+        if (!field_blank || is_pal) {
+            g_acc.mvalid[0] = g_acc.mvalid[1] = 0;
+            g_acc.turn = 0.0f;
+        }
         g_acc.cls = 0;
     } else if (is_pal) {
         g_acc.cls ^= (int)(k1 & 1u);
@@ -462,6 +468,13 @@ static int rk_acc_burst(float *acc_c, float *acc_s, float amp2, uint64_t start, 
         const float sr2 = ar + pr, si2 = ai + pi;
         const float coh = (sr2 * sr2 + si2 * si2) / (2.0f * (amp2 + pr * pr + pi * pi) + 1e-20f);
         usable = coh >= RK_ACC_COHERENT;
+    }
+    /* At a normal NTSC blank, use the previous phasor to validate a new
+     * seed rather than carry a long extrapolation into the next field.
+     * If the first burst is corrupt, keep the predictor until valid evidence. */
+    if (field_blank && !is_pal && usable) {
+        k = 0;
+        g_acc.turn = 0.0f;
     }
     const int was_locked = g_acc.regulation.locked;
     const int colour_locked = rk_smart_color_update(&g_acc.regulation, usable, amp2, nom2, (unsigned)g_acc_hold);

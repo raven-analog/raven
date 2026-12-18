@@ -207,9 +207,10 @@ def write_inputs(out: Path) -> list[Case]:
 
 # Phase C4: the decoder has one path (the fixed-point sync and pixel stages fed the receive blocks
 # in place), so there is no float reference to compare with any more. Its output is pinned
-# instead: GOLDEN holds what the C3 decoder gave for every case (the output that was checked
-# against the float reference in C1-C3), and every build must reproduce it bit for bit. Edges are
-# also checked against the true line starts the inputs were generated with.
+# instead: GOLDEN originally pinned what the C3 decoder gave for each case. SmartColor's
+# intentional chroma changes update the eight coloured pixel references; noise, field lengths,
+# summary and sync-edge hashes remain unchanged. Every build must reproduce the reviewed
+# reference bit for bit. Edges are also checked against the generated true line starts.
 GOLDEN = ROOT / "host" / "tests" / "data" / "c4_golden.json"
 SYNC_EDGE_TOLERANCE = 2          # samples: an edge further off the true line start is "off"
 # per case that locks: the most edges off the true line start (%), and the largest error (samples)

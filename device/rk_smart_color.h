@@ -29,7 +29,7 @@ static inline void rk_smart_color_reset(struct rk_smart_color *c)
 }
 
 /* Only a normal vertical blank between adjacent complete fields may retain
- * confidence and amplitude. No stale phase is carried over this boundary. */
+ * confidence and amplitude. The caller handles standard-specific phase continuity. */
 static inline int rk_smart_color_field_blank(unsigned last_field, unsigned last_row,
                                              unsigned field, unsigned row,
                                              unsigned height, uint64_t elapsed_lines)
