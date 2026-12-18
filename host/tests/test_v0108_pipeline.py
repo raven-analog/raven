@@ -59,6 +59,9 @@ void quad8_iq(const uint32_t *rec, uint32_t *out, unsigned n, const uint32_t lan
 void quad8_iq_avg(const uint32_t *rec, uint32_t *out, unsigned n, const uint32_t lanes[5], uint32_t *previous)
 { (void)rec; (void)out; (void)n; (void)lanes; (void)previous; }
 
+void quad8_iq_skip(const uint32_t *rec, uint32_t *out, unsigned n, const uint32_t lanes[5], uint32_t *previous)
+{ (void)rec; (void)out; (void)n; (void)lanes; (void)previous; }
+
 #ifndef POINTS
 #define POINTS 32u
 #endif

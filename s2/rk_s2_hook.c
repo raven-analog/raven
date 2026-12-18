@@ -1571,7 +1571,7 @@ RK_COLD static void rk_sdr_task(void *arg)
             if (RK_SEARCH_BR != 0u) info[2] |= RK_FM_CAP_SEARCH_HOLD << 8;
             /* fast gain needs the held window and the profile's gain words + table */
             if (RK_GAIN_CHAINS != 0u && RK_SEARCH_BR != 0u) info[2] |= RK_FM_CAP_FAST_GAIN << 8;
-            /* 20 MHz pair-averaged IQ8X4 path is only qualified/advertised on G3 layout. */
+            /* 20 MHz SmartDecimator IQ8X4 path is only qualified/advertised on G3 layout. */
             if (g_cfg.layout == LAYOUT_G3) info[2] |= RK_FM_CAP_BW20 << 8;
             info[3] = XTASK_GET_TICK();
             memcpy(&info[4], k_profile_id, 32);

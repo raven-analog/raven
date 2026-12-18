@@ -12,11 +12,21 @@ enum { QUAD_BLOCK = 1024, QUAD_LUT_BITS = 6 };
 struct quad_state {
     uint32_t previous;
     uint32_t weights[4];
+    /* 20 MHz SmartDecimator decision for the next block. Zero means a fresh stream and
+     * deliberately selects the safe pair-average path for its first block. */
+    uint32_t smart_mode;
+};
+
+enum {
+    QUAD8_SMART_FIRST = 0,
+    QUAD8_SMART_SKIP = 1,
+    QUAD8_SMART_AVERAGE = 2,
 };
 
 /* IQ8X4 (Phase D, g3_1600 only): four chains of native signed 8-bit I/Q, one 8-byte record
  * per sample instant at bw=4 (16 bytes at bw=5: stride 4 words, two samples of which the
- * kernel uses the first). Byte order chain a's I in byte 2a, Q in byte 2a + 1: reported by
+ * SmartDecimator averages or retains the first). Byte order chain a's I in byte 2a, Q in byte
+ * 2a + 1: reported by
  * upstream tinkerglass (IQP_FMT_IQ8X4, fw 1600, 2026-12-09), not yet seen on our unit.
  * quad8_layout_matches is the gate that rejects anything else seen so far (IQ16 words). */
 enum { QUAD8_RECORD_BYTES = 8 };
@@ -41,11 +51,14 @@ extern int32_t quad8_bias_q8;
 void quad8_lanes(const uint32_t weights[4], uint32_t lanes[5]);
 
 /* n combined samples (Im << 16 | Re, int16) per call into out (4 B each). stride_words 2
- * (bw=4) or 4 (bw=5: each pair's byte-wise mean). Returns the summed probe power. */
+ * is the original 10 MHz path. Stride 4 is the SmartDecimator 20 MHz path: each block uses
+ * the preceding block's causal high-band decision to select pair averaging or the even sample.
+ * Returns the summed probe power. */
 uint64_t quad8_iq_ring(struct quad_state *state, const uint32_t *ring, unsigned ring_n,
                        unsigned *position, uint32_t *out, unsigned samples, unsigned stride_words);
 void quad8_iq(const uint32_t *rec, uint32_t *out, unsigned n, const uint32_t lanes[5], uint32_t *previous);
 void quad8_iq_avg(const uint32_t *rec, uint32_t *out, unsigned n, const uint32_t lanes[5], uint32_t *previous);
+void quad8_iq_skip(const uint32_t *rec, uint32_t *out, unsigned n, const uint32_t lanes[5], uint32_t *previous);
 /* Demodulate packed I/Q into FM_S8. fm may start at iq for in-place conversion.
  * Carry previous across calls and reset it to zero after a discontinuity. */
 void quad_iq16_phase(const uint32_t *iq, uint8_t *fm, unsigned n, uint32_t *previous);

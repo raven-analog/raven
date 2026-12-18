@@ -1,5 +1,5 @@
 /* qemu-arm check (test_quad8_kernel_matches_on_arm), bit for bit:
- *   1. quad8_iq(_avg) (Thumb-2, quad_fm.S) == host/tests/data/quad8_ref.c, the scalar model the
+ *   1. quad8_iq(_avg/_skip) (Thumb-2, quad_fm.S) == host/tests/data/quad8_ref.c, the scalar model the
  *      host suite runs, with and without a random bias correction (lanes[4]);
  *   2. quad_iq16_phase (quad_phase.S) == the model's phase, in one call, split in three, and in
  *      place (the AP writes the FM over the CP's combined words);
@@ -10,6 +10,7 @@
 #include "quad.h"
 void quad8_iq_ref(const uint32_t*,uint32_t*,unsigned,const uint32_t*,uint32_t*);
 void quad8_iq_avg_ref(const uint32_t*,uint32_t*,unsigned,const uint32_t*,uint32_t*);
+void quad8_iq_skip_ref(const uint32_t*,uint32_t*,unsigned,const uint32_t*,uint32_t*);
 uint8_t quad8_phase_ref(uint32_t,uint32_t);
 static uint32_t iqa[4096], iqb[4096];
 static uint8_t c3[4096];
@@ -60,7 +61,10 @@ int main(void){
     if(trial%4==3 || (trial>=120 && trial%4==2)) lanes[4]=(uint32_t)(uint16_t)rnd(32767)|((uint32_t)(uint16_t)rnd(32767)<<16);
     unsigned n=N-(trial%5);
     uint32_t p1=0x11112222u, p2=p1;
-    if(avg){ quad8_iq_avg(rec,iqa,n,lanes,&p1); quad8_iq_avg_ref(rec,iqb,n,lanes,&p2);} else { quad8_iq(rec,iqa,n,lanes,&p1); quad8_iq_ref(rec,iqb,n,lanes,&p2);}
+    if(avg){
+      if(trial&2){ quad8_iq_skip(rec,iqa,n,lanes,&p1); quad8_iq_skip_ref(rec,iqb,n,lanes,&p2); }
+      else { quad8_iq_avg(rec,iqa,n,lanes,&p1); quad8_iq_avg_ref(rec,iqb,n,lanes,&p2); }
+    } else { quad8_iq(rec,iqa,n,lanes,&p1); quad8_iq_ref(rec,iqb,n,lanes,&p2);}
     if(memcmp(iqa,iqb,n*4)||p1!=p2){ bad++; printf("iq mismatch trial %d avg %d\n",trial,avg);}
     if (!split_phase_matches(iqa, n, trial % 2 ? 0u : 0x11112222u)) {
       bad++;

@@ -116,6 +116,7 @@ def test_stride4_quad8_iq_avg_layout_and_cp_pipe(tmp_path):
 
 static uint8_t g_ring[8192];
 static uint8_t g_out[8192];
+static unsigned g_iq_calls, g_avg_calls, g_skip_calls;
 
 #define RK_CP_MAILBOX 0u
 #define RK_CP_OUTPUT 0u
@@ -125,7 +126,7 @@ static uint8_t g_out[8192];
 
 /* Host scalar equivalent of quad8_iq + quad8_iq_avg (mirrors quad_fm.S rounding shadd8). */
 static void host_iq_kernel(const uint32_t *rec, uint32_t *out, unsigned n,
-                           const uint32_t lanes[5], uint32_t *prev, int avg) {
+                           const uint32_t lanes[5], uint32_t *prev, int mode) {
     int32_t wI[4], wQ[4];
     for (int a = 0; a < 4; a++) {
         wI[a] = (int16_t)(lanes[a] & 0xffffu);
@@ -135,12 +136,12 @@ static void host_iq_kernel(const uint32_t *rec, uint32_t *out, unsigned n,
     int32_t bIm = (int16_t)(lanes[4] >> 16);
     uint32_t last = 0u;
     for (unsigned k = 0; k < n; k++) {
-        const int8_t *r0 = (const int8_t *)(rec + (avg ? 4u : 2u) * k);
+        const int8_t *r0 = (const int8_t *)(rec + (mode ? 4u : 2u) * k);
         int32_t re = 0, im = 0;
         for (int a = 0; a < 4; a++) {
             int32_t xI = r0[2 * a];
             int32_t xQ = r0[2 * a + 1];
-            if (avg) {
+            if (mode == 1) {
                 const int8_t *r1 = r0 + 8;
                 /* ARM shadd8: (a + b) >> 1 floor arithmetic shift */
                 xI = (xI + (int32_t)r1[2 * a]) >> 1;
@@ -160,10 +161,16 @@ static void host_iq_kernel(const uint32_t *rec, uint32_t *out, unsigned n,
 }
 
 void quad8_iq(const uint32_t *rec, uint32_t *out, unsigned n, const uint32_t lanes[5], uint32_t *previous) {
+    g_iq_calls++;
     host_iq_kernel(rec, out, n, lanes, previous, 0);
 }
 void quad8_iq_avg(const uint32_t *rec, uint32_t *out, unsigned n, const uint32_t lanes[5], uint32_t *previous) {
+    g_avg_calls++;
     host_iq_kernel(rec, out, n, lanes, previous, 1);
+}
+void quad8_iq_skip(const uint32_t *rec, uint32_t *out, unsigned n, const uint32_t lanes[5], uint32_t *previous) {
+    g_skip_calls++;
+    host_iq_kernel(rec, out, n, lanes, previous, 2);
 }
 
 int main(void) {
@@ -173,23 +180,26 @@ int main(void) {
     assert(quad8_stride_from_cycles(15360u * 16u, 200000u, 200000u) == 4u);
 
     /* 2. Populate realistic 30.72 MS/s IQ8X4 records (4 chains active, 16-byte stride=4) */
-    uint32_t rng = 0x9e3779b9u;
     int8_t *bytes = (int8_t *)g_ring;
     for (unsigned i = 0; i < sizeof(g_ring); i += 16u) {
+        unsigned k = i / 16u;
+        unsigned pi = k < 256u ? k : 511u - k;
+        unsigned pq = ((k + 128u) & 511u);
+        pq = pq < 256u ? pq : 511u - pq;
         for (int a = 0; a < 4; a++) {
-            rng ^= rng << 13; rng ^= rng >> 17; rng ^= rng << 5;
-            int8_t ii = (int8_t)((rng & 0x3fu) - 32);
-            int8_t qq = (int8_t)(((rng >> 8) & 0x3fu) - 32);
+            int8_t ii = (int8_t)((int)(pi / 4u) - 32 + 2 * a);
+            int8_t qq = (int8_t)((int)(pq / 4u) - 32 - 2 * a);
             bytes[i + 2 * a] = ii;
             bytes[i + 2 * a + 1] = qq;
-            bytes[i + 8 + 2 * a] = (int8_t)(ii + (a & 1 ? 3 : -3));
-            bytes[i + 8 + 2 * a + 1] = (int8_t)(qq + (a & 1 ? -2 : 2));
+            bytes[i + 8 + 2 * a] = (int8_t)(ii + 1);
+            bytes[i + 8 + 2 * a + 1] = (int8_t)(qq - 1);
         }
     }
     assert(quad8_layout_matches((const uint32_t *)g_ring, 4u) == 1);
 
-    /* 3. Verify quad8_iq_ring supports 20 MHz stride=4 (quad8_iq_avg path) and rk_cp_serve
-     *    validates stride bounds cleanly (rejecting invalid stride=3, accepting 2/4 bounds). */
+    /* 3. SmartDecimator is causal. The first 20 MHz block averages safely, its low-risk
+     *    probe selects skip for the next block, and a high-risk next block selects average
+     *    only for the block after that. */
     struct quad_state st = {0};
     unsigned pos = 0u;
     uint32_t *out32 = (uint32_t *)g_out;
@@ -197,9 +207,36 @@ int main(void) {
                                  &pos, out32, 256u, 4u);
     assert(pos == 256u);
     assert(pwr > 0u);
+    assert(g_avg_calls == 1u && g_skip_calls == 0u && g_iq_calls == 0u);
+    assert(st.smart_mode == QUAD8_SMART_SKIP);
     uint32_t any_nz = 0u;
     for (unsigned k = 0; k < 256u; k++) any_nz |= out32[k];
     assert(any_nz != 0u);
+
+    /* Make the following half-ring pair-alternating/high-band. This block still skips because
+     * its decision came from the preceding low-risk block. */
+    for (unsigned k = 256u; k < 512u; ++k) {
+        int8_t *r = bytes + 16u * k;
+        for (unsigned b = 0u; b < 8u; ++b) { r[b] = 100; r[8u + b] = -100; }
+    }
+    pwr = quad8_iq_ring(&st, (const uint32_t *)g_ring, sizeof(g_ring) / 16u,
+                        &pos, out32, 256u, 4u);
+    assert(pwr > 0u && pos == 0u);
+    assert(g_avg_calls == 1u && g_skip_calls == 1u);
+    assert(st.smart_mode == QUAD8_SMART_AVERAGE);
+    pwr = quad8_iq_ring(&st, (const uint32_t *)g_ring, sizeof(g_ring) / 16u,
+                        &pos, out32, 256u, 4u);
+    assert(pwr > 0u && g_avg_calls == 2u && g_skip_calls == 1u);
+
+    /* The original 10 MHz stride-2 path still calls only quad8_iq. */
+    struct quad_state st10 = {0};
+    unsigned pos10 = 0u;
+    pwr = quad8_iq_ring(&st10, (const uint32_t *)g_ring, sizeof(g_ring) / 8u,
+                        &pos10, out32, 256u, 2u);
+    assert(pwr > 0u && pos10 == 256u && g_iq_calls == 1u);
+    assert(st10.smart_mode == QUAD8_SMART_FIRST);
+
+    /* 4. rk_cp_serve validates stride bounds cleanly (rejecting invalid stride=3). */
 
     struct rk_cp_job bad_job = {
         .ring = 0x732f0000u,

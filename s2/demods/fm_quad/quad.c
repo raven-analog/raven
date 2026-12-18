@@ -264,6 +264,39 @@ void quad8_lanes(const uint32_t weights[4], uint32_t lanes[5])
     lanes[4] = (uint32_t)(uint16_t)re | ((uint32_t)(uint16_t)im << 16);
 }
 
+/* Causal SmartDecimator alias-risk proxy for one 20 MHz block. The 3-tap QMF split has its
+ * crossover at half the 30.72 MS/s input Nyquist: [1,2,1] measures the low half which pair
+ * averaging keeps, [1,-2,1] the high half which aliases when only x0 is retained. The centres
+ * match QuadFusion's 32 weight probes and their neighbours share the kernel's cache lines.
+ * 2% is the conservative threshold used by the offline model. */
+static unsigned quad8_smart_mode(const uint32_t *rec, unsigned samples)
+{
+    if (samples < 64u)
+        return QUAD8_SMART_AVERAGE;
+    unsigned interval = samples / QUAD_POINTS;
+    unsigned step = interval * 4u;
+    const uint32_t *sample = rec + (interval / 2u) * 4u;
+    uint32_t low = 0u, high = 0u;
+    for (unsigned k = 0; k < QUAD_POINTS; ++k) {
+        const uint32_t *centre = sample + k * step;
+        for (unsigned a = 0; a < 4u; ++a) {
+            unsigned half = a >> 1, shift = 16u * (a & 1u);
+            uint32_t wm = centre[-2 + (int)half] >> shift;
+            uint32_t w0 = centre[half] >> shift;
+            uint32_t w1 = centre[2u + half] >> shift;
+            int32_t im = (int8_t)wm, qm = (int8_t)(wm >> 8);
+            int32_t i0 = (int8_t)w0, q0 = (int8_t)(w0 >> 8);
+            int32_t i1 = (int8_t)w1, q1 = (int8_t)(w1 >> 8);
+            int32_t li = im + 2 * i0 + i1, lq = qm + 2 * q0 + q1;
+            int32_t hi = im - 2 * i0 + i1, hq = qm - 2 * q0 + q1;
+            low += (uint32_t)(li * li + lq * lq);
+            high += (uint32_t)(hi * hi + hq * hq);
+        }
+    }
+    uint32_t total = low + high;
+    return total && high * 50u < total ? QUAD8_SMART_SKIP : QUAD8_SMART_AVERAGE;
+}
+
 uint64_t quad8_iq_ring(struct quad_state *state, const uint32_t *ring, unsigned ring_n,
                        unsigned *position, uint32_t *out, unsigned samples, unsigned stride_words)
 {
@@ -277,12 +310,21 @@ uint64_t quad8_iq_ring(struct quad_state *state, const uint32_t *ring, unsigned 
         if (count > ring_n - pos)
             count = ring_n - pos;
         const uint32_t *rec = ring + pos * stride_words;
+        unsigned smart_mode = state->smart_mode;
         uint32_t level = quad8_weights(state, rec, count, stride_words);
         quad8_lanes(state->weights, lanes);
-        if (stride_words == 4)
-            quad8_iq_avg(rec, out + done, count, lanes, &state->previous);
-        else
+        if (stride_words == 4u) {
+            state->smart_mode = quad8_smart_mode(rec, count);
+            if (smart_mode == QUAD8_SMART_SKIP)
+                quad8_iq_skip(rec, out + done, count, lanes, &state->previous);
+            else
+                quad8_iq_avg(rec, out + done, count, lanes, &state->previous);
+        } else {
+            /* The original 10 MHz route is unchanged. Make a later 20 MHz transition start
+             * conservatively even if the caller changes stride without resetting the stream. */
+            state->smart_mode = QUAD8_SMART_FIRST;
             quad8_iq(rec, out + done, count, lanes, &state->previous);
+        }
         power += (uint64_t)level * (count / 4u);
         done += count;
         pos += count;

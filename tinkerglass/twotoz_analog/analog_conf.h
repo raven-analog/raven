@@ -85,7 +85,7 @@ typedef struct {
     int aspect;     /* 0 Auto, 1 4:3, 2 16:9 */
     int topbar;     /* OSD Mode: 0 off, 1 auto (default), 2 classic, 3 rapid */
     int picture;    /* docs/PICTURE-PLAN.md: 0 auto (default), 1 sharp, 2 rescue */
-    int rf_bw;      /* 0: 10 MHz Rescue (default), 1: 20 MHz, 2: Auto (20 MHz w/ 10 MHz Rescue) */
+    int rf_bw;      /* 0: original 10 MHz, 1: 20 MHz SmartDecimator, 2: Auto Smart/10 MHz Rescue */
     int low_latency; /* legacy persisted field; G3 always uses stock 100 Hz JIT */
 } rk_conf_t;
 

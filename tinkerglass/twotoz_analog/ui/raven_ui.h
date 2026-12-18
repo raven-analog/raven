@@ -66,7 +66,7 @@ typedef struct {
     int aspect, topbar, scan_all, std_setting; /* std_setting 0 auto */
     int beam, beam_state;                     /* saved display mode and live status */
     int picture;                               /* 0 auto, 1 sharp, 2 rescue */
-    int rf_bw;                                 /* 0: 10 MHz Rescue, 1: 20 MHz, 2: Auto */
+    int rf_bw;                    /* 0: original 10 MHz, 1: 20 MHz SmartDecimator, 2: Auto */
     /* band tables (analog_conf.h RK_BAND_*) */
     int nbands;
     const char *band_letters;

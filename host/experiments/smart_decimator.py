@@ -16,7 +16,8 @@ RAW_RATE = 30_720_000
 OUTPUT_RATE = 15_360_000
 REFERENCE_RATE = 2 * RAW_RATE
 BLOCK = 1024
-PROBE = 128
+PROBE_POINTS = 32
+PROBE_READS = 3 * PROBE_POINTS
 THRESHOLD = 0.02
 BLOCKS = 128
 IQ_RECORD_BYTES = 8  # logical four-chain traffic model only; waveform is one complex lane
@@ -37,18 +38,21 @@ class DecimationResult:
         """
         n = len(self.output)
         nblocks = len(self.averaged)
-        reads = n + int(np.count_nonzero(self.averaged)) * BLOCK + (nblocks - 1) * PROBE
+        reads = n + int(np.count_nonzero(self.averaged)) * BLOCK + (nblocks - 1) * PROBE_READS
         return OUTPUT_RATE * (IQ_RECORD_BYTES * reads / n + OUTPUT_BYTES) / 1e6
 
 
-def spectral_risk(probe: np.ndarray) -> float:
-    """Reference alias-risk proxy, not a proven real-time estimator."""
-    if len(probe) != PROBE:
-        raise ValueError(f"probe must contain exactly {PROBE} raw samples")
-    spectrum = np.abs(np.fft.fft(probe * np.hanning(PROBE))) ** 2
-    frequencies = np.fft.fftfreq(PROBE, 1 / RAW_RATE)
-    high = np.abs(frequencies) >= OUTPUT_RATE / 2
-    return float(spectrum[high].sum() / max(float(spectrum.sum()), 1e-30))
+def spectral_risk(block: np.ndarray) -> float:
+    """Firmware-equivalent sparse 3-tap QMF alias-risk proxy."""
+    if len(block) != 2 * BLOCK:
+        raise ValueError(f"probe block must contain exactly {2 * BLOCK} raw samples")
+    # quad8_weights centres its 32 probes halfway through each output-sample interval.
+    centres = 2 * (BLOCK // (2 * PROBE_POINTS) + np.arange(PROBE_POINTS) * (BLOCK // PROBE_POINTS))
+    low = block[centres - 1] + 2 * block[centres] + block[centres + 1]
+    high = block[centres - 1] - 2 * block[centres] + block[centres + 1]
+    low_energy = float(np.sum(np.abs(low) ** 2))
+    high_energy = float(np.sum(np.abs(high) ** 2))
+    return high_energy / max(low_energy + high_energy, 1e-30)
 
 
 def smart_decimate(raw: np.ndarray, threshold: float = THRESHOLD) -> DecimationResult:
@@ -78,7 +82,7 @@ def smart_decimate(raw: np.ndarray, threshold: float = THRESHOLD) -> DecimationR
         else:
             out[l:r] = even
         if k + 1 < blocks:
-            ratios[k] = spectral_risk(raw[2*l:2*l+PROBE])
+            ratios[k] = spectral_risk(raw[2*l:2*r])
             average = ratios[k] >= threshold
     return DecimationResult(out, modes, ratios)
 
@@ -87,8 +91,8 @@ def self_test() -> None:
     t = np.arange(2 * BLOCK) / RAW_RATE
     low = np.exp(2j * np.pi * 0.5e6 * t)
     high = np.exp(2j * np.pi * 9.0e6 * t)
-    assert spectral_risk(low[:PROBE]) < THRESHOLD
-    assert spectral_risk(high[:PROBE]) > THRESHOLD
+    assert spectral_risk(low) < THRESHOLD
+    assert spectral_risk(high) > THRESHOLD
     raw = np.concatenate((low, high, low))
     adaptive = smart_decimate(raw)
     # High interference in block 1 cannot affect its own selection; only block 2.
@@ -100,7 +104,7 @@ def self_test() -> None:
     # Prefix invariance: changing future samples cannot change previous output.
     prefix = smart_decimate(raw[:4*BLOCK])
     assert np.array_equal(prefix.output, adaptive.output[:2*BLOCK])
-    expected = OUTPUT_RATE * (8 * (1 + 2/3 + 2*PROBE/(3*BLOCK)) + 4) / 1e6
+    expected = OUTPUT_RATE * (8 * (1 + 2/3 + 2*PROBE_READS/(3*BLOCK)) + 4) / 1e6
     assert np.isclose(adaptive.logical_cp_mb_s, expected)
     print("Self-test passed: mode selection, causal prefix, output length and traffic accounting.")
 

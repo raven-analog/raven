@@ -1,5 +1,5 @@
 /* Scalar reference for the Thumb-2 IQ8X4 kernels: the combine (s2/demods/fm_quad/quad_fm.S
- * quad8_iq, quad8_iq_avg, on the CP) and the FM phase of the combined words (quad_phase.S
+ * quad8_iq, quad8_iq_avg, quad8_iq_skip, on the CP) and the FM phase (quad_phase.S
  * quad_iq16_phase, on the AP). It mirrors the assembly instruction for instruction (32-bit wrap,
  * the same shifts, the same CLZ normalisation and LUT index), so the host suite can run the
  * fusion path, and test_quad8_kernel_matches_on_arm checks under qemu-arm that it is bit-exact. */
@@ -41,8 +41,8 @@ static uint8_t phase(uint32_t cur, uint32_t prev)
     return quad_angle[x | (y << 6)];
 }
 
-/* The combine (quad8_iq, quad8_iq_avg): one combined IQ16 word per sample; _avg first takes
- * each 16-byte step's byte-wise floor mean (shadd8). */
+/* One combined IQ16 word per sample. _avg takes each 16-byte step's byte-wise floor mean
+ * (shadd8); _skip takes its first 8-byte record. */
 static uint32_t shadd8_ref(uint32_t a, uint32_t b)
 {
     uint32_t r = 0;
@@ -61,12 +61,13 @@ static uint32_t combine(uint32_t w0, uint32_t w1, const uint32_t l[5])
 }
 
 static void run_iq(const uint32_t *rec, uint32_t *out, unsigned n, const uint32_t l[5],
-                   uint32_t *previous, int avg)
+                   uint32_t *previous, int mode)
 {
     uint32_t cur = *previous;
     for (unsigned k = 0; k < n; ++k) {
-        const uint32_t *r = rec + k * (avg ? 4u : 2u);
-        uint32_t w0 = avg ? shadd8_ref(r[0], r[2]) : r[0], w1 = avg ? shadd8_ref(r[1], r[3]) : r[1];
+        const uint32_t *r = rec + k * (mode ? 4u : 2u);
+        uint32_t w0 = mode == 1 ? shadd8_ref(r[0], r[2]) : r[0];
+        uint32_t w1 = mode == 1 ? shadd8_ref(r[1], r[3]) : r[1];
         out[k] = cur = combine(w0, w1, l);
     }
     *previous = cur;
@@ -80,6 +81,11 @@ void quad8_iq_ref(const uint32_t *rec, uint32_t *out, unsigned n, const uint32_t
 void quad8_iq_avg_ref(const uint32_t *rec, uint32_t *out, unsigned n, const uint32_t l[5], uint32_t *p)
 {
     run_iq(rec, out, n, l, p, 1);
+}
+
+void quad8_iq_skip_ref(const uint32_t *rec, uint32_t *out, unsigned n, const uint32_t l[5], uint32_t *p)
+{
+    run_iq(rec, out, n, l, p, 2);
 }
 
 /* the discriminator on its own, as rk_analogd takes it of the combined words */
@@ -97,5 +103,11 @@ void quad8_iq(const uint32_t *rec, uint32_t *out, unsigned n, const uint32_t l[5
 void quad8_iq_avg(const uint32_t *rec, uint32_t *out, unsigned n, const uint32_t l[5], uint32_t *p)
 {
     run_iq(rec, out, n, l, p, 1);
+}
+
+
+void quad8_iq_skip(const uint32_t *rec, uint32_t *out, unsigned n, const uint32_t l[5], uint32_t *p)
+{
+    run_iq(rec, out, n, l, p, 2);
 }
 #endif

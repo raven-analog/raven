@@ -4,7 +4,7 @@ Tests:
 1. QuadFusion kernels (`s2/demods/fm_quad/quad.c`, IQ8X4 records):
    - `quad8_stride_from_*`, `quad8_layout_matches` (accepts IQ8X4, rejects IQ16 words, dead and
      duplicated chains), the fusion gain over the best single chain, the bias correction, the
-     ring wrap, and (qemu-arm) the Thumb-2 `quad8_iq(_avg)` == the scalar model, bit for bit
+     ring wrap, and (qemu-arm) the Thumb-2 `quad8_iq(_avg/_skip)` == the scalar model, bit for bit
    - the CP Fusion pipeline (`s2/rk_cp_pipe.h`) == the serial path (Linux)
 2. CVBS Decoder (`device/rk_cvbs_demod.c`):
    - PAL & NTSC synthetic FM-CVBS lock (`hsync_count`, `vsync_count`, `frames_completed`, `out_h`)
@@ -81,7 +81,8 @@ uint64_t quad8_fm_ring(struct quad_state *state, const uint32_t *ring, unsigned 
 
 
 class QuadState(ctypes.Structure):
-    _fields_ = [("previous", ctypes.c_uint32), ("weights", ctypes.c_uint32 * 4)]
+    _fields_ = [("previous", ctypes.c_uint32), ("weights", ctypes.c_uint32 * 4),
+                ("smart_mode", ctypes.c_uint32)]
 
 
 @pytest.fixture(scope="module")
@@ -289,7 +290,7 @@ def test_quad8_ring_wraps_and_carries_state_across_calls(quad_lib):
 
 
 def test_quad8_kernel_matches_on_arm(tmp_path):
-    """Thumb-2 quad8_iq(_avg) and quad_iq16_phase under qemu-arm == the scalar model."""
+    """Thumb-2 quad8_iq(_avg/_skip) and quad_iq16_phase under qemu-arm == the scalar model."""
     import shutil
     qemu = shutil.which("qemu-arm-static") or shutil.which("qemu-arm")
     if not qemu:

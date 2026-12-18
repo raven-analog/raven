@@ -13,12 +13,15 @@
 // measured on recordings 2026-12-10). quad8_lanes folds that into one packed term per block,
 // lanes[4], which the kernel keeps at [sp] and adds with QADD16 (2 instructions a sample).
 .macro sample8 cur, avg=0, bias_r12=0
-    .if \avg
+    .if \avg == 1
     // 20 MHz: the byte-wise mean of the two 8-byte records of a 16-byte step (as quad8_copy)
     ldrd r10, r11, [r0, #8]
     ldrd r8, r9, [r0], #16
     shadd8 r8, r8, r10
     shadd8 r9, r9, r11
+    .elseif \avg == 2
+    // SmartDecimator low-risk branch: retain the even record and advance over the pair.
+    ldrd r8, r9, [r0], #16
     .else
     ldrd r8, r9, [r0], #8
     .endif
@@ -53,8 +56,9 @@
 
 .text
 // quad8_iq(rec r0, out r1, n r2, lanes r3, previous [sp]); n > 0 any count. Writes n combined
-// samples (Im << 16 | Re, int16), 4 bytes each. 10 MHz (avg=0) stays untouched; 20 MHz (avg=1)
-// unrolls 2 samples per 32-byte cache line with bias in r12 (1 PLD per cache line, no stack loads).
+// samples (Im << 16 | Re, int16), 4 bytes each. 10 MHz (avg=0) stays untouched. The two
+// 20 MHz branches average each pair (avg=1) or retain its even record (avg=2); both unroll
+// 2 outputs per 32-byte cache line with bias in r12 (1 PLD per cache line, no stack loads).
 .macro kernel_iq name, avg
 .p2align 3
 .global \name
@@ -131,4 +135,5 @@
 .endm
 kernel_iq quad8_iq, 0
 kernel_iq quad8_iq_avg, 1
+kernel_iq quad8_iq_skip, 2
 .section .note.GNU-stack,"",%progbits
