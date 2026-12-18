@@ -371,6 +371,13 @@ static pid_t start_installed_receiver(struct menu_start *start)
 {
     struct stat ipc, daemon, config;
     char daemon_path[512];
+#ifdef RK_N3
+    if (rk_sibling_bin_path("rk_analogd", "mods/twotoz_analog/bin/rk_analogd", daemon_path,
+                            sizeof daemon_path) < 0) {
+        snprintf(receiver_error, sizeof receiver_error, "Invalid receiver executable path.");
+        return -1;
+    }
+#else
     ssize_t n = readlink("/proc/self/exe", daemon_path, sizeof(daemon_path) - 1);
     if (n <= 0 || (size_t)n == sizeof(daemon_path) - 1) {
         snprintf(receiver_error, sizeof receiver_error, "Receiver path unavailable (errno %d).", n < 0 ? errno : ENAMETOOLONG);
@@ -383,6 +390,7 @@ static pid_t start_installed_receiver(struct menu_start *start)
         return -1;
     }
     memcpy(name, "/rk_analogd", sizeof("/rk_analogd"));
+#endif
     uid_t owner = geteuid();
     if (lstat(daemon_path, &daemon) < 0) {
         snprintf(receiver_error, sizeof receiver_error, "rk_analogd unavailable (errno %d).", errno);
@@ -1010,6 +1018,9 @@ static int run_video0_loop(struct menu_start *start, int lock_fd)
     static struct view_menu vm;
     {
         char logo[300] = "";   /* <mod>/bin/analog_view -> <mod>/assets/raven_logo.rgba */
+#ifdef RK_N3
+        rk_mod_asset_path(logo, sizeof logo, "raven_logo.rgba");
+#else
         ssize_t ln = readlink("/proc/self/exe", logo, sizeof logo - 40);
         if (ln > 0) {
             logo[ln] = 0;
@@ -1018,6 +1029,7 @@ static int run_video0_loop(struct menu_start *start, int lock_fd)
         } else {
             logo[0] = 0;
         }
+#endif
         vm_init(&vm, logo);
         vm.m.beam = use_beam;
         vm_lease_ready(&vm);   /* the lease, once taken, claims the 5D press */
