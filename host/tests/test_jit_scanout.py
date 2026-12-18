@@ -313,6 +313,15 @@ int main(void) {
     static v0_buf_t front_buf = { .y = &g_dst_y[0][0], .uv = &g_dst_uv[0][0], .stride = 2048u };
     jit.front = &front_buf;
     jit.active = 1;
+    assert(!v0_jit_recent(&jit, 1000000u));
+    jit.completed_us = 1000020u;
+    assert(v0_jit_recent(&jit, 1000000u));
+    assert(v0_jit_recent(&jit, 1500019u));
+    assert(!v0_jit_recent(&jit, 1500020u));
+    jit.active = 0;
+    assert(!v0_jit_recent(&jit, 1000021u));
+    jit.active = 1;
+    jit.completed_us = 0;
     uint64_t base_us = v0_now_us();
     jit.clock = clk;
     /* Choose the middle of a safe post-scan window rather than relying on
@@ -511,7 +520,7 @@ def test_jit_presentation_and_telemetry_regressions():
     render = jit[jit.index("static int v0_jit_render_band"):jit.index("static void v0_jit_publish_age_stats")]
     assert "rk_jit_hist_record(ring, age);" in render
     assert "rk_jit_hist_pct_us" not in render
-    assert "v0_jit_publish_age_stats(&jit, &shared_canvas->jit, loop_us);" in view
+    assert "v0_jit_publish_age_stats(&jit, &shared_canvas->jit, snapshot_us);" in view
     assert "now - jit->age_report_us < 1000000u" in jit
 
 

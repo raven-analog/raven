@@ -352,6 +352,14 @@ static int v0_jit_render_band(struct v0_jit_state *jit, struct rk_jit_ring *ring
     return 1;
 }
 
+/* Snapshot under state_mu. A completion newer than an earlier clock sample
+ * has age zero, never an unsigned age near UINT64_MAX. */
+static int v0_jit_recent(const struct v0_jit_state *jit, uint64_t now)
+{
+    return jit->active && jit->front && jit->completed_us &&
+           (now <= jit->completed_us || now - jit->completed_us < 500000u);
+}
+
 /* Called by the view housekeeping path under state_mu, never the deadline worker. */
 static void v0_jit_publish_age_stats(struct v0_jit_state *jit, struct rk_jit_ring *ring, uint64_t now)
 {

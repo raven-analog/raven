@@ -37,6 +37,7 @@ typedef unsigned long      size_t;
 #include "../s2/rk_bench.h"
 #include "../s2/rk_stream_math.h"
 #include "../s2/rk_canvas.h"
+#include "../s2/rk_fm_preview.h"
 #include "rk_sync_probe.h"
 #include "../s2/rk_cp_fusion.h"
 
@@ -1150,6 +1151,7 @@ static void wait_worker(u32 *published, u32 seen)
 static u32 g_demod_signal;
 static u32 g_demod_wait_rel;
 static u32 g_disp_epoch = 1u;
+static struct rk_fm_preview g_preview;
 
 static void wake_demod(void)
 {
@@ -1791,6 +1793,9 @@ static void field_done(u32 frames_completed, unsigned out_h, int rendered, u64 r
         discard_work_field();
         beam_break_field();
     }
+    /* An empty flywheel field would be entirely black or copied from the
+     * previous field. Leave room for the live FM preview instead. */
+    if (g_field_work < 0) return;
     int nx = finish_direct_field(out_h, line_field_id);
     if (nx >= 0) {
         u32 seq = ld_acq(&g_disp_seq) + 1u;
@@ -1854,7 +1859,7 @@ static void demod_publish(int f, u32 blocks, u64 rx_us)
         else
             field_done(g_demod.frames_completed, (unsigned)g_demod.out_h, 1, rx_us);
     }
-    int synced = rk_cvbs_stream_synced();
+    int synced = rk_cvbs_sync_current();
     sti(&g_stream_synced, synced);
 }
 
@@ -2086,6 +2091,9 @@ static void demod_main(void)
         count_work(&g_prep_blocks, 1u);
         g_feed_slot[fed % FEED_FIFO] = slot;
         rk_cvbs_set_field_tag(rx_us);
+        /* Only validated, non-away blocks, while the USB slot is still ours. */
+        if (begin || !ldi(&g_stream_synced))
+            rk_preview_feed(&g_preview, b + SB_HDR, ns, ld_acq(&g_disp_epoch), t0, begin);
         int f = rk_cvbs_feed(&g_demod, b + SB_HDR, ns, begin, gap);
         fed++;
         pend_begin = 0;
@@ -2279,7 +2287,7 @@ static int tune_to(u32 mhz)
     return 0;
 }
 
-static void render_canvas(void);
+static void render_canvas(int preview_only);
 static int go_digital(void)
 {
     if (s2_ensure() != 0) return -1;
@@ -2298,7 +2306,7 @@ static int go_digital(void)
     S.live = 0;
     S.locked = 0;
     __atomic_add_fetch(&g_disp_epoch, 1u, __ATOMIC_SEQ_CST);
-    render_canvas();          /* mode digital in the canvas */
+    render_canvas(0);          /* mode digital in the canvas */
     return r;
 }
 
@@ -2720,7 +2728,7 @@ static void scan_keepalive(void)
 
 /* Publish the newest decoded field as received (locked or raw unlocked receiver output)
  * instead of blanking or freezing the last frame on sync loss. */
-static void render_canvas(void)
+static void render_canvas(int preview_only)
 {
     static int video_slot = -1;
     u32 obs_epoch = 0u, obs_seq = 0u;
@@ -2732,7 +2740,15 @@ static void render_canvas(void)
         slot = rk_canvas_reserve(g_shared_canvas, g_canvas_reserved);
         if (!slot) return;
         video_slot = -1;
-        blank_slot(&g_shared_canvas->frames[slot - 1u].pixels);
+        struct rk_nv12_pixels *px = &g_shared_canvas->frames[slot - 1u].pixels;
+        if (!stream_live() || ldi(&g_stream_synced) ||
+            !rk_preview_take(&g_preview, px, obs_epoch, now_us())) {
+            if (preview_only) {
+                rk_canvas_release_slot(g_canvas_reserved, slot);
+                return;
+            }
+            blank_slot(px);
+        }
     }
     struct rk_nv12_frame *frame = &g_shared_canvas->frames[slot - 1u];
     u32 has_video = video_slot >= 0;
@@ -3619,7 +3635,7 @@ int c_main(int argc, char **argv)
          * filesystem latency on /dev or /data never delays canvas handoff to analog_view. */
         if (stream_live()) {
             /* continuous stream: the threads do the work, the main thread draws */
-            static u32 seen_seq, rendered_seq;
+            static u32 seen_seq, rendered_seq, seen_epoch;
             static u64 last_render, last_field_ms;
             if (!g_demod_init) {
                 fm_cvbs_init(&g_demod, SAMPLE_RATE, (int)S.color); g_demod_init = 1; }
@@ -3662,6 +3678,11 @@ int c_main(int argc, char **argv)
             }
             u32 sq = __atomic_load_n(&g_disp_seq, __ATOMIC_ACQUIRE);
             u64 nu = now_us();
+            u32 epoch = ld_acq(&g_disp_epoch);
+            if (seen_epoch != epoch) {
+                seen_epoch = epoch;
+                last_field_ms = 0;
+            }
             if (sq != seen_seq) { last_field_ms = now_ms(); seen_seq = sq; }
             S.locked = (ldi(&g_stream_synced) && last_field_ms && now_ms() - last_field_ms < 500u) ? 1u : 0u;
             {   /* signal from the hook's block level (+ the AGC table when there is one) */
@@ -3684,6 +3705,13 @@ int c_main(int argc, char **argv)
             }
             S.hsync = S.locked ? 100u : 0u;
             S.std = S.locked ? (u32)g_demod.detected_std : 0u;
+            /* A decoded field (including weak, unlocked video) wins over raw FM.
+             * Drop unused previews promptly so they cannot survive a retune. */
+            int preview = rk_preview_ready(&g_preview);
+            if (preview && (S.locked || (last_field_ms && now_ms() - last_field_ms < 40u))) {
+                rk_preview_release(&g_preview);
+                preview = 0;
+            }
             if (S.live && sq != rendered_seq && nu - last_render >= RENDER_MIN_US) {
                 rendered_seq = sq;
                 last_render = nu;
@@ -3697,13 +3725,16 @@ int c_main(int argc, char **argv)
                     S.n_frames++;
                     S.frames++;
                 } else {
-                    render_canvas();
+                    render_canvas(0);
                     S.t_render += now_us() - nu; S.n_frames++;
                     S.frames++;
                 }
+            } else if (S.live && preview && nu - last_render >= RENDER_MIN_US) {
+                last_render = nu;
+                render_canvas(1);
             } else if (S.live && now_ms() - last_field_ms > 300u && nu - last_render >= 200000u) {
                 last_render = nu;          /* no fields: keep the canvas fresh while waiting on stream */
-                render_canvas();
+                render_canvas(0);
             }
         } else if (ldi(&g_stream_want)) {
             stream_pause();
@@ -3720,7 +3751,7 @@ int c_main(int argc, char **argv)
                 last_wait_us = nw;
                 S.locked = 0;
                 S.hsync = 0;
-                render_canvas();
+                render_canvas(0);
             }
         }
         if (t - last_cmd_poll >= 100u) { last_cmd_poll = t; poll_cmd_file(); }

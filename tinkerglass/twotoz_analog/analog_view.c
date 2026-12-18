@@ -1069,8 +1069,9 @@ static int run_video0_loop(struct menu_start *start, int lock_fd)
             if (use_beam == 3) {
                 int got_mu = !jit.state_mu_init || pthread_mutex_trylock(&jit.state_mu) == 0;
                 if (got_mu) {
-                    int active_now = (jit.active && jit.front && jit.completed_us &&
-                                      loop_us - jit.completed_us < 500000u);
+                    /* The worker may have finished a band since loop_us, before we got state_mu. */
+                    uint64_t snapshot_us = v0_now_us();
+                    int active_now = v0_jit_recent(&jit, snapshot_us);
                     int is_fallback = !shared_canvas || jit.fallback_whole ||
                                       !jit.g3_qualified || (V0.active && jit.clock_fd < 0);
                     int state = aspect.crop ? RAVEN_CROPPED :
@@ -1078,7 +1079,7 @@ static int run_video0_loop(struct menu_start *start, int lock_fd)
                         active_now ? RAVEN_ACTIVE : RAVEN_SYNCING;
                     if (vm.m.beam_state != state) { vm.m.beam_state = state; vm.dirty = 1; }
                     if (shared_canvas) {
-                        v0_jit_publish_age_stats(&jit, &shared_canvas->jit, loop_us);
+                        v0_jit_publish_age_stats(&jit, &shared_canvas->jit, snapshot_us);
                         uint32_t p50 = __atomic_load_n(&shared_canvas->jit.age_p50_us, __ATOMIC_RELAXED);
                         uint32_t p99 = __atomic_load_n(&shared_canvas->jit.age_p99_us, __ATOMIC_RELAXED);
                         uint32_t bilin = __atomic_load_n(&shared_canvas->jit.bilinear_spans, __ATOMIC_RELAXED);

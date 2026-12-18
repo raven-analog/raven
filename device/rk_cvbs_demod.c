@@ -3301,6 +3301,11 @@ int rk_cvbs_stream_synced(void)
     return g_st.on && g_st.synced;
 }
 
+int rk_cvbs_sync_current(void)
+{
+    return rk_cvbs_stream_synced() && g_st.vs_miss < 3;
+}
+
 /* ---- Phase C3: the caller's blocks are the history (rk_cvbs_feed) ----
  *
  * The sync stage runs on each block where the caller received it, and the pixel stage reads a
