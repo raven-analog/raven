@@ -61,6 +61,9 @@ struct v0_jit_state {
 
     uint32_t cubic_cost_us;
     uint32_t bilin_cost_us;
+    uint32_t cubic_peak_us;
+    uint32_t bilin_peak_us;
+    int cost_failed;
     uint32_t next_wait_us;
     uint64_t age_report_us;
 
@@ -262,7 +265,7 @@ static void v0_jit_stop(struct v0_jit_state *jit, struct rk_jit_ring *ring)
 static int v0_jit_render_band(struct v0_jit_state *jit, struct rk_jit_ring *ring,
                               const struct rk_beam_ring *beam_ring,
                               const struct rk_jit_band *b,
-                              unsigned height, int use_bilinear)
+                              unsigned height, int use_bilinear, uint64_t deadline_us)
 {
     if (!jit->front || !jit->frames || b->slot < 1u || b->slot > RK_BEAM_CANVAS_SLOTS)
         return 0;
@@ -285,6 +288,13 @@ static int v0_jit_render_band(struct v0_jit_state *jit, struct rk_jit_ring *ring
 
     v0_vshift = b->vshift;
     uint64_t t0 = v0_now_us();
+    uint32_t bound_us = use_bilinear ? rk_jit_cost_bound_us(RK_JIT_BILIN_COST_DEF_US, jit->bilin_peak_us)
+                                   : rk_jit_cost_bound_us(RK_JIT_CUBIC_COST_DEF_US, jit->cubic_peak_us);
+    /* Selection and pinning also consume time: recheck immediately before the first write. */
+    if (t0 >= deadline_us || deadline_us - t0 < bound_us) {
+        __atomic_store_n(&ring->reader_slot, 0u, __ATOMIC_SEQ_CST);
+        return -1; /* still pending, not rendered or stale */
+    }
     if (use_bilinear) {
         v0_scale_nv12_span_bilinear(px->y, px->uv, height, b->end,
                                     top_y, bot_y, top_uv, bot_uv,
@@ -303,10 +313,12 @@ static int v0_jit_render_band(struct v0_jit_state *jit, struct rk_jit_ring *ring
     uint64_t t1 = v0_now_us();
     uint32_t dur = (t1 > t0) ? (uint32_t)(t1 - t0) : 1u;
     if (use_bilinear) {
+        if (dur > jit->bilin_peak_us) jit->bilin_peak_us = dur;
         jit->bilin_cost_us = (jit->bilin_cost_us * 7u + dur) / 8u;
         __atomic_store_n(&ring->bilinear_ema_us, jit->bilin_cost_us, __ATOMIC_RELAXED);
         __atomic_add_fetch(&ring->bilinear_spans, 1u, __ATOMIC_RELAXED);
     } else {
+        if (dur > jit->cubic_peak_us) jit->cubic_peak_us = dur;
         jit->cubic_cost_us = (jit->cubic_cost_us * 7u + dur) / 8u;
         __atomic_store_n(&ring->scaler_ema_us, jit->cubic_cost_us, __ATOMIC_RELAXED);
     }
@@ -320,6 +332,9 @@ static int v0_jit_render_band(struct v0_jit_state *jit, struct rk_jit_ring *ring
     }
     __atomic_add_fetch(&ring->shown_spans, 1u, __ATOMIC_RELAXED);
     jit->completed_us = t1;
+    /* Cannot undo an already-completed overrun. Stop active writes for this JIT
+     * session rather than continue on an unqualified cost assumption. */
+    if (t1 > deadline_us) jit->cost_failed = 1;
     return 1;
 }
 
@@ -338,6 +353,11 @@ static void v0_jit_update(struct v0_jit_state *jit, struct rk_jit_ring *ring,
                           const struct rk_beam_ring *beam_ring, unsigned height)
 {
     if (!jit || !ring || !jit->g3_qualified) return;
+    if (jit->cost_failed) {
+        jit->fallback_whole = 1;
+        if (jit->front) v0_jit_release_front(jit);
+        return;
+    }
     if (jit->clock_fd >= 0) {
         struct v0_jit_clock_msg sample = {0};
         ssize_t n;
@@ -406,8 +426,10 @@ static void v0_jit_update(struct v0_jit_state *jit, struct rk_jit_ring *ring,
         now = v0_now_us();
         struct rk_jit_opportunity opp = {0};
         uint32_t wait_us = 2000u;
+        uint32_t cubic_bound = rk_jit_cost_bound_us(RK_JIT_CUBIC_COST_DEF_US, jit->cubic_peak_us);
+        uint32_t bilin_bound = rk_jit_cost_bound_us(RK_JIT_BILIN_COST_DEF_US, jit->bilin_peak_us);
         int idx = rk_jit_pick_next_band(jit->snap, jit->rendered_gen, num_bands, height,
-                                        &jit->clock, now, jit->cubic_cost_us, jit->bilin_cost_us,
+                                        &jit->clock, now, cubic_bound, bilin_bound,
                                         jit->jitter_ema_us, 1, &opp, &wait_us);
         jit->next_wait_us = wait_us;
         if (idx < 0) {
@@ -418,12 +440,19 @@ static void v0_jit_update(struct v0_jit_state *jit, struct rk_jit_ring *ring,
         const struct rk_jit_band *b = &jit->snap[idx];
         uint32_t skipped = (b->gen > jit->rendered_gen[idx] + 1u && jit->rendered_gen[idx] > 0u)
             ? (b->gen - jit->rendered_gen[idx] - 1u) : 0u;
+        int rendered = v0_jit_render_band(jit, ring, beam_ring, b, height, opp.use_bilinear, opp.deadline_us);
+        if (rendered < 0) {
+            __atomic_add_fetch(&ring->deferred_spans, 1u, __ATOMIC_RELAXED);
+            break; /* pin/scheduling overhead exhausted deadline; keep latest generation pending */
+        }
         if (skipped) __atomic_add_fetch(&ring->coalesced_spans, skipped, __ATOMIC_RELAXED);
-
-        if (v0_jit_render_band(jit, ring, beam_ring, b, height, opp.use_bilinear))
-            jit->rendered_gen[idx] = b->gen;
-        else
-            jit->rendered_gen[idx] = b->gen; /* stale/reused slot: skip old generation safely */
+        jit->rendered_gen[idx] = b->gen; /* successful write or stale/reused slot */
+        if (jit->cost_failed) {
+            jit->fallback_whole = 1;
+            v0_jit_release_front(jit);
+            __atomic_add_fetch(&ring->fallback_frames, 1u, __ATOMIC_RELAXED);
+            break;
+        }
     }
 }
 

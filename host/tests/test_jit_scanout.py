@@ -131,6 +131,9 @@ static uint8_t g_dst_y[V0_PANEL_H][2048];
 static uint8_t g_dst_uv[V0_PANEL_H / 2][2048];
 
 int main(void) {
+    assert(rk_jit_cost_bound_us(180u, 90u) == 260u);
+    assert(rk_jit_cost_bound_us(180u, 600u) == 680u);
+    assert(rk_jit_cost_bound_us(180u, UINT32_MAX) == UINT32_MAX);
     /* Incomplete source rows and support must not publish a stale slot. */
     uint8_t written[288] = {0};
     written[0] = written[1] = 1u;
@@ -383,3 +386,11 @@ def test_jit_canonical_publication():
     assert "const uint32_t span = RK_JIT_SPAN_ROWS_MIN;" in offer
     assert "rk_jit_rows_ready(g_field_written, height, first, end)" in offer
     assert "__atomic_load_n(&g_shared_canvas->jit.span_rows" not in offer
+
+
+def test_jit_deadline_cost_is_not_ema_only():
+    jit = (MOD / "video0_jit.h").read_text(encoding="utf-8")
+    assert "now, cubic_bound, bilin_bound," in jit
+    assert "deadline_us - t0 < bound_us" in jit
+    assert "if (rendered < 0)" in jit
+    assert "if (t1 > deadline_us) jit->cost_failed = 1;" in jit

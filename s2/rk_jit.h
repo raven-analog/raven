@@ -88,6 +88,14 @@ static inline int rk_jit_rows_ready(const uint8_t *written, unsigned height,
     return 1;
 }
 
+/* Conservative session high-water estimate, separate from the reporting EMA.
+ * Includes headroom; observation cannot prove a hard bound on future scheduling. */
+static inline uint32_t rk_jit_cost_bound_us(uint32_t floor_us, uint32_t peak_us)
+{
+    uint32_t cost = peak_us > floor_us ? peak_us : floor_us;
+    return cost > UINT32_MAX - RK_JIT_FLUSH_GUARD_DEF_US ? UINT32_MAX : cost + RK_JIT_FLUSH_GUARD_DEF_US;
+}
+
 static inline uint32_t rk_jit_clamp_span_rows(uint32_t rows)
 {
     if (rows <= 2u) return 2u;
