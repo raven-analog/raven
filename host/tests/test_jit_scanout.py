@@ -133,6 +133,33 @@ static uint8_t g_dst_uv[V0_PANEL_H / 2][2048];
 int main(void) {
     /* Version cache and sparse iteration: no lost newest generation, including
      * an interrupted snapshot and the final PAL band. */
+    /* Only bridge a bounded hole, with luma and interleaved chroma from this field. */
+    static struct rk_nv12_pixels repair;
+    uint8_t rows[288] = {1,1,0,0,1,1};
+    const unsigned w = RK_CANVAS_WIDTH;
+    memset(repair.y + w, 30, w);
+    memset(repair.y + 4*w, 90, w);
+    memset(repair.uv, 64, w);
+    memset(repair.uv + 2*w, 100, w);
+    repair.uv[1] = 160;
+    assert(!rk_canvas_bridge_pair(&repair, rows, 240, 0));
+    assert(!rk_canvas_bridge_pair(&repair, rows, 240, 238));
+    assert(!rk_canvas_bridge_pair(&repair, rows, 288, 286));
+    assert(rk_canvas_bridge_pair(&repair, rows, 240, 2));
+    assert(repair.y[2*w] == 50 && repair.y[4*w-1] == 70);
+    assert(repair.uv[w] == 82 && repair.uv[w+1] == 130);
+    assert(rk_jit_pair_ready(rows, 240, 2, 4));
+    assert(!rk_canvas_bridge_pair(&repair, rows, 240, 2));
+    rows[4] = rows[5] = 0;
+    rows[6] = rows[7] = 1;
+    assert(!rk_canvas_bridge_pair(&repair, rows, 288, 4)); /* never chain */
+    rows[2] = rows[3] = 1;
+    rows[4] = 1;
+    assert(rk_canvas_bridge_pair(&repair, rows, 288, 4));
+    assert(repair.y[4*w] == 90); /* preserve the good line */
+    assert(!rk_jit_catch_up(7, 0) && rk_jit_catch_up(8, 0));
+    assert(rk_jit_catch_up(4, 1) && !rk_jit_catch_up(3, 1));
+
     static struct rk_jit_ring meta;
     struct rk_jit_band local = {0};
     struct rk_jit_band src = { .slot = 1u, .row = 286u, .end = 288u, .height = 288u, .field = 1u };
@@ -142,9 +169,10 @@ int main(void) {
     assert(!rk_jit_band_refresh(&meta, 143u, &local) && local.gen == 1u);
     __atomic_store_n(&meta.bands[143].seq, 3u, __ATOMIC_RELAXED);
     assert(!rk_jit_band_refresh(&meta, 143u, &local) && !local.gen);
+    src.bw20 = 1;
     src.field = 2u;
     rk_jit_band_write(&meta, 143u, &src);
-    assert(rk_jit_band_refresh(&meta, 143u, &local) && local.gen == 2u && local.field == 2u);
+    assert(rk_jit_band_refresh(&meta, 143u, &local) && local.gen == 2u && local.field == 2u && local.bw20);
     uint32_t mask[RK_JIT_MASK_WORDS] = {0};
     rk_jit_pending_mark(mask, 31u);
     rk_jit_pending_mark(mask, 32u);
@@ -333,8 +361,13 @@ int main(void) {
     /* Publish band 10 twice before band 0 ever arrives -> band 10 renders latest gen without waiting! */
     struct rk_jit_band b10 = { .field = 1u, .slot_gen = 7u, .slot = 1u, .row = 20u, .end = 24u, .height = 240u, .ready_us = base_us - 1000u };
     rk_jit_band_write(&shared.jit, 20u / RK_JIT_SPAN_ROWS_MIN, &b10);
+    struct rk_jit_band superseded;
+    assert(rk_jit_band_read(&shared.jit, 10u, &superseded));
     b10.field = 2u; b10.pair_only = 1u; b10.ready_us = base_us - 200u;
     rk_jit_band_write(&shared.jit, 20u / RK_JIT_SPAN_ROWS_MIN, &b10);
+    assert(v0_jit_render_band(&jit, &shared.jit, &shared.beam, &superseded, 240u,
+                              RK_JIT_CAUSAL, base_us + 10000u, base_us) == 0);
+    assert(!shared.jit.reader_slot && !shared.jit.shown_spans && !g_dst_y[90][400]);
     v0_jit_update(&jit, &shared.jit, &shared.beam, 240u);
     assert(shared.jit.shown_spans == 1u && jit.causal_spans == 1u);
     assert(jit.rendered_gen[20u / RK_JIT_SPAN_ROWS_MIN] == 2u);

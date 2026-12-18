@@ -55,7 +55,8 @@ struct rk_jit_band {
     uint16_t luma_sad;    /* 16x sampled mean luma SAD vs prior generation */
     uint8_t  locked;      /* 1 when decoder had horizontal sync/stream lock */
     uint8_t  pair_only;   /* no guaranteed preceding source rows; causal scaler only */
-    uint8_t  pad[4];
+    uint8_t  bw20;        /* actual RF bandwidth, including Auto transitions */
+    uint8_t  pad[3];
     uint64_t ready_us;    /* monotonic timestamp when source span finished decoding */
 };
 
@@ -98,6 +99,13 @@ static inline int rk_jit_rows_ready(const uint8_t *written, unsigned height,
     for (unsigned row = support; row < end; ++row)
         if (!written[row]) return 0;
     return 1;
+}
+
+/* Eight pairs are about 1 ms of PAL/NTSC input. Shed cubic work at one
+ * worker slice of backlog and restore it below half that threshold. */
+static inline int rk_jit_catch_up(unsigned pending20, int previous)
+{
+    return pending20 >= (previous ? 4u : 8u);
 }
 
 /* Conservative session high-water estimate, separate from the reporting EMA.
@@ -149,6 +157,7 @@ static inline void rk_jit_band_write(struct rk_jit_ring *ring, unsigned idx,
     RK_JIT_STORE(luma_sad);
     RK_JIT_STORE(locked);
     RK_JIT_STORE(pair_only);
+    RK_JIT_STORE(bw20);
     RK_JIT_STORE(ready_us);
 #undef RK_JIT_STORE
     __atomic_store_n(&b->seq, s + 2u, __ATOMIC_RELEASE);
@@ -176,6 +185,7 @@ static inline int rk_jit_band_read(const struct rk_jit_ring *ring, unsigned idx,
         RK_JIT_LOAD(luma_sad);
         RK_JIT_LOAD(locked);
         RK_JIT_LOAD(pair_only);
+        RK_JIT_LOAD(bw20);
         RK_JIT_LOAD(ready_us);
 #undef RK_JIT_LOAD
         __atomic_thread_fence(__ATOMIC_ACQUIRE);

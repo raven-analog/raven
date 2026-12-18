@@ -101,6 +101,30 @@ struct rk_nv12_pixels {
     uint8_t uv[RK_CANVAS_WIDTH * (RK_CANVAS_HEIGHT / 2u)];
 };
 
+/* Only bridge a single missing NV12 pair between two complete original
+ * pairs in the same growing field. No reads from an older slot or field.
+ * Marker 2 counts as ready for scaling but cannot seed another repair. */
+static inline int rk_canvas_bridge_pair(struct rk_nv12_pixels *px, uint8_t *written,
+                                        unsigned height, unsigned first)
+{
+    if ((height != 240u && height != 288u) || first < 2u || (first & 1u) ||
+        first > height - 4u || (written[first] && written[first + 1u])) return 0;
+    for (unsigned i = 0; i < 2u; ++i)
+        if (written[first - 2u + i] != 1u || written[first + 2u + i] != 1u) return 0;
+    const unsigned w = RK_CANVAS_WIDTH;
+    uint8_t *y = px->y + first * w;
+    uint8_t *uv = px->uv + (first / 2u) * w;
+    const uint8_t *above = y - w, *below = y + 2u * w;
+    const uint8_t *uv_above = uv - w, *uv_below = uv + w;
+    for (unsigned x = 0; x < w; ++x) {
+        if (!written[first]) y[x] = (uint8_t)((2u * above[x] + below[x] + 1u) / 3u);
+        if (!written[first + 1u]) y[w + x] = (uint8_t)((above[x] + 2u * below[x] + 1u) / 3u);
+        uv[x] = (uint8_t)((uv_above[x] + uv_below[x] + 1u) / 2u);
+    }
+    written[first] = written[first + 1u] = 2u;
+    return 1;
+}
+
 struct rk_nv12_frame {
     struct rk_canvas_header hdr;
     struct rk_nv12_pixels pixels;

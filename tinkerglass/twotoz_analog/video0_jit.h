@@ -67,6 +67,7 @@ struct v0_jit_state {
     uint32_t causal_peak_us;
     uint32_t causal_spans;
     int cost_failed;
+    int catch_up;
     uint32_t next_wait_us;
     uint64_t age_report_us;
 
@@ -281,6 +282,15 @@ static int v0_jit_render_band(struct v0_jit_state *jit, struct rk_jit_ring *ring
         return 0;
     }
 
+    /* A source slot may still be valid even though the same panel band
+     * has a newer generation. Recheck after pinning, before either plane. */
+    unsigned band = b->row / RK_JIT_SPAN_ROWS_MIN;
+    if (band >= RK_JIT_MAX_BANDS ||
+        __atomic_load_n(&ring->bands[band].seq, __ATOMIC_ACQUIRE) != b->seq) {
+        __atomic_store_n(&ring->reader_slot, 0u, __ATOMIC_SEQ_CST);
+        return 0;
+    }
+
     const struct rk_nv12_pixels *px = &jit->frames[b->slot - 1u].pixels;
     unsigned top_y = rk_scale_row_start(b->row, height, V0_PANEL_H);
     unsigned bot_y = rk_scale_row_start(b->end, height, V0_PANEL_H);
@@ -447,12 +457,16 @@ static void v0_jit_update(struct v0_jit_state *jit, struct rk_jit_ring *ring,
     unsigned num_bands = (height + RK_JIT_SPAN_ROWS_MIN - 1u) / RK_JIT_SPAN_ROWS_MIN;
     if (num_bands > RK_JIT_MAX_BANDS) num_bands = RK_JIT_MAX_BANDS;
     uint32_t pending[RK_JIT_MASK_WORDS] = {0};
+    unsigned pending20 = 0;
     for (unsigned i = 0u; i < num_bands; i++) {
         (void)rk_jit_band_refresh(ring, i, &jit->snap[i]);
         if (jit->snap[i].gen && jit->snap[i].gen != jit->rendered_gen[i] &&
-            jit->snap[i].height == height)
+            jit->snap[i].height == height) {
             rk_jit_pending_mark(pending, i);
+            pending20 += jit->snap[i].bw20 != 0;
+        }
     }
+    jit->catch_up = rk_jit_catch_up(pending20, jit->catch_up);
 
     for (unsigned step = 0u; step < 8u; step++) {
         now = v0_now_us();
@@ -461,6 +475,9 @@ static void v0_jit_update(struct v0_jit_state *jit, struct rk_jit_ring *ring,
         uint32_t cubic_bound = rk_jit_cost_bound_us(RK_JIT_CUBIC_COST_DEF_US, jit->cubic_peak_us);
         uint32_t bilin_bound = rk_jit_cost_bound_us(RK_JIT_BILIN_COST_DEF_US, jit->bilin_peak_us);
         uint32_t causal_bound = rk_jit_cost_bound_us(RK_JIT_CAUSAL_COST_DEF_US, jit->causal_peak_us);
+        /* Leave deadline and cache-flush guards intact. Use the faster
+         * measured tier only when the 20 MHz backlog warrants it. */
+        if (jit->catch_up && bilin_bound < cubic_bound) cubic_bound = UINT32_MAX;
         int idx = rk_jit_pick_next_pending_tiers(jit->snap, jit->rendered_gen, pending, num_bands, height,
                                         &jit->clock, now, cubic_bound, bilin_bound, causal_bound,
                                         jit->jitter_ema_us, 1, &opp, &wait_us);

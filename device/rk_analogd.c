@@ -848,7 +848,7 @@ static int g_field_prev = -1;          /* the previous finished field (held), or
 static u32 g_canvas_reserved[RK_CANVAS_SLOTS], g_canvas_ready, g_canvas_no_slot;
 static u8 g_field_written[288];
 static u64 g_canvas_frame_copy_bytes;
-static u32 g_rows_from_prev, g_rows_black;
+static u32 g_rows_from_prev, g_rows_black, g_bridged_pairs;
 
 static int begin_direct_field(u32 source_id)
 {
@@ -1027,6 +1027,7 @@ static void jit_offer_row(const struct rk_cvbs_line *l, unsigned slot_idx,
         .vshift = (int16_t)l->vshift,
         .luma_sad = sad,
         .locked = (uint8_t)(l->hsync_locked && ldi(&g_stream_synced) ? 1u : 0u),
+        .bw20 = g_bw_cur == RK_BW_CODE_20M,
         .pair_only = !rk_jit_rows_ready(g_field_written, height, first, end),
         .ready_us = now_us(),
     };
@@ -1045,6 +1046,15 @@ static void scale_decoded_line(const struct rk_cvbs_line *l)
     if (g_field_work < 0 || row >= l->out_h || row >= sizeof(g_field_written) || !g_field_written[row])
         return;
     beam_offer_row(l, (unsigned)g_field_work, row, l->out_h, l->frames_completed);
+    /* A skipped pair normally leaves the old panel strip until the next field.
+     * Repair before offering its lower neighbour so no reader sees partial UV. */
+    if (g_bw_cur == RK_BW_CODE_20M && (row & 1u) && row >= 5u &&
+        l->hsync_locked && ldi(&g_stream_synced) &&
+        rk_canvas_bridge_pair(direct_field_pixels((unsigned)g_field_work),
+                              g_field_written, l->out_h, row - 3u)) {
+        __atomic_add_fetch(&g_bridged_pairs, 1u, __ATOMIC_RELAXED);
+        jit_offer_row(l, (unsigned)g_field_work, row - 2u, l->out_h, l->frames_completed);
+    }
     jit_offer_row(l, (unsigned)g_field_work, row, l->out_h, l->frames_completed);
 }
 
@@ -3033,7 +3043,7 @@ static void write_status(void)
     static u32 last_blocks, last_fields, last_drops, last_resync, last_rx_away, last_gap_overrun;
     static u32 last_gap_away, last_gap_other, last_shed, last_req_err, last_skipped;
     /* Each scan entry can use five frequency digits, a signed 16-bit level and separators. */
-    char buf[4096 + MAX_SCAN * sizeof("65535:-32768,")], *p = buf;
+    char buf[4352 + MAX_SCAN * sizeof("65535:-32768,")], *p = buf;
     p = p_str(p, "mode="); p = p_str(p, S.mode == MODE_ANALOG ? "analog" : (S.mode == MODE_SCANNING ? "scanning" : "digital"));
     p = p_str(p, "\ndemod=");
     p = p_str(p, ldi(&g_quad_failed) ? "unavailable" : "quadversity");
@@ -3107,6 +3117,12 @@ static void write_status(void)
     p = p_str(p, "\nst_gap_other="); p = p_u64(p, work_delta(&st_gap_other, &last_gap_other));
     p = p_str(p, "\nantenna_policy=quadfusion");
     p = p_str(p, "\nbw_mhz="); p = p_u64(p, g_bw_cur == RK_BW_CODE_20M ? 20u : (g_bw_cur == RK_BW_CODE_10M ? 10u : 0u));
+    p = p_str(p, "\nbw20_bridged_pairs="); p = p_u64(p, ld_acq(&g_bridged_pairs));
+    if (g_shared_canvas) {
+        p = p_str(p, "\njit_deferred="); p = p_u64(p, ld_acq(&g_shared_canvas->jit.deferred_spans));
+        p = p_str(p, "\njit_coalesced="); p = p_u64(p, ld_acq(&g_shared_canvas->jit.coalesced_spans));
+        p = p_str(p, "\njit_bilinear="); p = p_u64(p, ld_acq(&g_shared_canvas->jit.bilinear_spans));
+    }
     p = p_str(p, "\nbw_cfg="); p = p_str(p, rk_bw_mode_name(g_bw_ctrl.mode));
     p = p_str(p, "\nbw_cap_20="); p = p_u64(p, (u64)(g_bw20_cap ? 1u : 0u));
     p = p_str(p, "\nbw_trips="); p = p_u64(p, g_bw_ctrl.trips);
