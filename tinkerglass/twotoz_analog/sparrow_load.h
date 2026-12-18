@@ -344,6 +344,14 @@ static int sparrow_prepare_on_device(const char *ipc_dir, const char *cfg_path, 
     FILE *logf = fopen(log_path, "a");
     if (!logf) return sp_log(NULL, "open receiver log (errno %d)", errno);
     char hook_path[512];
+#ifdef RK_N3
+    /* Flat vendor executable: the assets stay in /data/raven/current/mods/twotoz_analog/assets. */
+    rk_mod_asset_path(hook_path, sizeof hook_path, RK_LOAD_HOOK_IMAGE);
+    if (!hook_path[0]) {
+        if (logf) { sp_log(logf, "readlink /proc/self/exe failed"); fclose(logf); }
+        return -1;
+    }
+#else
     ssize_t n = readlink("/proc/self/exe", hook_path, sizeof hook_path - 1);
     if (n <= 0 || (size_t)n >= sizeof hook_path) {
         if (logf) { sp_log(logf, "readlink /proc/self/exe failed"); fclose(logf); }
@@ -360,6 +368,7 @@ static int sparrow_prepare_on_device(const char *ipc_dir, const char *cfg_path, 
     }
     snprintf(mod_slash, sizeof hook_path - (size_t)(mod_slash - hook_path),
              "/assets/" RK_LOAD_HOOK_IMAGE);
+#endif
 
     size_t hook_n = 0;
     uint8_t *hook = sp_slurp(logf, hook_path, SP_HOOK_MAX, &hook_n);
@@ -436,8 +445,12 @@ static int sparrow_prepare_on_device(const char *ipc_dir, const char *cfg_path, 
         sp_log(logf, "CP image skipped (rk_no_cp)");
     } else {
         char cp_path[512];
+#ifdef RK_N3
+        rk_mod_asset_path(cp_path, sizeof cp_path, RK_LOAD_CP_IMAGE);
+#else
         snprintf(cp_path, sizeof cp_path, "%.*s/assets/" RK_LOAD_CP_IMAGE,
                  (int)(mod_slash - hook_path), hook_path);
+#endif
         size_t cp_n = 0;
         uint8_t *cp = sp_slurp(logf, cp_path, 0x1b00u, &cp_n);
         if (!cp || !cp_n) { free(cp); goto out; }

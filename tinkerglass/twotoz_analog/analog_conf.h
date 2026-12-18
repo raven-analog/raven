@@ -56,6 +56,52 @@
 #define RK_DEFAULT_RUN_DIR "/data/tinkerglass/run/twotoz_analog"
 #endif
 
+#ifdef RK_N3
+/* N3 persistent installs run the executables and libraries from flat /vendor/raven_* files
+ * (dji_services can execute vendor_file but not /data), while the assets and mutable tree stay
+ * under /data/raven/current. The RAM trial still runs the same binaries from its staged tree;
+ * an executable under /vendor therefore selects the flat layout, anything else keeps the
+ * historical exe-relative layout. */
+static inline int rk_exe_path(char *out, size_t n)
+{
+    ssize_t r = readlink("/proc/self/exe", out, n - 1);
+    if (r <= 0) { if (n) out[0] = 0; return -1; }
+    out[r] = 0;
+    return 0;
+}
+
+static inline int rk_exe_is_flat_vendor(const char *exe)
+{
+    return !strncmp(exe, "/vendor/", 8);
+}
+
+static inline void rk_mod_asset_path(char *out, size_t n, const char *name)
+{
+    char exe[512];
+    if (n) out[0] = 0;
+    if (rk_exe_path(exe, sizeof exe) == 0 && rk_exe_is_flat_vendor(exe)) {
+        snprintf(out, n, "%s/mods/twotoz_analog/assets/%s", TG_PATH_CURRENT, name);
+        return;
+    }
+    snprintf(out, n, "%s", exe);
+    for (int cut = 0; cut < 2; cut++) { char *sl = strrchr(out, '/'); if (sl) *sl = 0; }
+    size_t l = strlen(out);
+    if (l + 1 < n) snprintf(out + l, n - l, "/assets/%s", name);
+}
+
+static inline int rk_sibling_bin_path(const char *sibling, const char *flat_rel, char *out, size_t n)
+{
+    char exe[512];
+    if (rk_exe_path(exe, sizeof exe) == 0 && rk_exe_is_flat_vendor(exe))
+        return tg_flat_path(flat_rel, out, (int)n) < 0 ? -1 : 0;
+    snprintf(out, n, "%s", exe);
+    char *slash = strrchr(out, '/');
+    if (!slash || (size_t)(slash - out) + 1 + strlen(sibling) >= n) return -1;
+    memcpy(slash + 1, sibling, strlen(sibling) + 1);
+    return 0;
+}
+#endif
+
 #define RK_NUM_BANDS 7
 #define RK_SCAN_MAX  64
 
@@ -174,7 +220,9 @@ static inline int rk_queue_receiver_command(const char *dir, const char *line, c
 
     *step = "queue busy";
     int error = EBUSY;
-    for (int attempt = 0; attempt < 25; ++attempt) {
+    /* rk_analogd polls this file every 100 ms; under cold-boot load a 500 ms window is too
+     * short (the tune request fails with EBUSY before the daemon has read it). Wait longer. */
+    for (int attempt = 0; attempt < 300; ++attempt) {
         if (flock(lock, LOCK_EX | LOCK_NB) < 0) {
             if (errno != EWOULDBLOCK && errno != EINTR) {
                 *step = "lock command";

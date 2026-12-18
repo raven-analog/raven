@@ -11,10 +11,11 @@ all four RXDFE chains (`RXDFE0..3`), a live cold-boot trial verified `tune_error
 `link=1`, signal ~`-46 dB`, `stream=1`, **60 FPS sustained on native `VIDEO0`** (36 samples
 over 72 s all presenting, `st_drops=0`, `chroma_pct=100`), all four RXDFE chains ticking
 (`+0xb4=1`, `+0xb8/+0xbc` advancing), IQ8X4 layout accepted with `low_dead=0` (four live
-chains), `fusion_lanes=4`. `s2/profiles/n3_0900.json` keeps `"status": "bringup"` until
-on-device LK bringup / SELinux standalone install is ported (currently PC-assisted RAM-only
-bringup). See “Zero-overrun continuous streaming (2026-12-13)” and “Four-chain live
-verification (2026-12-17)” below.
+chains), `fusion_lanes=4`. `s2/profiles/n3_0900.json` keeps `"status": "bringup"` because the
+receiver/firmware support is still Early Alpha; the on-device LK hook load and a persistent
+SELinux-Enforcing standalone install are now implemented and bench-verified (2026-12-17/18,
+see “Permanent N3 install” below). See “Zero-overrun continuous streaming (2026-12-13)” and
+“Four-chain live verification (2026-12-17)” below.
 
 ## Why this is not a profile clone
 
@@ -630,3 +631,143 @@ in RAM, without a power cycle. `stock_recovery.h` now runs that sequence on N3 a
 - **Pausing `dji_gfsk_agent`** during analog: they give no measured reason. Not taken.
 - **AGC hysteresis** (`2.5 s` cooldown): our loop already turns up only after a 6 dB margin,
   never within `GAIN_HOLD` of a clip, and turns down at 4 dB.
+
+## Permanent N3 install (2026-12-17)
+
+Live bench result on fw `01.00.0900` / build `29024` with SELinux **Enforcing**: RAVEN survives a
+cold boot and reaches `mode=analog`, `demod=quadversity`, `tune_error=0`, `usb=1`, `stream=1`
+on `/vendor`-staged binaries. `/system` is never written and `/vendor` is left read-only.
+
+### Layout
+
+- **Flat `/vendor` payload (executables + shared libraries):** every package index entry labelled
+  `exec` or `lib` is copied to `/vendor/raven_<index path with '/' -> '_'>`, e.g.
+  `/vendor/raven_mods_twotoz_analog_bin_analog_view`, `/vendor/raven_core_display.so`.
+  These inherit `vendor_file`; `u:r:dji_services:s0` can execute/read them with
+  `execute_no_trans`, while `su:s0` cannot execute them. No `/vendor` directory can be created
+  under the stock policy, so the flat prefix is required.
+- **Package tree:** `/data/raven/current/` keeps the complete package (`index`, assets, fonts,
+  `NOTICE`, `boot.rc`, `menu`, etc.). The flat binaries resolve assets through
+  `TG_PATH_CURRENT` (`/data/raven/current/mods/twotoz_analog/assets`), while the RAM trial still
+  runs from `/data/raven/ram` with exe-relative paths.
+- **Mutable state:** `/data/raven/{config,data,state,log,run}` (`system_data_file`). Saved channels
+  live under `/data/raven/data/twotoz_analog`; `config`, `data` are kept on non-purge uninstall.
+- **Hidden UI helper:** `/vendor/n3_hide_gui.so` + `/data/dji/raven_hidden_ui.sh` (and the
+  background `/data/dji/raven_hidden_ui_demote.sh`).
+- **Boot scripts:** `/data/raven/{boot.sh,boot_main.sh,cache_boot.sh,run_view.sh,restore_ui.sh,
+  start.sh,stop.sh,arm_cache.sh,disarm_boot.sh,install_flat.sh}`.
+
+### Boot chain
+
+1. **Stock `upgrade_test` loader (~9 s, `u:r:start_dji_system:s0`).** The saved command in
+   `/cache/upgrade_test/UP_INFO_BLK_UP_TEST_SAVED_CMD` is:
+   `/system/bin/setprop ctl.loadrc /vendor/raven_boot.rc; /system/bin/setprop dji.raven.boot 1; :
+   upgrade_test`. `ctl.loadrc` parses the fixed flat `/vendor/raven_boot.rc` synchronously; setting
+   `dji.raven.boot=1` starts the `raven_boot` oneshot init service. A foreign saved command (e.g.
+   Tinkerglass's `/vendor/tg_boot.rc` trigger or a pending DJI update) is detected by
+   `arm_cache.sh`/`disarm_boot.sh` and left untouched.
+2. **Init service + bootstrap (`u:r:dji_services:s0`).** `/vendor/raven_boot.rc` runs
+   `/system/bin/dji_glasses` (`dji_services_exec`, so init's existing transition selects
+   `dji_services`) with `LD_PRELOAD=/vendor/raven_bootstrap.so`, `RAVEN_N3_BOOT=1`,
+   `RAVEN_BOOT_MODE=boot`. The bootstrap constructor unsets `LD_PRELOAD` and
+   `execv`s `/system/bin/sh /data/raven/boot_main.sh boot` in the same domain. The init service is
+   oneshot; `boot_main.sh` detaches the actual session with `setsid` and exits after presenting.
+   This avoids the slower `sys_perf` compressor hook (legacy cleanup of those hook files is kept in
+   `disarm_boot.sh`).
+3. **`boot_main.sh` (`u:r:dji_services:s0`).** It re-plants the next-boot saved command when
+   `/data/raven/state/boot_hook` is set, waits 120 s in `boot` mode for the cold boot to settle (the
+   stock receiver/agent needs time before the first Sparrow2 hook load; manual `start.sh` skips the
+   wait), ensures the hidden stock UI is ready (up to 80 s for `hide plane`; thread demotion runs in
+   the background), clears stale receiver state (`l1c.cfg`, `analog.status`, `analog.cmd`,
+   `sdr-canvas.bin`, `band4`, `stop.req`, `view.status`), and launches
+   `/data/raven/run_view.sh` (wrapper around the flat `analog_view`) with
+   `TG_UI_FONTS=/data/raven/current/lib/ui`. It waits for `view.status` `state=presenting` plus
+   `mode=analog`/`usb=1`/`tune_error=0`, retrying up to 5 times with an 8 s gap. On success it
+   writes `/data/raven/run/boot.done` and exits; on final failure it restores the stock UI.
+4. **`run_view.sh` wrapper.** When `analog_view` exits for any reason, the wrapper clears
+   `boot.done` and — unless `boot_main.sh` is still retrying (`/data/raven/run/boot.active`) —
+   calls `restore_ui.sh` to stop the hidden `dji_glasses` and start the stock init service. This
+   covers the menu’s exit-to-digital path, crashes and host stop.
+5. **Stop:** `/data/raven/stop.sh` (run over the `19/31` service lane as `dji_services`) creates
+   `/data/raven/run/twotoz_analog/stop.req`, lets `analog_view` restore the stock digital
+   receiver and exit, kills any leftovers, restores the stock UI, and writes
+   `/data/raven/log/stop.done`.
+6. **Start now / boot start toggle:** `/data/raven/start.sh` clears `boot.done` and launches
+   `boot_main.sh` directly (manual mode, no 120 s wait). Arming boot start runs `arm_cache.sh`
+   (which refuses to overwrite a foreign trigger) and creates `/data/raven/state/boot_hook`;
+   disarming runs `disarm_boot.sh` (removes only Raven's saved command and legacy hooks, leaving a
+   foreign trigger untouched) and clears the marker.
+
+### Live verification of the fast boot path (2026-12-18, fw 0900 build 29024)
+
+- `setprop ctl.loadrc /vendor/raven_boot.rc; setprop dji.raven.ping 1` from the service lane made
+  init set `dji.raven.pong=raven` — the N3 0900 init does parse the flat `/vendor/raven_boot.rc`
+  via `ctl.loadrc`.
+- `setprop dji.raven.boot 1` started `init.svc.raven_boot`; the preloaded
+  `/vendor/raven_bootstrap.so` handed `/system/bin/dji_glasses` over to `boot_main.sh`, which
+  reached `state=presenting` with `mode=analog`, `tune_error=0`, `usb=1`, `stream=1` on its first
+  attempt on a settled system. After a cold boot the trigger ran the same service ~9 s after
+  power-on and `boot_main.sh` re-planted the trigger for the next boot (`arm_cache.sh`).
+- `/data/raven/stop.sh` stopped the session in ~4 s, restored the stock digital receiver and
+  started the stock `dji_glasses` init service again.
+- `ct.loadrc` is safe for boot: only the stock `upgrade_test` saved command executes it once; the
+  arm/disarm scripts refuse to overwrite or remove a foreign saved command (e.g. Tinkerglass's
+  `/vendor/tg_boot.rc` trigger). Live test: with Tinkerglass's saved command present,
+  `arm_cache.sh` exited 2 and logged `refusing to overwrite foreign trigger`, `disarm_boot.sh`
+  logged `left foreign trigger untouched`; the foreign files stayed byte-identical and Raven's
+  own trigger was restored afterwards.
+- Trigger cleanup on rollback/remove: a failed N3 update restores the previous tree/flat files and
+  re-arms the trigger only when the previous version was boot-start armed; if the previous version
+  was not armed (or boot start was off), the trigger stays removed. Uninstall disarms and verifies
+  the trigger before deleting `/vendor/raven_*`, scripts or `/data/raven`, and aborts without
+  deleting files if disarm cannot be verified. A foreign trigger is never removed.
+- Cold-boot timing with the fast path and the 6 s queue wait: trigger at ~9 s after power-on,
+  `boot_main.sh mode=boot` waits 120 s, hidden UI ready ~5 s later, attempt 1 hit the known
+  `Sparrow tune failed (-5)` after ~35 s, attempt 2 started 9 s later and reached
+  `state=presenting` with `mode=analog/tune_error=0/usb=1/stream=1` in ~11 s (~3 min 10 s total).
+  The 120 s settle plus 5 retries is deliberate; the trigger was re-planted for the next boot.
+
+### Live observations that shaped the scripts
+
+- **First tune after a cold boot fails (`Sparrow tune failed (-5)`):** the hook loads and
+  `CMD_SET_BW` succeeds, but `CMD_TUNE_5G` returns no-lock initially. A full retry (clear cached
+  hook state, reset receiver via `sparrow_prepare_on_device`, re-tune) succeeds; cold boot took
+  ~85 s to the hook, ~45 s hidden UI, ~85 s first attempt, ~35 s second attempt in the prototype,
+  about 4.5 minutes total. With the fast `ctl.loadrc` boot path the trigger fires at ~9 s after
+  boot, so `boot_main.sh` waits 120 s in `boot` mode before touching the receiver and retries up
+  to 5 times with an 8 s gap. Manual `start.sh` skips the settle wait.
+- **Queue busy (`RX109 ... queue busy, errno 16`) during cold boot:** `rk_analogd` polls
+  `/data/raven/run/raven-analog/analog.cmd` every 100 ms, but the old writer waited only 25×20 ms
+  (500 ms) for a pending command to be consumed. Under cold-boot load `rk_analogd` often took
+  longer, so `analog_view` failed before tuning. `rk_queue_receiver_command()` now waits up to 300×
+  20 ms (6 s), which removes the cold-boot `queue busy` failures.
+- **Stale `l1c.cfg` breaks cold boot (`tune_error=-3`):** `analog_view` skips the RAM-only
+  Sparrow2 hook load if `/data/raven/run/raven-analog/l1c.cfg` exists from a previous session; the
+  hook is not in receiver RAM after power-on, so `SET_BW` fails on the stock receiver. Clearing
+  the cached receiver state on every boot/attempt fixes it.
+- **`/proc` visibility:** on N3 `/proc` is `hidepid=2` and SELinux blocks `su:s0` from inspecting
+  `dji_services` processes. Health/state code reads `/data/raven/run/...` status files; stop/start
+  scripts run in `dji_services` via the service lane where `ps`/`kill` work.
+- **Process names:** the flat viewer’s comm is truncated (`raven_mods_twot`), so `pidof
+  analog_view` does not find it. Scripts match `ps -A -o PID,NAME` containing `analog_view`
+  instead.
+- **Hidden UI cold-start timing:** `dji_glasses` can take ~30 s to log `hide plane`; the old
+  30 s timeout raced with it. The final script waits up to 80 s and moves the potentially slow
+  `chrt` thread-demotion pass into a background script so `done` is immediate.
+- **Wrapper vs retry:** restoring the stock UI from the wrapper on every failed attempt would
+  kill the hidden UI before the retry. `/data/raven/run/boot.active` tells the wrapper that
+  `boot_main.sh` is still working; only after the final failure does `boot_main.sh` restore the
+  UI itself.
+
+### Web flasher integration
+
+`raven-webflasher` implements the route in `src/lib/n3-scripts.ts` and `RealGoggles`
+(`src/lib/goggles.ts`): package tree staging, flat `/vendor/raven_*` copy over the two-domain
+route, fixed `/vendor/raven_boot.rc` + `/vendor/raven_bootstrap.so` installation/verification,
+boot-start toggle with foreign-trigger protection, 6-minute health wait, update with
+previous-tree/flat rollback, uninstall (flat files + rc/bootstrap + trigger + tree, preserving
+`config`/`data` unless purge), and state detection from `/data/raven/current/index`,
+`/data/raven/state/boot_hook` and `view.status`. The existing RAM trial remains a separate route
+under `/data/raven/ram`. The boot pattern (`upgrade_test` saved command → `ctl.loadrc` flat rc →
+init service running stock `dji_glasses` with `LD_PRELOAD` bootstrap in `dji_services`) follows
+the Tinkerglass N3 port; Raven's bootstrap execs its own `boot_main.sh` instead of `tgd`.
