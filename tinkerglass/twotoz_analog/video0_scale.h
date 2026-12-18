@@ -411,16 +411,37 @@ static inline void v0_resample(const struct v0_filter *f, const uint8_t *src,
                        ctx, active, blend, NULL, 0u, NULL);
 }
 
+/* Compact geometry LUT: horizontal bilinear coordinates do not change between rows.
+ * Actual un-cropped panel widths are 1440/1920; also retain valid 2x geometry. */
+struct v0_bilinear_map {
+    unsigned width;
+    uint16_t y_q[1920];
+    uint16_t uv_q[960];
+};
+
+static inline void v0_bilinear_map_init(struct v0_bilinear_map *map, unsigned width)
+{
+    if (!map || map->width == width || !width || width > 1920u || (width & 1u)) return;
+    for (unsigned x = 0; x < width; ++x)
+        map->y_q[x] = (uint16_t)((x * 640u * 4u + width / 2u) / width);
+    unsigned cw = width / 2u;
+    for (unsigned x = 0; x < cw; ++x)
+        map->uv_q[x] = (uint16_t)((x * 320u * 4u + cw / 2u) / cw);
+    map->width = width;
+}
+
 /* Deadline-aware bilinear NV12 plane scaler used only when scanout slack prevents bicubic.
  * Preserves source center alignment, vshift, padding, and live OSD/menu blending callbacks. */
-static inline void v0_resample_bilinear(unsigned out_width, const uint8_t *src_base,
+static inline void v0_resample_bilinear_cached(unsigned out_width, const uint8_t *src_base,
                                         unsigned height, unsigned avail_end,
                                         unsigned top, unsigned bottom,
                                         unsigned uv, uint8_t *dst, unsigned stride,
                                         void *ctx, int (*active)(void *, unsigned, unsigned),
-                                        void (*blend)(void *, unsigned, unsigned, uint8_t *))
+                                        void (*blend)(void *, unsigned, unsigned, uint8_t *),
+                                        const struct v0_bilinear_map *map)
 {
     if (!src_base || !height || top >= bottom) return;
+    const uint16_t *xq = map && map->width == out_width ? (uv ? map->uv_q : map->y_q) : NULL;
     unsigned max_row = avail_end && avail_end < height ? avail_end : height;
     const int shift = uv ? 0 : (v0_vshift < -3 ? -3 : (v0_vshift > 3 ? 3 : v0_vshift));
     unsigned panel = 1080u >> uv, pad = (1920u - out_width) / 2u;
@@ -445,7 +466,7 @@ static inline void v0_resample_bilinear(unsigned out_width, const uint8_t *src_b
         if (uv) {
             unsigned cw = out_width / 2u;
             for (unsigned cx = 0; cx < cw; cx++) {
-                uint32_t sx_q = (cx * 320u * 4u + cw / 2u) / cw;
+                uint32_t sx_q = xq ? xq[cx] : (cx * 320u * 4u + cw / 2u) / cw;
                 unsigned sx = sx_q >> 2;
                 if (sx >= 320u) sx = 319u;
                 unsigned sx1 = (sx + 1u < 320u) ? (sx + 1u) : sx;
@@ -458,7 +479,7 @@ static inline void v0_resample_bilinear(unsigned out_width, const uint8_t *src_b
             }
         } else {
             for (unsigned ox = 0; ox < out_width; ox++) {
-                uint32_t sx_q = (ox * 640u * 4u + out_width / 2u) / out_width;
+                uint32_t sx_q = xq ? xq[ox] : (ox * 640u * 4u + out_width / 2u) / out_width;
                 unsigned sx = sx_q >> 2;
                 if (sx >= 640u) sx = 639u;
                 unsigned sx1 = (sx + 1u < 640u) ? (sx + 1u) : sx;
@@ -473,5 +494,15 @@ static inline void v0_resample_bilinear(unsigned out_width, const uint8_t *src_b
             memcpy(dst + (size_t)y * stride, scratch, 1920u);
         }
     }
+}
+/* Reference path retained for standalone callers and host comparisons. */
+static inline void v0_resample_bilinear(unsigned out_width, const uint8_t *src_base,
+                                        unsigned height, unsigned avail_end, unsigned top, unsigned bottom,
+                                        unsigned uv, uint8_t *dst, unsigned stride, void *ctx,
+                                        int (*active)(void *, unsigned, unsigned),
+                                        void (*blend)(void *, unsigned, unsigned, uint8_t *))
+{
+    v0_resample_bilinear_cached(out_width, src_base, height, avail_end, top, bottom, uv,
+                                dst, stride, ctx, active, blend, NULL);
 }
 #endif

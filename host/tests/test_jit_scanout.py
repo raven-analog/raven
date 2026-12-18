@@ -131,6 +131,26 @@ static uint8_t g_dst_y[V0_PANEL_H][2048];
 static uint8_t g_dst_uv[V0_PANEL_H / 2][2048];
 
 int main(void) {
+    /* Bit-exact cached horizontal coordinates for actual panel widths and 2x,
+     * including interleaved chroma and vertical parity. */
+    static uint8_t test_input[640u * 288u], ref_out[1920u * 1080u], map_out[1920u * 1080u];
+    for (unsigned i = 0; i < sizeof(test_input); ++i) test_input[i] = (uint8_t)(i * 13u + i / 83u);
+    struct v0_bilinear_map map = {0};
+    for (unsigned widx = 0; widx < 3u; ++widx) {
+        unsigned w = widx == 0 ? 1440u : (widx == 1 ? 1920u : 1280u);
+        v0_bilinear_map_init(&map, w);
+        assert(map.width == w);
+        for (unsigned uv = 0; uv <= 1u; ++uv) {
+            unsigned H = 288u >> uv;
+            for (int shift = -3; shift <= 3; shift += 3) {
+                v0_vshift = shift;
+                v0_resample_bilinear(w, test_input, H, H, 36u, 48u, uv, ref_out, 1920u, NULL, NULL, NULL);
+                v0_resample_bilinear_cached(w, test_input, H, H, 36u, 48u, uv, map_out, 1920u, NULL, NULL, NULL, &map);
+                assert(!memcmp(ref_out + 36u * 1920u, map_out + 36u * 1920u, 12u * 1920u));
+            }
+        }
+    }
+    v0_vshift = 0;
     assert(rk_jit_cost_bound_us(180u, 90u) == 260u);
     assert(rk_jit_cost_bound_us(180u, 600u) == 680u);
     assert(rk_jit_cost_bound_us(180u, UINT32_MAX) == UINT32_MAX);

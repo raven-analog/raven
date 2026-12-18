@@ -414,6 +414,11 @@ static void v0_jit_update(struct v0_jit_state *jit, struct rk_jit_ring *ring,
         jit->active = 1;
     }
 
+    /* Precompute geometry outside the scheduled span write. This setup may delay the
+     * next selection, but must never consume the selected deadline's write budget. */
+    v0_bilinear_map_init(&v0_bilinear_filter_g, v0_width);
+    v0_filter_init(&v0_filter_g, v0_width);
+
     /* Snapshot latest generation metadata without any FIFO stalling. */
     unsigned num_bands = (height + RK_JIT_SPAN_ROWS_MIN - 1u) / RK_JIT_SPAN_ROWS_MIN;
     if (num_bands > RK_JIT_MAX_BANDS) num_bands = RK_JIT_MAX_BANDS;
