@@ -888,7 +888,7 @@ struct view_stats {
     struct rk_video0_timing last[RK_VIDEO0_BENCH_STAGES];
 };
 
-static void view_stats_tick(struct view_stats *vs)
+static void view_stats_tick(struct view_stats *vs, const struct v0_jit_state *jit)
 {
     uint64_t now = v0_now_us();
     if (!vs->since_us) { vs->since_us = now; return; }
@@ -905,6 +905,15 @@ static void view_stats_tick(struct view_stats *vs)
                 (unsigned long long)(vs->presented ? vs->present_us / vs->presented : 0u),
                 (unsigned long long)vs->present_max_us, vs->ret_waits, (unsigned long long)vs->ret_wait_us);
         dprintf(fd, "busy_skipped=%u\n", vs->busy_skipped);
+        /* Cumulative session counts, not field equivalents. Sampling is read-only
+         * and must not contend with the deadline worker. */
+        if (jit) dprintf(fd, "jit_admission_misses_total=%u\njit_admission_downgrades_total=%u\n"
+                            "jit_stale_slot_total=%u\njit_stale_metadata_total=%u\njit_late_spans_total=%u\n",
+                __atomic_load_n(&jit->admission_misses, __ATOMIC_RELAXED),
+                __atomic_load_n(&jit->admission_downgrades, __ATOMIC_RELAXED),
+                __atomic_load_n(&jit->stale_slot_spans, __ATOMIC_RELAXED),
+                __atomic_load_n(&jit->stale_metadata_spans, __ATOMIC_RELAXED),
+                __atomic_load_n(&jit->late_spans, __ATOMIC_RELAXED));
 #ifdef RK_N3
         /* Returned buffers describe progress through the display API. The
          * wearer still has to confirm that the picture is visible. */
@@ -1058,7 +1067,7 @@ static int run_video0_loop(struct menu_start *start, int lock_fd)
         }
         vstats.menu_open = vm.open;
 #endif
-        if (housekeep_due) view_stats_tick(&vstats);
+        if (housekeep_due) view_stats_tick(&vstats, &jit);
 #ifndef RK_NO_RAVEN_MENU
         if (vm.want_exit) {
             fprintf(stderr, "menu: exit to digital\n");
