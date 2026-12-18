@@ -1201,9 +1201,18 @@ static int run_video0_loop(struct menu_start *start, int lock_fd)
              * 4:3 view in JIT Auto so letterbox detection cannot switch paths. */
             if (use_beam == RK_LAT_JIT && !mode) mode = 1;
             v0_aspect_update(&aspect, mode, native_frame->hdr.freq_mhz, h, native_frame->pixels.y);
-            v0_width = aspect.width;
-            v0_pq_level = rk_canvas_pq_level(native_frame->hdr.reserved[RK_CANVAS_PQ]);
-            v0_vshift = rk_canvas_pq_vshift(native_frame->hdr.reserved[RK_CANVAS_PQ]);
+            if (use_beam == RK_LAT_JIT && jit.state_mu_init && jit.worker_up) {
+                pthread_mutex_lock(&jit.state_mu);
+                v0_width = aspect.width;
+                v0_pq_level = rk_canvas_pq_level(native_frame->hdr.reserved[RK_CANVAS_PQ]);
+                if (!jit.front)
+                    v0_vshift = rk_canvas_pq_vshift(native_frame->hdr.reserved[RK_CANVAS_PQ]);
+                pthread_mutex_unlock(&jit.state_mu);
+            } else {
+                v0_width = aspect.width;
+                v0_pq_level = rk_canvas_pq_level(native_frame->hdr.reserved[RK_CANVAS_PQ]);
+                v0_vshift = rk_canvas_pq_vshift(native_frame->hdr.reserved[RK_CANVAS_PQ]);
+            }
             /* Beam deadlines refer to uncropped panel rows. Zoom needs full fields. */
             if (use_beam && shared_canvas && V0.active && !!was_cropped != !!aspect.crop) {
                 if (aspect.crop) {
@@ -1218,7 +1227,10 @@ static int run_video0_loop(struct menu_start *start, int lock_fd)
         if (use_beam && !aspect.crop && V0.active && shared_canvas && start->demod_ready) {
             /* read_canvas drains the eventfd. Consume stripes afterwards when running synchronously;
              * when worker thread is active, publish target height atomically. */
-            unsigned cur_h = (native_frame && native_frame->hdr.mode == MODE_ANALOG && canvas_sequence())
+            unsigned cur_h = (native_frame && native_frame->hdr.mode == MODE_ANALOG &&
+                (use_beam == RK_LAT_JIT
+                    ? (native_frame->hdr.h == 240u || native_frame->hdr.h == 288u)
+                    : (canvas_sequence() != 0u)))
                 ? native_frame->hdr.h : beam_height;
             if (use_beam == 3) {
                 if (jit.worker_up)
@@ -1258,24 +1270,29 @@ static int run_video0_loop(struct menu_start *start, int lock_fd)
 #endif
             unsigned height = native_frame && field && native_frame->hdr.mode == MODE_ANALOG
                 ? native_frame->hdr.h : 0u;
+            /* JIT keeps its front across transient sync drops on decoded 240/288 fields;
+             * only non-decoded 360-row snow/blank previews or scanning release it. */
+            unsigned jit_height = (native_frame && native_frame->hdr.mode == MODE_ANALOG &&
+                (native_frame->hdr.h == 240u || native_frame->hdr.h == 288u))
+                ? native_frame->hdr.h : 0u;
             int worker_owns_field = 0;
             v0_buf_t *seeded_front = NULL;
             uint32_t seed_ret_before = 0u;
             v0_buf_t **beam_target = NULL;
             if (use_beam == 3) {
                 if (jit.state_mu_init) pthread_mutex_lock(&jit.state_mu);
-                if (jit.front && (!height || height != beam_height))
+                if (jit.front && (!jit_height || jit_height != beam_height))
                     v0_jit_release_front(&jit);
-                beam_height = height;
+                beam_height = jit_height;
                 if (jit.worker_up)
-                    __atomic_store_n(&jit.worker_height, height, __ATOMIC_RELEASE);
-                else if (!aspect.crop && V0.active && shared_canvas && height)
-                    v0_jit_update(&jit, &shared_canvas->jit, &shared_canvas->beam, height);
+                    __atomic_store_n(&jit.worker_height, jit_height, __ATOMIC_RELEASE);
+                else if (!aspect.crop && V0.active && shared_canvas && jit_height)
+                    v0_jit_update(&jit, &shared_canvas->jit, &shared_canvas->beam, jit_height);
                 /* The submitted front owns VIDEO0 during arming as well as active scanout. */
                 fps.output += v0_jit_take_output(&jit);
                 worker_owns_field = (jit.front != NULL);
                 if (!worker_owns_field && jit.seed && rk_jit_clock_is_stock_100hz(&jit.clock) &&
-                    jit.g3_qualified && height) {
+                    jit.g3_qualified && jit_height) {
                     seed_ret_before = v0_returned_count();
                     beam_target = &seeded_front;
                 }
@@ -1414,7 +1431,7 @@ static int run_video0_loop(struct menu_start *start, int lock_fd)
                     jit.arming_push_us = pushed_us;
                     jit.arming_push_ret = seed_ret_before;
                     jit.completed_us = pushed_us;
-                    jit.height = height;
+                    jit.height = jit_height;
                     jit.seed = 0;
                     if (jit.state_mu_init) pthread_mutex_unlock(&jit.state_mu);
                 } else {

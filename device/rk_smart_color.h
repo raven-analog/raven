@@ -39,6 +39,19 @@ static inline int rk_smart_color_field_blank(unsigned last_field, unsigned last_
            elapsed_lines >= 3u && elapsed_lines <= 40u;
 }
 
+/* A short mid-field gap (e.g. a 20 MHz DMA overrun or dropped block) interrupts
+ * line-to-line burst phase tracking, not the transmitter's burst amplitude or
+ * colour presence. Retain locked ACC amplitude/confidence across bounded gaps
+ * while the caller resets its phase flywheel and re-seeds on the next burst. */
+static inline int rk_smart_color_short_gap(unsigned last_field, unsigned last_row,
+                                           unsigned field, unsigned row,
+                                           unsigned height, uint64_t elapsed_lines)
+{
+    if (height < 4u || elapsed_lines == 0u || elapsed_lines > 40u) return 0;
+    if (field == last_field) return row > last_row && row < height;
+    return field == last_field + 1u && row < height && last_row < height;
+}
+
 /* Acquire after eight coherent observations; after lock, tolerate brief corruption,
  * fade chroma continuously as evidence decays and unlock at zero. The hold setting
  * remains a line-evidence budget; a bad line costs twice as much as recovery did in

@@ -420,21 +420,27 @@ static int rk_acc_burst(float *acc_c, float *acc_s, float amp2, uint64_t start, 
                         d + (uint64_t)line_len / 16u > k1 * (uint64_t)line_len &&
                         d < k1 * (uint64_t)line_len + (uint64_t)line_len / 16u;
     int field_blank = 0;
+    int short_gap = 0;
     if (!follows) {
         /* Normal vertical blank has no burst observations (NTSC ~23 lines).
          * Keep amplitude/confidence across a bounded, consecutive field
-         * boundary; PAL must reacquire line class, NTSC can predict phase. A real gap,
-         * skipped field or standard change still resets the entire controller. */
+         * boundary; PAL must reacquire line class, NTSC can predict phase.
+         * Also keep locked ACC across a short mid-field gap (<= 40 lines)
+         * while resetting the phase predictor so the next valid burst resumes
+         * colour immediately instead of rendering an 8-line grey strip. A real
+         * long gap, skipped field or standard change still resets completely. */
         const unsigned height = is_pal ? 288u : 240u;
         field_blank = g_acc.last && rk_smart_color_field_blank(g_acc.field, g_acc.row,
                                         field, row, height, k1);
-        if (g_acc.last && !field_blank) {
+        short_gap = !field_blank && g_acc.last && g_acc.regulation.locked &&
+                    rk_smart_color_short_gap(g_acc.field, g_acc.row, field, row, height, k1);
+        if (g_acc.last && !field_blank && !short_gap) {
             __builtin_memset(&g_acc, 0, sizeof(g_acc));
             g_acc.standard = standard;
         }
         /* NTSC burst runs continuously through a normal vertical blank.
          * Retain its phasor/turn so a bad first burst cannot seed bad hue.
-         * PAL's alternating class needs a new seed after blanking. */
+         * PAL's alternating class and short mid-field gaps re-seed cleanly. */
         if (!field_blank || is_pal) {
             g_acc.mvalid[0] = g_acc.mvalid[1] = 0;
             g_acc.turn = 0.0f;
@@ -2815,7 +2821,7 @@ static void rk_cvbs_skip(fm_cvbs_demod_t *d, uint32_t n)
     d->sync_run = 0;
     if (lines > 8) {
         d->hsync_locked = 0;
-        d->sync_thr_locked = 0.0f;
+        if (lines > 260) d->sync_thr_locked = 0.0f;
         d->missed_hsync = 0;
     }
     d->prev_i = 0;
@@ -3136,9 +3142,13 @@ static void rk_fs_event(fm_cvbs_demod_t *d, int32_t thr)
         g_st.last_edge_valid = 0;
         d->sync_level = (float)g_fs.slev * (1.0f / 1048576.0f);
         d->white_level = (float)g_fs.wlev * (1.0f / 1048576.0f);
-        if (g_st.render) rk_fs_line(d, now);
-        g_st.line_start = now;
         d->line_pos -= d->nom_line_samples;
+        /* Place the synthetic boundary at the nominal 1.0H point (now - line_pos),
+         * not at 1.06H, so the following line's sync/porch/burst windows stay aligned. */
+        uint64_t back = d->line_pos > 0.0f ? (uint64_t)(d->line_pos + 0.5f) : 0u;
+        uint64_t fly_end = (now > back && now - back > g_st.line_start) ? (now - back) : now;
+        if (g_st.render) rk_fs_line(d, fly_end);
+        g_st.line_start = fly_end;
         d->cur_line++;
         d->missed_hsync++;
         if (d->missed_hsync >= 10) {

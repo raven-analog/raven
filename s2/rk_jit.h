@@ -26,11 +26,12 @@
 #define RK_JIT_STOCK_PERIOD_MIN_US  8500u  /* G3 stock ~100 Hz bounds (approx 10,000 us) */
 #define RK_JIT_STOCK_PERIOD_MAX_US  11500u
 
-#define RK_JIT_PREFETCH_GUARD_US    450u   /* conservative display prefetch margin ahead of scanout */
-#define RK_JIT_AFTER_GUARD_US       350u   /* margin after previous scanout row before overwrite */
+#define RK_JIT_PREFETCH_GUARD_US    650u   /* conservative display prefetch margin ahead of scanout */
+#define RK_JIT_AFTER_GUARD_US       750u   /* margin after previous scanout row before overwrite */
 #define RK_JIT_JITTER_BASE_US       250u   /* minimum VSync/wakeup uncertainty floor */
 #define RK_JIT_JITTER_MAX_US        2000u  /* beyond this, safe active writes cannot be guaranteed */
 #define RK_JIT_FLUSH_GUARD_DEF_US   80u
+#define RK_JIT_COST_CAP_US          1500u  /* cap single-span outlier so OS preemption cannot latch JIT */
 #define RK_JIT_CUBIC_COST_DEF_US    180u
 #define RK_JIT_BILIN_COST_DEF_US    75u
 #define RK_JIT_CAUSAL_COST_DEF_US   50u /* provisional floor; session high-water still applies */
@@ -106,6 +107,19 @@ static inline uint32_t rk_jit_cost_bound_us(uint32_t floor_us, uint32_t peak_us)
 {
     uint32_t cost = peak_us > floor_us ? peak_us : floor_us;
     return cost > UINT32_MAX - RK_JIT_FLUSH_GUARD_DEF_US ? UINT32_MAX : cost + RK_JIT_FLUSH_GUARD_DEF_US;
+}
+
+/* Fast-rise, slow-decay scaler cost tracker bounded by cap_us so a single OS
+ * scheduling preemption cannot permanently latch bounds above the write window. */
+static inline void rk_jit_cost_sample(uint32_t *peak_us, uint32_t *ema_us,
+                                      uint32_t dur_us, uint32_t cap_us)
+{
+    uint32_t sample = (cap_us && dur_us > cap_us) ? cap_us : dur_us;
+    if (peak_us) {
+        if (sample >= *peak_us) *peak_us = sample;
+        else *peak_us -= (*peak_us - sample + 63u) / 64u;
+    }
+    if (ema_us) *ema_us = (*ema_us * 7u + sample) / 8u;
 }
 
 static inline uint32_t rk_jit_clamp_span_rows(uint32_t rows)
@@ -271,14 +285,22 @@ static inline int rk_jit_safe_opportunity_tiers(const struct rk_beam_clock *cloc
                                           uint32_t jitter_guard_us, struct rk_jit_opportunity *out)
 {
     if (!clock || !clock->edge_us || !clock->period_us || !clock->total_rows ||
-        write_top >= write_bot || write_bot > RK_BEAM_PANEL_ROWS ||
-        now_us < clock->edge_us || now_us - clock->edge_us > 4u * clock->period_us)
+        write_top >= write_bot || write_bot > RK_BEAM_PANEL_ROWS)
         return 0;
+
+    uint32_t T = clock->period_us;
+    uint64_t ref_edge = clock->edge_us;
+    if (now_us < ref_edge) {
+        /* An early VSync wakeup can leave the tracked edge slightly ahead of now. */
+        if (ref_edge - now_us > T || ref_edge < T) return 0;
+        ref_edge -= T;
+    } else if (now_us - ref_edge > 4u * T) {
+        return 0;
+    }
 
     if (jitter_guard_us < RK_JIT_JITTER_BASE_US) jitter_guard_us = RK_JIT_JITTER_BASE_US;
     uint32_t guard_before = RK_JIT_PREFETCH_GUARD_US + jitter_guard_us;
-    uint32_t T = clock->period_us;
-    uint64_t base_edge = clock->edge_us + ((now_us - clock->edge_us) / T) * T;
+    uint64_t base_edge = ref_edge + ((now_us - ref_edge) / T) * T;
 
     for (unsigned k = 0u; k < 3u; k++) {
         uint64_t edge = base_edge + (uint64_t)k * T;

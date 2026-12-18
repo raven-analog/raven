@@ -263,6 +263,13 @@ int main(void) {
     assert(rk_jit_cost_bound_us(180u, 90u) == 260u);
     assert(rk_jit_cost_bound_us(180u, 600u) == 680u);
     assert(rk_jit_cost_bound_us(180u, UINT32_MAX) == UINT32_MAX);
+    /* Preemption outliers are capped and decay back toward normal span cost. */
+    uint32_t peak = 0u, ema = 80u;
+    rk_jit_cost_sample(&peak, &ema, 7500u, RK_JIT_COST_CAP_US);
+    assert(peak == RK_JIT_COST_CAP_US);
+    for (unsigned i = 0; i < 120u; ++i)
+        rk_jit_cost_sample(&peak, &ema, 80u, RK_JIT_COST_CAP_US);
+    assert(peak < 400u && ema < 120u);
     /* Incomplete source rows and support must not publish a stale slot. */
     uint8_t written[288] = {0};
     written[0] = written[1] = 1u;
@@ -323,6 +330,14 @@ int main(void) {
     assert(rk_jit_safe_opportunity_tiers(&clk, dl - 50u, top, bot, 220u, 150u, 70u, 0,
                                          RK_JIT_JITTER_BASE_US, &opp));
     assert(opp.edge_us == 1020000u && !opp.safe_now);
+    /* Early VSync wakeup (edge_us slightly ahead of now_us) remains a valid clock. */
+    struct rk_beam_clock ahead_clk = clk;
+    ahead_clk.edge_us = 1010000u;
+    assert(rk_jit_safe_opportunity_tiers(&ahead_clk, 1009750u, 800u, 820u, 220u, 150u, 70u, 0,
+                                         RK_JIT_JITTER_BASE_US, &opp));
+    assert(opp.safe_now == 1 && opp.edge_us == 1010000u);
+    assert(!rk_jit_safe_opportunity_tiers(&ahead_clk, 999000u, 800u, 820u, 220u, 150u, 70u, 0,
+                                          RK_JIT_JITTER_BASE_US, &opp));
 
     struct rk_jit_band fixed = { .bw20 = 1u };
     for (unsigned isolated = 0; isolated <= 1; ++isolated) {
@@ -389,6 +404,15 @@ int main(void) {
     assert(jit.rendered_gen[20u / RK_JIT_SPAN_ROWS_MIN] == 2u);
     assert(g_dst_y[90][400] > 0);
     assert(jit.output_rows == 18u && !v0_jit_take_output(&jit));
+    /* Slightly future tracked edge does not trigger spurious clock loss in v0_jit_update. */
+    jit.clock.edge_us = v0_now_us() + 250u;
+    b10.field = 3u; b10.row = 180u; b10.end = 184u; b10.ready_us = v0_now_us() - 100u;
+    rk_jit_band_write(&shared.jit, 180u / RK_JIT_SPAN_ROWS_MIN, &b10);
+    unsigned shown_ahead = shared.jit.shown_spans;
+    v0_jit_update(&jit, &shared.jit, &shared.beam, 240u);
+    assert(shared.jit.shown_spans == shown_ahead + 1u);
+    memset(&shared.jit.bands[180u / RK_JIT_SPAN_ROWS_MIN], 0, sizeof(shared.jit.bands[0]));
+    jit.output_rows = 18u;
     jit.output_rows += 60u * V0_PANEL_H;
     assert(v0_jit_take_output(&jit) == 60u && jit.output_rows == 18u);
     jit.output_rows += V0_PANEL_H - 18u;
@@ -620,8 +644,18 @@ def test_jit_canonical_publication():
 
 def test_jit_deadline_cost_is_not_ema_only():
     jit = (MOD / "video0_jit.h").read_text(encoding="utf-8")
+    view = (MOD / "analog_view.c").read_text(encoding="utf-8")
+    menu = (MOD / "view_menu.h").read_text(encoding="utf-8")
+    device = (ROOT / "device" / "rk_analogd.c").read_text(encoding="utf-8")
     assert "now, cubic_bound, bilin_bound," in jit
     assert "deadline_us - t0 < bound_us" in jit
     assert "if (rendered < 0)" in jit
     assert "if (t1 > deadline_us) jit->resume_after_us = t1;" in jit
+    assert "rk_jit_cost_sample(" in jit
+    assert "if (est_edge > now) est_edge = now;" in jit
     assert "fallback_whole" not in jit
+    assert "unsigned jit_height = (native_frame && native_frame->hdr.mode == MODE_ANALOG &&" in view
+    assert "if (!jit.front)" in view and "v0_vshift = rk_canvas_pq_vshift(" in view
+    assert "m.rf_bw != prev_m.rf_bw" in menu
+    assert "if (synced && (!l->hsync_locked || l->missed_hsync >= 2)) return;" in device
+    assert "l->hsync_locked && l->missed_hsync < 2 && ldi(&g_stream_synced)" in device

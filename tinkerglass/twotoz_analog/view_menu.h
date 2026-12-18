@@ -359,6 +359,7 @@ static void *vm_thread(void *arg)
                          sc.band != prev_sc.band || sc.ch != prev_sc.ch || sc.freq != prev_sc.freq ||
                          sc.locked != prev_sc.locked || sc.std != prev_sc.std || sc.dbm != prev_sc.dbm ||
                          m.std_setting != prev_m.std_setting || m.picture != prev_m.picture ||
+                         m.rf_bw != prev_m.rf_bw ||
                          m.aspect != prev_m.aspect || m.beam != prev_m.beam || m.beam_state != prev_m.beam_state ||
                          m.scan_all != prev_m.scan_all || memcmp(&d, &prev_d, sizeof d) != 0));
 

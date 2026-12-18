@@ -137,18 +137,22 @@ static void *v0_jit_clock_thread(void *arg)
                 jitter_ema = (jitter_ema * 7u + (uint32_t)aerr) / 8u;
                 bad_delta = 0u;
                 est_edge = rk_beam_clock_track(est_edge, period, now);
+                if (est_edge > now) est_edge = now;
             } else if (++bad_delta >= 4u) {
                 stable = 0u;
                 bad_delta = 0u;
                 est_edge = now;
             } else {
-                est_edge += period;
+                uint64_t step = (k > 0u && k < 100u) ? k : 1u;
+                est_edge += step * period;
+                if (est_edge > now) est_edge = now;
             }
         } else {
             uint64_t delta = now - previous;
             if (previous && delta + 400u >= period && delta <= period + 800u) {
                 stable++;
                 est_edge = rk_beam_clock_track(est_edge ? est_edge : previous, period, now);
+                if (est_edge > now) est_edge = now;
             } else {
                 stable = 0u;
                 est_edge = now;
@@ -323,21 +327,17 @@ static int v0_jit_render_band(struct v0_jit_state *jit, struct rk_jit_ring *ring
 
     uint64_t t1 = v0_now_us();
     uint32_t dur = (t1 > t0) ? (uint32_t)(t1 - t0) : 1u;
-    /* A scheduling interruption longer than the write window cannot be
-     * admitted as a permanent scaler cost: it would prevent all retries. */
-    if (t1 > deadline_us && dur > jit->clock.period_us / 2u)
-        dur = bound_us - RK_JIT_FLUSH_GUARD_DEF_US;
+    /* Cap scheduling-preemption outliers and gently decay session peaks so a
+     * single stall cannot permanently push bounds past the write window. */
     if (quality == RK_JIT_CAUSAL) {
-        if (dur > jit->causal_peak_us) jit->causal_peak_us = dur;
+        rk_jit_cost_sample(&jit->causal_peak_us, NULL, dur, RK_JIT_COST_CAP_US);
         jit->causal_spans++;
     } else if (quality == RK_JIT_BILINEAR) {
-        if (dur > jit->bilin_peak_us) jit->bilin_peak_us = dur;
-        jit->bilin_cost_us = (jit->bilin_cost_us * 7u + dur) / 8u;
+        rk_jit_cost_sample(&jit->bilin_peak_us, &jit->bilin_cost_us, dur, RK_JIT_COST_CAP_US);
         __atomic_store_n(&ring->bilinear_ema_us, jit->bilin_cost_us, __ATOMIC_RELAXED);
         __atomic_add_fetch(&ring->bilinear_spans, 1u, __ATOMIC_RELAXED);
     } else {
-        if (dur > jit->cubic_peak_us) jit->cubic_peak_us = dur;
-        jit->cubic_cost_us = (jit->cubic_cost_us * 7u + dur) / 8u;
+        rk_jit_cost_sample(&jit->cubic_peak_us, &jit->cubic_cost_us, dur, RK_JIT_COST_CAP_US);
         __atomic_store_n(&ring->scaler_ema_us, jit->cubic_cost_us, __ATOMIC_RELAXED);
     }
 
@@ -418,10 +418,13 @@ static void v0_jit_update(struct v0_jit_state *jit, struct rk_jit_ring *ring,
     }
 
     uint64_t now = v0_now_us();
+    int edge_fresh = jit->clock.edge_us &&
+                     (now >= jit->clock.edge_us
+                          ? (now - jit->clock.edge_us <= 4u * jit->clock.period_us)
+                          : (jit->clock.edge_us - now <= jit->clock.period_us));
     int clock_ok = rk_jit_clock_is_stock_100hz(&jit->clock) &&
                    jit->jitter_ema_us <= RK_JIT_JITTER_MAX_US &&
-                   jit->clock.edge_us && now >= jit->clock.edge_us &&
-                   now - jit->clock.edge_us <= 4u * jit->clock.period_us;
+                   edge_fresh;
     /* The selected renderer owns the front until a user switch or a
      * source reset. Do not write during clock loss or on a stale edge. */
     if (!clock_ok || jit->clock.edge_us <= jit->resume_after_us) {

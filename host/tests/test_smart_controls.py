@@ -61,6 +61,17 @@ int main(void)
     assert(!rk_smart_color_field_blank(2, 239, 3, 0, 240, 41));
     assert(!rk_smart_color_field_blank(2, 239, 3, 8, 240, 23));
 
+    /* Short mid-field / adjacent-field gaps (e.g. 20 MHz DMA overruns) preserve
+     * locked ACC amplitude across 1..40 lines, rejecting long or skipped-field gaps. */
+    assert(rk_smart_color_short_gap(2, 50, 2, 53, 240, 2));
+    assert(rk_smart_color_short_gap(2, 50, 2, 74, 240, 24));
+    assert(rk_smart_color_short_gap(2, 220, 3, 12, 240, 32));
+    assert(!rk_smart_color_short_gap(2, 50, 2, 53, 240, 0));
+    assert(!rk_smart_color_short_gap(2, 50, 2, 95, 240, 41));
+    assert(!rk_smart_color_short_gap(2, 50, 2, 50, 240, 3));
+    assert(!rk_smart_color_short_gap(2, 50, 4, 10, 240, 10));
+    assert(!rk_smart_color_short_gap(2, 50, 2, 240, 240, 3));
+
     struct rk_smart_color c;
     rk_smart_color_reset(&c);
     const float nominal = 0.016f;
@@ -121,5 +132,7 @@ def test_smart_controls_wired_to_pipeline():
     daemon = (ROOT / "device" / "rk_analogd.c").read_text()
     assert "rk_smart_color_update(&g_acc.regulation" in demod
     assert "rk_smart_color_strength(&g_acc.regulation)" in demod
+    assert "rk_smart_color_short_gap(" in demod
+    assert "if (g_st.render) rk_fs_line(d, fly_end);" in demod
     assert "rk_smartagc_window_update(&G" in daemon
     assert "if (++fg_absent < 32u) return;" in daemon

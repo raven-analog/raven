@@ -1016,7 +1016,7 @@ static uint64_t rk_dma_observe(struct rk_dma_cursor *cursor, uint32_t sample, ui
     return cursor->laps + sample;
 }
 
-static void rk_dma_wait(uint32_t *start)
+static int rk_dma_wait(uint32_t *start)
 {
     uint32_t now = rk_dwt_cycles();
     /* Poll through normal DMA burst cadence; yield only on a genuine >= 1 ms stall so
@@ -1026,7 +1026,9 @@ static void rk_dma_wait(uint32_t *start)
         VTASK_DELAY(1);
         *start = rk_dwt_cycles();
         g_prof_v2.wait_cycles += *start - now;
+        return 1;
     }
+    return 0;
 }
 
 
@@ -1282,7 +1284,10 @@ __attribute__((noinline)) static void run_iq_stream_blk(void *dev, uint32_t ant_
 #endif
     for (;;) {
 #if RK_STREAM_YIELD_MS
-        if (XTASK_GET_TICK() - yield_tick >= RK_STREAM_YIELD_MS) {
+        /* Prefer yielding when caught up to DMA (ready < want below) so a 1-tick
+         * yield on the 3 ms 20 MHz ring never starts with a high backlog; force a
+         * bounded yield after a 10 ms grace window so stock tasks never starve. */
+        if (XTASK_GET_TICK() - yield_tick >= RK_STREAM_YIELD_MS + 10u) {
             VTASK_DELAY(1);
             yield_tick = XTASK_GET_TICK();
         }
@@ -1302,7 +1307,11 @@ __attribute__((noinline)) static void run_iq_stream_blk(void *dev, uint32_t ant_
             if (blk_in_done == 0u) rk_stamp(st);
             if (wr < ring_base || wr >= ring_base + ring_len) {
                 g_prof.stalls++;
-                rk_dma_wait(&wait_start);
+                if (rk_dma_wait(&wait_start)) {
+#if RK_STREAM_YIELD_MS
+                    yield_tick = XTASK_GET_TICK();
+#endif
+                }
                 if ((uint32_t)(XTASK_GET_TICK() - dma_tick) > 500u) { RK_CP_COUNT(RK_CP_D_DMA_TIMEOUT); goto dma_failed; }
                 continue;
             }
@@ -1341,7 +1350,21 @@ __attribute__((noinline)) static void run_iq_stream_blk(void *dev, uint32_t ant_
             if (want > span_max) want = span_max;
             if (want > until_end) want = until_end;
             if (ready < want) {
-                rk_dma_wait(&wait_start);
+#if RK_STREAM_YIELD_MS
+                if (XTASK_GET_TICK() - yield_tick >= RK_STREAM_YIELD_MS) {
+                    uint32_t y0 = rk_dwt_cycles();
+                    VTASK_DELAY(1);
+                    wait_start = rk_dwt_cycles();
+                    g_prof_v2.wait_cycles += wait_start - y0;
+                    yield_tick = XTASK_GET_TICK();
+                    continue;
+                }
+#endif
+                if (rk_dma_wait(&wait_start)) {
+#if RK_STREAM_YIELD_MS
+                    yield_tick = XTASK_GET_TICK();
+#endif
+                }
                 if ((uint32_t)(XTASK_GET_TICK() - dma_tick) > 500u) { RK_CP_COUNT(RK_CP_D_DMA_TIMEOUT); goto dma_failed; }
                 continue;
             }

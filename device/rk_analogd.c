@@ -1005,6 +1005,10 @@ static void jit_offer_row(const struct rk_cvbs_line *l, unsigned slot_idx,
 {
     if (!g_shared_canvas || (height != 240u && height != 288u) || row >= height) return;
     if (!ld_acq(&g_shared_canvas->jit.enabled)) return;
+    /* While locked to a video signal, never overwrite clean panel bands with
+     * post-gap or flywheel-drifted lines that lack valid H-sync lock. */
+    const int synced = ldi(&g_stream_synced);
+    if (synced && (!l->hsync_locked || l->missed_hsync >= 2)) return;
     /* Canonical two-row bands avoid mixed-size overlapping metadata across fields. */
     const uint32_t span = RK_JIT_SPAN_ROWS_MIN;
     unsigned end = row + 1u;
@@ -1049,7 +1053,7 @@ static void scale_decoded_line(const struct rk_cvbs_line *l)
     /* A skipped pair normally leaves the old panel strip until the next field.
      * Repair before offering its lower neighbour so no reader sees partial UV. */
     if (g_bw_cur == RK_BW_CODE_20M && (row & 1u) && row >= 5u &&
-        l->hsync_locked && ldi(&g_stream_synced) &&
+        l->hsync_locked && l->missed_hsync < 2 && ldi(&g_stream_synced) &&
         rk_canvas_bridge_pair(direct_field_pixels((unsigned)g_field_work),
                               g_field_written, l->out_h, row - 3u)) {
         __atomic_add_fetch(&g_bridged_pairs, 1u, __ATOMIC_RELAXED);
