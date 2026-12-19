@@ -110,10 +110,12 @@ int main(void)
     assert(conf.low_latency == RK_LAT_JIT);
     rk_conf_parse(&conf, "low_latency=99\n");
     assert(conf.low_latency == RK_LAT_JIT);
-    assert(rk_latency_next(RK_LAT_JIT, 1) == RK_LAT_JIT);
+    assert(rk_latency_next(RK_LAT_JIT, 1) == RK_LAT_PHASELOCK);
     assert(rk_latency_next(RK_LAT_BEAM, 1) == RK_LAT_JIT);
     assert(rk_latency_next(RK_LAT_DOUBLE, 1) == RK_LAT_JIT);
-    assert(rk_latency_next(RK_LAT_JIT, -1) == RK_LAT_JIT);
+    assert(rk_latency_next(RK_LAT_JIT, -1) == RK_LAT_PHASELOCK);
+    assert(rk_latency_next(RK_LAT_PHASELOCK, 1) == RK_LAT_JIT);
+    assert(rk_latency_next(RK_LAT_PHASELOCK, -1) == RK_LAT_JIT);
     return 0;
 }
 ''', encoding="utf-8")

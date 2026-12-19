@@ -159,7 +159,15 @@ static struct {
     int (*timing_get)(void *, void *); int (*timing_set)(void *, void *);
 } V0H;
 static uint64_t v0_now_us(void) { return g_now_us; }
-static void v0_restore_panel_mode(void) {}
+static unsigned restores, writes_count;
+static uint32_t timing[64];
+static void v0_restore_panel_mode(void) { restores++; }
+static int set_timing(void *d, void *w) {
+    (void)d; writes_count++; memcpy(timing, w, sizeof timing); return 0;
+}
+static int get_timing(void *d, void *w) {
+    (void)d; memcpy(w, timing, sizeof timing); return 0;
+}
 static void v0_return_free_buf(v0_buf_t *b) { (void)b; }
 static void v0_retire_beam_front(v0_buf_t *b) { (void)b; }
 
@@ -189,7 +197,119 @@ static void push_stripe(struct rk_beam_ring *ring, uint32_t field, uint16_t row,
     rk_beam_submit(ring);
 }
 
+/* Closed loop with an accurate rate estimate, 50 us jitter and occasional
+ * 700 us scheduling stalls. Exercise both pull directions and both clocks. */
+static void simulate_safe(int period) {
+    for (int drift = -40; drift <= 40; drift += 40) {
+        for (int start = -5000; start <= 5000; start += 1000) {
+            struct rk_beam_pacer p;
+            rk_beam_pacer_init(&p);
+            rk_beam_pacer_set_pll(&p, 1);
+            double lead = RK_BEAM_AIM_LEAD_US + start;
+            for (int i = 1; i <= 9000; ++i) {
+                rk_beam_pacer_begin_field(&p);
+                p.cur_has_obs = 1;
+                p.cur_min_lead = (int)lead + i * 37 % 101 - 50 - (i % 31 == 0 ? 700 : 0);
+                int update = rk_safe_window(&p, period);
+                assert(update == (i >= 12 && i % 4 == 0));
+                if (update) {
+                    p.pll_fit_ppm = drift;
+                    p.pll_trim_ppm = rk_safe_predict(&p, period, p.pll_clock_ppm);
+                    assert(rk_beam_absd(p.pll_trim_ppm) <= 100.0);
+                }
+                double prev = p.pll_clock_ppm;
+                double clock = rk_beam_pacer_step_clock(&p);
+                assert(rk_beam_absd(clock - prev) <= 1.00001);
+                lead -= (clock - drift) * period * 1.e-6;
+                assert(!p.need_phase_sync && !p.fallback_whole);
+                assert(p.aim_lead_us == RK_BEAM_AIM_LEAD_US);
+                if (i > 8500) assert(p.phase_aligned && rk_beam_absd(lead - 1600) < 110);
+            }
+        }
+    }
+}
+
 int main(void) {
+    assert(__builtin_offsetof(struct rk_beam_ring, stripe) == 88);
+    V0.timing_ready = 1;
+    V0H.timing_set = set_timing;
+    V0H.timing_get = get_timing;
+    for (unsigned h = 240; h <= 288; h += 48) {
+        struct v0_beam_state safe = { .clock_fd = 10, .mode = 2 };
+        struct rk_beam_ring sr = {0};
+        unsigned period = h == 240 ? 16683 : 20000;
+        simulate_safe(period);
+        uint32_t wait = rk_safe_start_wait(100u, UINT32_MAX - 899u, period * 1000u,
+                                           h, 1200u, 350u);
+        assert(wait < period);
+        assert((wait + 1000u + 350u + 16u * period / 1200u) % period == 1600u);
+        assert(!rk_safe_start_wait(100000u, 1u, period * 1000u, h, 1200u, 0u));
+        assert(!rk_safe_start_wait(1000u, 999u, period * 1000u, 528u - h, 1200u, 0u));
+        writes_count = restores = 0;
+        rk_beam_pacer_init(&safe.pacer);
+        rk_beam_pacer_set_pll(&safe.pacer, 1);
+        assert(v0_beam_fixed_start(&safe, h));
+        assert(safe.set_h * (uint64_t)safe.set_v * 1000 / RK_BEAM_PIXEL_KHZ >= period - 1);
+        assert(safe.set_h * (uint64_t)safe.set_v * 1000 / RK_BEAM_PIXEL_KHZ <= period + 1);
+        safe.clock.period_us = period;
+        for (int sign = -1; sign <= 1; sign += 2) {
+            safe.pacer.last_third_lead = RK_BEAM_AIM_LEAD_US + sign * 5500;
+            safe.pacer.need_phase_sync = 1;
+            v0_beam_handle_window_decision(&safe, &sr, h);
+            assert(!safe.pacer.need_phase_sync && !safe.pacer.phase_aligned);
+            assert(sign * safe.pacer.pll_trim_ppm == RK_BEAM_PLL_MOST_PPM);
+        }
+        safe.pll_trim_req = 100.0;
+        safe.hold_ppm = -15.0;
+        safe.phase_sample_us = 1000000u;
+        assert(v0_beam_trim_target(&safe, 1600000u) == 100.0);
+        assert(v0_beam_trim_target(&safe, 2300000u) == -15.0);
+        struct v0_standard_watch watch = {0};
+        unsigned other = 528 - h;
+        uint32_t ns = other == 288 ? 20000000u : 16683333u;
+        for (unsigned i = 1; i < 40; ++i) {
+            assert(v0_confirm_standard(&watch, h, other, ns, 1, i * 20000u) == h);
+            assert(v0_confirm_standard(&watch, h, other, 0, i, i * 20000u) == h);
+        }
+        for (unsigned i = 1; i <= 16; ++i)
+            assert(v0_confirm_standard(&watch, h, other, ns, i + 50, 900000u + i * 20000u)
+                   == (i == 16 ? other : h));
+        unsigned heights[] = {h, 0, 528 - h, h};
+        for (unsigned i = 0; i < 4; ++i) {
+            g_msg_r = g_msg_w = 0;
+            g_now_us = 10000000u * (i + 1);
+            push_clock_msg(g_now_us - 10, period);
+            sr.field_ns = heights[i] ? period * 1000 : 0;
+            sr.reset++;
+            v0_beam_update(&safe, &sr, heights[i]);
+            assert(!safe.pending_op && !safe.cooldown_until);
+            assert(safe.tracing == (heights[i] == h));
+        }
+        v0_beam_disarm(&safe, &sr, 1, 1);
+        assert(writes_count == 1 && !restores && !sr.panel_syncs);
+    }
+    struct rk_beam_pacer route;
+    rk_beam_pacer_init(&route);
+    route.pll_fit_ppm = 40;
+    route.last_third_lead = 8600;
+    assert(rk_safe_predict(&route, 16683, 0) == -100.0);
+    route.phase_aligned = 1;
+    route.last_third_lead = 1600;
+    assert(rk_safe_predict(&route, 16683, 40) == 40.0);
+    assert(v0_scaler_margin(240, 1178, 16683333) == 197);
+    assert(v0_scaler_margin(288, 1171, 20000000) == 205);
+
+    struct rk_beam_ring measured = {.field_ns = 16682666u, .first_ready_us = 990000u};
+    struct v0_beam_state startup = {.startup_ring = &measured};
+    g_now_us = 1000000u;
+    writes_count = 0;
+    assert(v0_beam_fixed_start(&startup, 240));
+    assert(startup.set_h == 3362 && startup.set_v == 1179 && writes_count == 1);
+    g_now_us += 100000;
+    assert(v0_beam_fixed_start(&startup, 240));
+    assert(startup.set_h == 3365 && startup.set_v == 1178 && writes_count == 2);
+    V0.timing_ready = 0;
+    g_now_us = 0;
     /* 1. Large +10ms PLL-locked offset triggers resync within 2 windows (~1.2s) instead of 80s slew,
      *    while +3.5ms stays blink-free on PLL slew. */
     struct rk_beam_pacer p;
@@ -231,7 +351,7 @@ int main(void) {
     struct rk_beam_ring ring = {0};
     ring.slot_gen[0] = 1u;
     struct v0_beam_state beam = {0};
-    v0_beam_start_mode(&beam, 0, 2);
+    v0_beam_start_mode(&beam, 0, 2, NULL);
     beam.clock_fd = 10;
     beam.frames = slots;
     beam.front = &front;
@@ -276,7 +396,7 @@ int main(void) {
     struct rk_beam_ring hring = {0};
     hring.slot_gen[0] = 1u;
     struct v0_beam_state hbeam = {0};
-    v0_beam_start_mode(&hbeam, 0, 2);
+    v0_beam_start_mode(&hbeam, 0, 2, NULL);
     hbeam.clock_fd = 10;
     hbeam.frames = slots;
     hbeam.pacer.phase_aligned = 1u;
@@ -315,6 +435,37 @@ int main(void) {
     assert(hring.shown == 2u);
     assert(g_stage_pushes == 1u); /* Field 2 went directly to beam front, not stage! */
 
+    /* A real late stripe drops ownership, preserves the fit/window, and
+     * qualifies the renderer again after two complete staged fields. */
+    hbeam.fixed_height = 240;
+    hring.field_ns = 16683333;
+    hbeam.pacer.pll_locked = 1;
+    hbeam.pacer.pll_fit_ppm = 17;
+    hbeam.pacer.window_count = 6;
+    unsigned before = g_scale_calls;
+    g_msg_r = g_msg_w = 0;
+    push_clock_msg(race_edge, T);
+    for (unsigned r = 0; r <= 8; r += 8) {
+        g_now_us = r ? race_edge + T + 400u : race_edge + T - 1800u;
+        push_stripe(&hring, 3, r, r + 8, 240, 1, 1);
+        v0_beam_update(&hbeam, &hring, 240);
+    }
+    assert(!hbeam.front && g_scale_calls == before + 1);
+    assert(hbeam.pacer.phase_aligned && hbeam.pacer.window_count == 6);
+    assert(hbeam.pacer.pll_fit_ppm == 17 && hbeam.recovery_fields == 2);
+    for (unsigned f = 4; f <= 5; ++f) {
+        race_edge += T;
+        g_msg_r = g_msg_w = 0;
+        push_clock_msg(race_edge, T);
+        for (unsigned r = 0; r < 240; r += 8) {
+            g_now_us = race_edge + T - 1800u + r * 63556u / 1000u;
+            push_stripe(&hring, f, r, r + 8, 240, 1, 1);
+            v0_beam_update(&hbeam, &hring, 240);
+        }
+        assert(hbeam.seed == (f == 5));
+    }
+    assert(hbeam.pacer.window_count == 8 && !hring.panel_syncs);
+    hbeam.fixed_height = 0;
     /* Stalled Arming (>250ms from arming_started_us, even with fresh stage pushes advancing
      * arming_push_us) must still trigger the watchdog and release back to Whole-field cleanly. */
     hbeam.front = &front;

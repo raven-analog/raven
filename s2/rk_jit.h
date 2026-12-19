@@ -2,7 +2,7 @@
  *
  * Experimental frameless Just-In-Time (JIT) scanout scheduler on stock ~100 Hz panel timing.
  *
- * Completely independent of synchronized Beam Racing and media0_pll genlock:
+ * Completely independent of PhaseLock and media0_pll genlock:
  * - Never changes panel timing, trims pixel clock, or restarts OLED output.
  * - Uses bounded per-band latest-generation metadata (no strict FIFO dependency).
  * - Schedules per-span writes only into verified safe scanout windows ahead of

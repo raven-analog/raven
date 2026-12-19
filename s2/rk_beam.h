@@ -80,6 +80,7 @@ struct rk_beam_ring {
     int32_t  lead_us;
     uint32_t field_ns, warm_ppm_x100;
     int32_t  skew_ppm_x100;
+    uint32_t first_ready_us; /* low MONOTONIC bits, occupies former AArch64 padding */
     struct rk_beam_stripe stripe[RK_BEAM_SLOTS];
 };
 
@@ -500,6 +501,7 @@ struct rk_beam_pacer {
     uint8_t  fallback_whole;      /* 1 only after RK_BEAM_MAX_PANEL_SYNCS + 3 bad windows */
     uint8_t  init_window;         /* 0 = RK_BEAM_WINDOW_FIELDS; >0 = FastLock startup window */
     /* Optional media0_pll fractional clock-tracking state */
+    int      acquisition_dir; /* signed pull, zero near the target */
     int      pll_locked;
     double   pll_fit_ppm;         /* base static rate residual for current (h, v) vs camera */
     double   pll_trim_ppm;        /* target clock speed offset (+ = faster panel) */
@@ -572,6 +574,7 @@ static inline void rk_beam_pacer_reset_signal(struct rk_beam_pacer *p)
     p->window_lates = 0u;
     p->clean_windows = 0u;
     p->syncs_used = 0u;
+    p->acquisition_dir = 0;
     p->phase_aligned = 0u;
     p->need_phase_sync = 0u;
     p->fallback_whole = 0u;
@@ -617,6 +620,109 @@ static inline void rk_beam_pacer_note_late_field(struct rk_beam_pacer *p, int32_
         p->cur_min_lead = late_lead_us;
         p->cur_has_obs = 1;
     }
+}
+
+/* PhaseLock only: unwrap the last twelve field minima around the newest
+ * sample and reject two slow outliers. Advance the window by four fields. */
+static inline int rk_safe_window(struct rk_beam_pacer *p, int32_t period)
+{
+    if (!p->cur_has_obs || period <= 0) return 0;
+    int32_t last = p->cur_min_lead;
+    p->window_leads[p->window_count++] = last;
+    p->window_lates += !!p->cur_late;
+    rk_beam_pacer_begin_field(p);
+    if (p->window_count < 12u) return 0;
+    int32_t sorted[12];
+    for (unsigned i = 0; i < 12u; ++i) {
+        int32_t x = p->window_leads[i];
+        if (x - last > period / 2) x -= period;
+        if (x - last < -period / 2) x += period;
+        unsigned j = i;
+        while (j && sorted[j - 1] > x) {
+            sorted[j] = sorted[j - 1];
+            --j;
+        }
+        sorted[j] = x;
+    }
+    for (unsigned i = 0; i < 8u; ++i) p->window_leads[i] = p->window_leads[i + 4];
+    p->window_count = 8;
+    p->last_third_lead = sorted[2];
+    p->last_mid_lead = sorted[6];
+    if (p->window_lates) {
+        rk_beam_pacer_set_aim(p, p->aim_lead_us + RK_BEAM_ADAPT_UP_STEP);
+        p->clean_windows = 0;
+    } else if (++p->clean_windows >= 45u) {
+        int32_t aim = p->aim_lead_us - RK_BEAM_ADAPT_DOWN_STEP;
+        rk_beam_pacer_set_aim(p, aim < RK_BEAM_AIM_LEAD_US ? RK_BEAM_AIM_LEAD_US : aim);
+        p->clean_windows = 0;
+    }
+    p->window_lates = 0;
+    int32_t lo = p->phase_aligned ? RK_BEAM_ACTIVE_LEAD_US : RK_BEAM_INIT_OK_MIN_US;
+    int32_t hi = p->phase_aligned ? RK_BEAM_PLL_RESYNC_MAX_US : RK_BEAM_INIT_OK_MAX_US;
+    p->phase_aligned = sorted[2] >= lo && sorted[2] <= hi;
+    return 1;
+}
+
+/* Signed stopping distance in us. Relative speed is ppm (= us/s).
+ * Include age of the 12-field estimator and half the four-field update step. */
+static inline double rk_safe_predict(struct rk_beam_pacer *p, int32_t period, double actual)
+{
+    double e = (double)p->last_third_lead - p->aim_lead_us;
+    if (e > period * 0.5) e -= period;
+    if (e < -period * 0.5) e += period;
+    /* At half a period both directions are equivalent. Keep an existing
+     * pull through modest timestamp jitter instead of reversing every update. */
+    if (rk_beam_absd(e) > period * 0.5 - 200.0) {
+        if (p->pll_trim_ppm > 0 && e < 0) e += period;
+        else if (p->pll_trim_ppm < 0 && e > 0) e -= period;
+    }
+    /* The shortest arc can be slower when camera tracking uses much of
+     * the available trim. Only take the long arc during whole-field
+     * acquisition, and only if both eligibility and settling improve. */
+    double forward = e < 0 ? e + period : e;
+    double reverse = period - forward;
+    double faster = RK_BEAM_PLL_MOST_PPM - p->pll_fit_ppm;
+    double slower = RK_BEAM_PLL_MOST_PPM + p->pll_fit_ppm;
+    if (p->phase_aligned || forward <= 900 || reverse <= 900) {
+        p->acquisition_dir = 0;
+    } else {
+        double ahead = forward - (RK_BEAM_INIT_OK_MAX_US - p->aim_lead_us);
+        double back = reverse - (p->aim_lead_us - RK_BEAM_INIT_OK_MIN_US);
+        /* Cross products also cover zero headroom. Allow a second
+         * for slew and estimation uncertainty before changing route. */
+        double slack = faster * slower;
+        if (!p->acquisition_dir) p->acquisition_dir = e > 0 ? 1 : -1;
+        if (ahead * slower + slack < back * faster &&
+            (forward - 200) * slower + slack < (reverse - 200) * faster)
+            p->acquisition_dir = 1;
+        if (back * faster + slack < ahead * slower &&
+            (reverse - 200) * faster + slack < (forward - 200) * slower)
+            p->acquisition_dir = -1;
+        if (p->acquisition_dir > 0 && faster > 0) e = forward;
+        if (p->acquisition_dir < 0 && slower > 0) e = -reverse;
+    }
+    double v = actual - p->pll_fit_ppm;
+    double stop = v * (period * 1.0e-6) * (rk_beam_absd(v) / (2.0 * RK_BEAM_PLL_STEP_PPM) + 7.5);
+    double residual = e - stop;
+    double pull = rk_beam_absd(residual) <= 75.0 ? 0.0 :
+                  2.0 * (residual + (residual < 0 ? 75.0 : -75.0));
+    double cmd = p->pll_fit_ppm + pull;
+    return cmd > RK_BEAM_PLL_MOST_PPM ? RK_BEAM_PLL_MOST_PPM :
+           cmd < -RK_BEAM_PLL_MOST_PPM ? -RK_BEAM_PLL_MOST_PPM : cmd;
+}
+
+/* One-shot scheduling only. Unsigned subtraction tolerates timestamp wrap. */
+static inline uint32_t rk_safe_start_wait(uint32_t now, uint32_t ready, uint32_t ns,
+                                          unsigned height, uint32_t rows, uint32_t delay)
+{
+    uint32_t period = (ns + 500u) / 1000u;
+    if (!rows || !ready || (height != 240u && height != 288u) ||
+        (height == 240u ? (period < 16590u || period > 16780u)
+                        : (period < 19900u || period > 20100u))) return 0;
+    uint32_t age = now - ready;
+    if (age > 2u * period) return 0;
+    uint32_t blank = RK_BEAM_BLANK_ROWS * period / rows;
+    return (3u * period + RK_BEAM_AIM_LEAD_US - blank - age - delay % period) % period;
 }
 
 /* Commit a field observation into the pacing window (FastLock init_window during acquisition,

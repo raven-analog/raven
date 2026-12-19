@@ -2,7 +2,7 @@
  *
  * Experimental frameless Just-In-Time (JIT) scanout renderer on stock ~100 Hz timing.
  *
- * Strictly separate from synchronized Beam Racing and media0_pll genlock:
+ * Strictly separate from PhaseLock and media0_pll genlock:
  * - Observes stock VSync edges read-only (never calls timing_set, output_ctrl(0), or pll_trim).
  * - Requires G3 (build 38460) stock ~100 Hz timing. Excessive jitter pauses writes
  *   without surrendering the front. N3 uses Double Buffer.

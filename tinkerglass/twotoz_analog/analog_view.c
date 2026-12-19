@@ -968,11 +968,11 @@ static void stop_beam_mode(struct v0_beam_state *beam)
     v0_beam_stop(beam, shared_canvas ? &shared_canvas->beam : NULL);
 }
 
-static void start_beam_mode(struct v0_beam_state *beam, int allow_panel_sync, int mode)
+static void start_beam_mode(struct v0_beam_state *beam, unsigned fixed_height, int mode)
 {
     stop_beam_mode(beam);
     if (mode <= 0 || mode >= 3 || !V0.active || !shared_canvas) return;
-    v0_beam_start_mode(beam, allow_panel_sync, mode);
+    v0_beam_start_mode(beam, fixed_height, mode, &shared_canvas->beam);
     beam->frames = shared_canvas->frames;
     if (canvas_event >= 0 && v0_beam_worker_start(beam, canvas_event,
                                                   &shared_canvas->beam, &shared_canvas->front) == 0)
@@ -996,12 +996,16 @@ static int run_video0_loop(struct menu_start *start, int lock_fd)
 
     stock_ui_stop();      /* N3: own VIDEO0 (no-op when the mod runs us inside dji_glasses) */
 
-    struct v0_beam_state beam = {.clock_fd = -1, .cmd_fd = -1, .pipe_wr = -1};
+    struct v0_beam_state beam = {.wake_out_fd = -1, .wake_in_fd = -1, .clock_fd = -1, .cmd_fd = -1, .pipe_wr = -1};
     struct v0_jit_state jit = {.clock_fd = -1, .pipe_wr = -1, .wake_in_fd = -1, .wake_out_fd = -1};
     unsigned beam_height = 0u;
     uint32_t beam_shown = 0u;
     struct v0_aspect aspect = {0};
-    const int use_beam = rk_latency_normalize(RK_LAT_JIT);
+    rk_conf_t session;
+    (void)rk_conf_load(&session);
+    unsigned fixed_height = session.low_latency == RK_LAT_PHASELOCK ? (session.std == 2 ? 288u : 240u) : 0u;
+    int use_beam = fixed_height ? RK_LAT_BEAM : session.low_latency;
+    struct v0_standard_watch standard = {0};
     v0_double_buffer = 0;
     int threads_fd = open(RK_ANALOG_IPC "/scale_threads", O_RDONLY | O_CLOEXEC);
     char threads_setting = '2';
@@ -1009,7 +1013,6 @@ static int run_video0_loop(struct menu_start *start, int lock_fd)
         v0_scale_one_thread = read(threads_fd, &threads_setting, 1) == 1 && threads_setting == '1';
         close(threads_fd);
     }
-    const int allow_panel_sync = 0; /* legacy paths are unreachable */
 
     if (v0_load_hal() < 0) {
         stock_ui_restore();
@@ -1036,7 +1039,8 @@ static int run_video0_loop(struct menu_start *start, int lock_fd)
         }
 #endif
         vm_init(&vm, logo);
-        vm.m.beam = use_beam;
+        vm.m.display_mode = session.low_latency;
+        vm.m.phaselock_hz = fixed_height == 288u ? 50 : fixed_height ? 60 : 0;
         vm_lease_ready(&vm);   /* the lease, once taken, claims the 5D press */
     }
 #endif
@@ -1051,7 +1055,7 @@ static int run_video0_loop(struct menu_start *start, int lock_fd)
     unsigned key_mask = 3u;
     while (1) {
         uint64_t loop_us = v0_now_us();
-        /* Periodic housekeeping remains bounded (100 ms) even when continuous beam racing keeps beam.target active. */
+        /* Periodic housekeeping remains bounded (100 ms) even when continuous PhaseLock keeps beam.target active. */
         int housekeep_due = !last_housekeep_us || (loop_us - last_housekeep_us >= 100000u);
         if (housekeep_due) {
             last_housekeep_us = loop_us;
@@ -1084,20 +1088,20 @@ static int run_video0_loop(struct menu_start *start, int lock_fd)
                     uint64_t snapshot_us = v0_now_us();
                     int active_now = v0_jit_recent(&jit, snapshot_us);
                     int state = active_now ? RAVEN_ACTIVE : RAVEN_SYNCING;
-                    if (vm.m.beam_state != state) { vm.m.beam_state = state; vm.dirty = 1; }
+                    if (vm.m.display_state != state) { vm.m.display_state = state; vm.dirty = 1; }
                     if (shared_canvas) {
                         v0_jit_publish_age_stats(&jit, &shared_canvas->jit, snapshot_us);
                         uint32_t p50 = __atomic_load_n(&shared_canvas->jit.age_p50_us, __ATOMIC_RELAXED);
                         uint32_t p99 = __atomic_load_n(&shared_canvas->jit.age_p99_us, __ATOMIC_RELAXED);
                         uint32_t bilin = __atomic_load_n(&shared_canvas->jit.bilinear_spans, __ATOMIC_RELAXED);
                         if (state == RAVEN_ACTIVE)
-                            snprintf(vm.diag.beam_info, sizeof vm.diag.beam_info,
-                                     "jit %.1f/%.1fms b%u c%u", (double)p50 * 1e-3,
+                            snprintf(vm.diag.display_info, sizeof vm.diag.display_info,
+                                     "JIT %.1f/%.1fms b%u c%u", (double)p50 * 1e-3,
                                      (double)p99 * 1e-3, bilin, jit.causal_spans);
                         else
-                            snprintf(vm.diag.beam_info, sizeof vm.diag.beam_info,
-                                     "jit wait p:%u", jit.clock.period_us);
-                        vm.diag.beam_ok = jit.g3_qualified && jit.clock_fd >= 0;
+                            snprintf(vm.diag.display_info, sizeof vm.diag.display_info,
+                                     "JIT wait p:%u", jit.clock.period_us);
+                        vm.diag.display_ok = jit.g3_qualified && jit.clock_fd >= 0;
                     }
                     if (jit.state_mu_init) pthread_mutex_unlock(&jit.state_mu);
                 }
@@ -1115,10 +1119,10 @@ static int run_video0_loop(struct menu_start *start, int lock_fd)
                 int state = aspect.crop ? RAVEN_CROPPED :
                     is_fallback ? RAVEN_FALLBACK :
                     active_now ? RAVEN_ACTIVE : RAVEN_SYNCING;
-                if (vm.m.beam_state != state) { vm.m.beam_state = state; vm.dirty = 1; }
+                if (vm.m.display_state != state) { vm.m.display_state = state; vm.dirty = 1; }
                 if (!use_beam) {
-                    snprintf(vm.diag.beam_info, sizeof vm.diag.beam_info, "standard");
-                    vm.diag.beam_ok = 1;
+                    snprintf(vm.diag.display_info, sizeof vm.diag.display_info, "standard");
+                    vm.diag.display_ok = 1;
                 } else if (state == RAVEN_FALLBACK) {
                     int gen_fb = (use_beam == 2 && beam.pacer.fallback_whole && beam.genlock_pushed_us &&
                                   loop_us - beam.genlock_pushed_us < 500000u);
@@ -1131,20 +1135,20 @@ static int run_video0_loop(struct menu_start *start, int lock_fd)
                         : gen_fb ? "genlock"
                         : (beam.fail_reason == 5 || beam.pacer.fallback_whole) ? "syncs"
                         : "err";
-                    snprintf(vm.diag.beam_info, sizeof vm.diag.beam_info, "fb:%s p%d s%u m%+d",
+                    snprintf(vm.diag.display_info, sizeof vm.diag.display_info, "fb:%s p%d s%u m%+d",
                              why, beam.pacer.pll_locked, beam.pacer.syncs_used, beam.last_missed_us);
-                    vm.diag.beam_ok = 0;
+                    vm.diag.display_ok = 0;
                 } else if (state == RAVEN_ACTIVE) {
-                    snprintf(vm.diag.beam_info, sizeof vm.diag.beam_info,
+                    snprintf(vm.diag.display_info, sizeof vm.diag.display_info,
                              (use_beam == 1) ? "gen +%.1fms %+.0fppm p%d" : "act +%.1fms %+.0fppm p%d",
                              (double)beam.pacer.last_third_lead * 1e-3, beam.pll_clock_ppm,
                              beam.pacer.pll_locked);
-                    vm.diag.beam_ok = 1;
+                    vm.diag.display_ok = 1;
                 } else {
-                    snprintf(vm.diag.beam_info, sizeof vm.diag.beam_info,
+                    snprintf(vm.diag.display_info, sizeof vm.diag.display_info,
                              (use_beam == 1) ? "gen sync p%d %ux%u" : "sync p%d %ux%u tr%d",
                              beam.pacer.pll_locked, beam.set_h, beam.set_v, beam.clock_thread_up);
-                    vm.diag.beam_ok = 1;
+                    vm.diag.display_ok = 1;
                 }
                 if (beam.state_mu_init) pthread_mutex_unlock(&beam.state_mu);
             }
@@ -1185,6 +1189,38 @@ static int run_video0_loop(struct menu_start *start, int lock_fd)
             update_osd(1);
             #endif
         }
+        /* Settle menu edits before switching workers. Never restart on loss of lock. */
+        unsigned requested = fixed_height;
+#ifndef RK_NO_RAVEN_MENU
+        if (vm.ready && !vm.open && session.low_latency != vm.m.display_mode) {
+            session.low_latency = rk_latency_normalize(vm.m.display_mode);
+            requested = session.low_latency == RK_LAT_PHASELOCK ?
+                (vm.conf.std == 2 || (!vm.conf.std && native_frame && native_frame->hdr.h == 288u)
+                    ? 288u : 240u) : 0u;
+        }
+#endif
+        if (fixed_height && requested && shared_canvas && V0.active && status > 0) {
+            unsigned h = native_frame && native_frame->hdr.mode == MODE_ANALOG ? native_frame->hdr.h : 0u;
+            requested = v0_confirm_standard(&standard, fixed_height, h,
+                __atomic_load_n(&shared_canvas->beam.field_ns, __ATOMIC_ACQUIRE),
+                canvas_sequence(), loop_us);
+        }
+        if (requested != fixed_height) {
+            if (fixed_height) stop_beam_mode(&beam);
+            else stop_jit_mode(&jit);
+            fixed_height = requested;
+#ifndef RK_NO_RAVEN_MENU
+            vm.m.phaselock_hz = fixed_height == 288u ? 50 : fixed_height ? 60 : 0;
+            vm.dirty = 1;
+#endif
+            standard = (struct v0_standard_watch){0};
+            beam_height = 0;
+            use_beam = fixed_height ? RK_LAT_BEAM : RK_LAT_JIT;
+            if (V0.active && shared_canvas) {
+                if (fixed_height) start_beam_mode(&beam, fixed_height, use_beam);
+                else start_jit_mode(&jit);
+            }
+        }
         if (native_frame) {
             unsigned mode = 2;
 #ifndef RK_NO_RAVEN_MENU
@@ -1194,10 +1230,16 @@ static int run_video0_loop(struct menu_start *start, int lock_fd)
                 ? native_frame->hdr.h : 0;
             unsigned was_cropped = aspect.crop;
             /* Automatic zoom needs a whole-field read. Keep the uncropped
-             * 4:3 view in JIT Auto so letterbox detection cannot switch paths. */
-            if (use_beam == RK_LAT_JIT && !mode) mode = 1;
+             * 4:3 view in JIT and PhaseLock Auto so letterbox detection cannot switch paths. */
+            if (use_beam && !mode) mode = 1;
             v0_aspect_update(&aspect, mode, native_frame->hdr.freq_mhz, h, native_frame->pixels.y);
-            if (use_beam == RK_LAT_JIT && jit.state_mu_init && jit.worker_up) {
+            if (fixed_height && beam.state_mu_init) {
+                pthread_mutex_lock(&beam.state_mu);
+                v0_width = aspect.width;
+                v0_pq_level = rk_canvas_pq_level(native_frame->hdr.reserved[RK_CANVAS_PQ]);
+                if (!beam.front) v0_vshift = rk_canvas_pq_vshift(native_frame->hdr.reserved[RK_CANVAS_PQ]);
+                pthread_mutex_unlock(&beam.state_mu);
+            } else if (use_beam == RK_LAT_JIT && jit.state_mu_init && jit.worker_up) {
                 pthread_mutex_lock(&jit.state_mu);
                 v0_width = aspect.width;
                 v0_pq_level = rk_canvas_pq_level(native_frame->hdr.reserved[RK_CANVAS_PQ]);
@@ -1210,13 +1252,13 @@ static int run_video0_loop(struct menu_start *start, int lock_fd)
                 v0_vshift = rk_canvas_pq_vshift(native_frame->hdr.reserved[RK_CANVAS_PQ]);
             }
             /* Beam deadlines refer to uncropped panel rows. Zoom needs full fields. */
-            if (use_beam && shared_canvas && V0.active && !!was_cropped != !!aspect.crop) {
+            if (!fixed_height && use_beam && shared_canvas && V0.active && !!was_cropped != !!aspect.crop) {
                 if (aspect.crop) {
                     if (use_beam == 3) stop_jit_mode(&jit);
                     else stop_beam_mode(&beam);
                 } else {
                     if (use_beam == 3) start_jit_mode(&jit);
-                    else start_beam_mode(&beam, allow_panel_sync, use_beam);
+                    else start_beam_mode(&beam, fixed_height, use_beam);
                 }
             }
         }
@@ -1252,9 +1294,9 @@ static int run_video0_loop(struct menu_start *start, int lock_fd)
                     if (!stop_peek()) snprintf(failure, sizeof failure, "%s", v0_error);
                     break;
                 }
-                if (use_beam && shared_canvas && !aspect.crop) {
+                if (use_beam && shared_canvas && (!aspect.crop || fixed_height)) {
                     if (use_beam == 3) start_jit_mode(&jit);
-                    else start_beam_mode(&beam, allow_panel_sync, use_beam);
+                    else start_beam_mode(&beam, fixed_height, use_beam);
                 }
             }
             struct timespec now = {0};
