@@ -889,8 +889,11 @@ static void v0_beam_update(struct v0_beam_state *beam, struct rk_beam_ring *ring
     if (beam->pending_op) {
         uint64_t tmo = beam->clock_thread_up ? 4000000u : 1500000u;
         if (now - beam->last_cmd_us > tmo) {
-            beam->fail_reason = 2;
+            /* Stop the clock thread before restoring an unacknowledged panel command.
+             * Fixed-rate PhaseLock keeps its timing until JIT entry or VIDEO0 close. */
+            const int restore = !beam->fixed_height;
             v0_beam_stop(beam, ring);
+            if (restore) v0_restore_panel_mode();
             beam->failed = 1;
             beam->fail_reason = 2;
             return;
