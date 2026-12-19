@@ -80,13 +80,15 @@ int main(void) {
     assert(dir && *dir);
     char conf_path[512];
     rk_data_dir_path(conf_path, sizeof conf_path, "analog.conf");
+    rk_conf_parse(&c, NULL); assert(c.rf_bw == 1);
+    rk_conf_parse(&c, "rf_bw=auto\n"); assert(c.rf_bw == 1);
     int modes[4] = { 2, 3, 1, 0 };
     for (int i = 0; i < 4; i++) {
         remove(conf_path); /* Windows rename() does not overwrite existing files */
         rk_conf_parse(&c, "");
         c.topbar = modes[i];
         c.low_latency = RK_LAT_JIT;
-        c.rf_bw = i % 3;
+        c.rf_bw = i % 2;
         assert(rk_conf_save(&c) == 0);
         rk_conf_t loaded;
         assert(rk_conf_load(&loaded) == 0);

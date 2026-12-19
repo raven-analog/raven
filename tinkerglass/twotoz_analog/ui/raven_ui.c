@@ -359,7 +359,7 @@ void raven_draw_receiver(tg_ui *ui, const raven_model *m, int sel)
         m->picture == 1 ? "Sharp" : m->picture == 2 ? "Rescue" : "Auto",
         ROW_CHOICE, sel == RAVEN_RX_PICTURE, RV_TEXT); y += ROW_H;
     row(ui, MENU_X, y, MENU_W, ROW_H, "RF Bandwidth",
-        m->rf_bw == 1 ? "20 MHz" : m->rf_bw == 2 ? "Auto Rescue" : "10 MHz Rescue",
+        m->rf_bw ? "20 MHz" : "10 MHz",
         ROW_CHOICE, sel == RAVEN_RX_RF_BW, RV_TEXT); y += ROW_H;
     const char *lat_val = m->beam == 0 ? "Standard" :
         m->beam_state == RAVEN_ACTIVE ? "JIT 100Hz · Active" : "JIT 100Hz · Wait";
