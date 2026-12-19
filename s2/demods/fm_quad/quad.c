@@ -146,9 +146,18 @@ static uint32_t quad_weights_probes(struct quad_state *state, uint32_t probes[QU
     for (unsigned k = 0; k < POINTS; ++k) {
         for (unsigned a = 0; a < 4; ++a) {
             uint32_t word = probes[k][a];
-            int32_t i = (int32_t)((uint32_t)i_part(word) << gain_shift) >> 21;
-            int32_t q = (int32_t)((uint32_t)q_part(word) << gain_shift) >> 21;
-            uint32_t reduced = pack(i, q);
+            /* peak_input is at most 0x7fff, so gain_shift >= 16.
+             * The left shift discards Q before I is sign-extended. */
+            uint32_t is = word << gain_shift;
+            uint32_t qs = (word >> 16) << gain_shift;
+#if defined(__ARM_FEATURE_DSP)
+            uint32_t reduced;
+            /* Q bits 31:21 land at 26:16 with sign extension above. */
+            __asm__("pkhtb %0, %1, %2, asr #21"
+                    : "=r"(reduced) : "r"((int32_t)qs >> 5), "r"(is));
+#else
+            uint32_t reduced = pack((int32_t)is >> 21, (int32_t)qs >> 21);
+#endif
             probes[k][a] = reduced;
             uint32_t envelope = (uint32_t)dot(reduced, reduced) >> 9;
             power[a] += envelope;
