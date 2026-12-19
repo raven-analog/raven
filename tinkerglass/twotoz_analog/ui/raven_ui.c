@@ -232,7 +232,11 @@ static void row(tg_ui *ui, int x, int y, int w, int h, const char *label, const 
     int xe = x + w - 44;
     if (kind == ROW_CHOICE) {
         int wr = text_r(ui, TG_FONT_STRONG, xe, cy, "›", selected ? RV_TEXT : RV_FAINT);
-        int wv = text_r(ui, TG_FONT_STRONG, xe - wr - 18, cy, value, value_colour);
+        int space = w - 48 - 44 - 2 * wr - 36 - 16 -
+                    tg_ui_text_width(ui, TG_FONT_STRONG, label);
+        int font = tg_ui_text_width(ui, TG_FONT_STRONG, value) <= space ?
+                   TG_FONT_STRONG : TG_FONT_SMALL;
+        int wv = text_r(ui, font, xe - wr - 18, cy, value, value_colour);
         text_r(ui, TG_FONT_STRONG, xe - wr - 18 - wv - 18, cy, "‹", selected ? RV_TEXT : RV_FAINT);
     } else if (kind == ROW_LINK) {
         chevron(ui, xe, cy, selected ? RV_TEXT : RV_FAINT);
@@ -364,7 +368,11 @@ void raven_draw_receiver(tg_ui *ui, const raven_model *m, int sel)
 #ifdef RK_N3
     row(ui, MENU_X, y, MENU_W, ROW_H, "Display", "Standard", ROW_PLAIN, 0, RV_MUTED);
 #else
-    const char *lat_val = m->beam == 4 ? "Safe Beam" : "JIT 100Hz";
+    const int pal = m->phaselock_hz ? m->phaselock_hz == 50 :
+        (m->std_setting == RAVEN_STD_PAL || (!m->std_setting && m->std == RAVEN_STD_PAL));
+    const char *lat_val = m->display_mode == 4
+        ? (pal ? "PhaseLock 50Hz (Low Latency)" : "PhaseLock 60Hz (Low Latency)")
+        : "JIT 100Hz (Standard)";
     row(ui, MENU_X, y, MENU_W, ROW_H, "Display", lat_val,
         ROW_CHOICE, sel == RAVEN_RX_DISPLAY, RV_TEXT);
 #endif
@@ -429,8 +437,8 @@ void raven_draw_diag(tg_ui *ui, const raven_model *m, const raven_diag *d)
         diag_row(ui, y, "Stream", v, d->req_err || d->drops ? RV_WARN : RV_TEXT); y += 64;
         snprintf(v, sizeof v, "%d:%02d", d->uptime_s / 60, d->uptime_s % 60);
         diag_row(ui, y, "Receiver up", v, d->s2_usb ? RV_TEXT : RV_WARN); y += 64;
-        diag_row(ui, y, "Beam", d->beam_info[0] ? d->beam_info : "--",
-                 d->beam_ok ? RV_LOCK : RV_WARN); y += 64;
+        diag_row(ui, y, m->phaselock_hz ? "PhaseLock" : "Display", d->display_info[0] ? d->display_info : "--",
+                 d->display_ok ? RV_LOCK : RV_WARN); y += 64;
     }
     hint(ui, MENU_X, MENU_Y + DIAG_H - 80, MENU_W, "Updates every second   BACK receiver");
 }

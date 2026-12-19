@@ -228,11 +228,11 @@ struct v0_beam_state {
     uint32_t cmd_gen, set_h, set_v, pending_op;
     unsigned next_row, height;
     unsigned rendered_y, rendered_uv;   /* already-rendered output rows for current beam field */
-    int mode;                           /* 0=off, 1=safe genlock, 2=beam racing */
+    int mode;                           /* 0=off, 1=safe genlock, 2=PhaseLock */
     int handover;                       /* V0_BEAM_WHOLE, V0_BEAM_ARMING, V0_BEAM_RACING */
     int have_fit;
     unsigned recovery_fields;
-    unsigned fixed_height; /* Safe Beam: immutable for this worker */
+    unsigned fixed_height; /* PhaseLock: immutable for this worker */
     int seed, failed, tracing, panel_sync_allowed;
     int fail_reason;                    /* 0=none, 1=eof, 2=tmo, 3=ack0, 4=hv, 5=syncs */
     int32_t last_missed_us;

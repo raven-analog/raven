@@ -15,11 +15,13 @@ the highest quality that can still fit the next safe write window.
   active fetch/prefetch window. Keep generation pinning, stock clock qualification,
   cost high-water guards, and coherent whole-field fallback.
 
-On G3, Receiver → Display defaults to JIT. Legacy low_latency values
+On G3, Receiver → Display defaults to **JIT 100Hz (Standard)**. Legacy low_latency values
 0–3 still select JIT. N3 retains whole-field presentation. The JIT path
 ignores legacy IPC overrides and leaves panel timing and PLL alone.
 
-Experimental Safe Beam (4) applies on menu close. It opens at 59.94 Hz
+Experimental PhaseLock (4) applies on menu close. The menu shows
+**PhaseLock 60Hz (Low Latency)** for NTSC and **PhaseLock 50Hz (Low Latency)**
+for PAL. The NTSC label rounds 59.94 Hz to 60 Hz. It opens at 59.94 Hz
 unless PAL is selected or detected when entering from JIT. Only change
 between 50 and 59.94 Hz after 16 distinct fields with matching camera
 cadence and source geometry. Each change attempts one direct timing write,
@@ -53,7 +55,7 @@ Host simulation (synthetic costs, not target benchmarks): six scenarios spanning
 2/4/8 source rows and ten arrival phases each exercised the causal tier with zero
 modeled guard violations. Predicted scanout p50 6.0 ms; p99 10.75–11.0 ms.
 
-## Predictive Safe Beam controller (G3)
+## Predictive PhaseLock controller (G3)
 
 At an authorized mode change the decoder's first eight completed rows provide
 a monotonic phase reference. Schedule the single timing write within one
@@ -69,7 +71,7 @@ lead from an overlapping twelve-field window. Subtract the estimated phase
 travel while returning from the applied trim to the filtered camera rate.
 Use a ±75 µs deadband on the predicted residual. The 1,600 µs target is
 the floor. Late feedback adds margin and 45 clean updates remove 100 µs.
-The previous hard-resync policy is excluded from Safe Beam decisions.
+The previous hard-resync policy is excluded from PhaseLock decisions.
 
 Host simulation covers both field rates, initial phase errors from −5 to
 +5 ms, and −40/0/+40 ppm offsets assuming an accurate rate estimate.

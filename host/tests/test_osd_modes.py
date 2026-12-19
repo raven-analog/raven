@@ -136,11 +136,13 @@ void tg_ui_outline(tg_ui *ui, int x, int y, int w, int h, int r, int t, uint32_t
 #include "rk_osd.h"
 #include "tg_ui.h"
 
+static const char *display_label;
 static uint32_t dummy_px[4];
 uint32_t *tg_ui_pixels(tg_ui *ui) { (void)ui; return dummy_px; }
 int tg_ui_line_height(tg_ui *ui, int font) { (void)ui; (void)font; return 32; }
 int tg_ui_text_width(tg_ui *ui, int font, const char *s) { (void)ui; (void)font; return (int)strlen(s) * 16; }
 int tg_ui_text(tg_ui *ui, int font, int x, int y, const char *s, uint32_t c) {
+    if (!strncmp(s, "PhaseLock ", 10) || !strncmp(s, "JIT ", 4)) display_label = s;
     (void)ui; (void)font; (void)x; (void)y; (void)c; return (int)strlen(s) * 16;
 }
 void tg_ui_rect(tg_ui *ui, int x, int y, int w, int h, int r, uint32_t c) {
@@ -191,6 +193,21 @@ static int step_mode(int cur, int dir) {
 }
 
 int main(void) {
+    raven_model model = {.display_mode = 3};
+    raven_draw_receiver(NULL, &model, RAVEN_RX_DISPLAY);
+    assert(display_label && !strcmp(display_label, "JIT 100Hz (Standard)"));
+    model.display_mode = 4;
+    model.std = RAVEN_STD_PAL;
+    raven_draw_receiver(NULL, &model, RAVEN_RX_DISPLAY);
+    assert(!strcmp(display_label, "PhaseLock 50Hz (Low Latency)"));
+    model.phaselock_hz = 60;
+    raven_draw_receiver(NULL, &model, RAVEN_RX_DISPLAY);
+    assert(!strcmp(display_label, "PhaseLock 60Hz (Low Latency)"));
+    model.phaselock_hz = 50;
+    model.std = RAVEN_STD_NONE;
+    raven_draw_receiver(NULL, &model, RAVEN_RX_DISPLAY);
+    assert(!strcmp(display_label, "PhaseLock 50Hz (Low Latency)"));
+
     /* 1. CP job struct size invariant & cache-line isolated diag slot */
     assert(sizeof(struct rk_cp_job) == 56);
     assert(RK_CP_D_WEIGHTS < 32 && (RK_CP_D_WEIGHTS % 8) == 0);

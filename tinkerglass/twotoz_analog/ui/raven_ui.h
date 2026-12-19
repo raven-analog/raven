@@ -64,7 +64,7 @@ typedef struct {
     int fusion_w[4];                          /* smoothed fusion weights 0..255 in fixed chain order */
     /* settings (analog.conf) */
     int aspect, topbar, scan_all, std_setting; /* std_setting 0 auto */
-    int beam, beam_state;                     /* saved display mode and live status */
+    int display_mode, display_state, phaselock_hz;                     /* saved display mode and live status */
     int picture;                               /* 0 auto, 1 sharp, 2 rescue */
     int rf_bw;                                 /* 0: 10 MHz, 1: 20 MHz */
     /* band tables (analog_conf.h RK_BAND_*) */
@@ -88,15 +88,15 @@ typedef struct {
     int req_err, drops, shed, uptime_s, std, s2_usb;
     char demod[16];
     int workers, worker_pct[4];                     /* per decode worker, 100 = one core full */
-    char beam_info[48];
-    int beam_ok;
+    char display_info[48];
+    int display_ok;
 } raven_diag;
 
 enum raven_row {
     RAVEN_ROW_CHANNEL, RAVEN_ROW_BAND, RAVEN_ROW_SCAN, RAVEN_ROW_BEST, RAVEN_ROW_TOPBAR,
     RAVEN_ROW_RECEIVER, RAVEN_ROW_EXIT, RAVEN_ROW_COUNT
 };
-enum raven_beam_state { RAVEN_SYNCING, RAVEN_ACTIVE, RAVEN_FALLBACK, RAVEN_CROPPED };
+enum raven_display_state { RAVEN_SYNCING, RAVEN_ACTIVE, RAVEN_FALLBACK, RAVEN_CROPPED };
 enum raven_rx_row {
     RAVEN_RX_STD, RAVEN_RX_PICTURE, RAVEN_RX_RF_BW,
 #ifndef RK_N3

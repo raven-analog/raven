@@ -291,18 +291,11 @@ session.
 
 ### Manual display mode (Goggles 3, build 38460)
 
-In **Receiver > Display**, use left, right or OK to switch between **JIT 100Hz**
-(default) and **Double Buffer**. Verify that changing modes preserves the RF
-bandwidth and tune. Restart analog and check that the choice persists. Repeat
-with PAL and NTSC on 10 MHz, 20 MHz and Auto Rescue. N3 uses Double Buffer.
-
-JIT retains the front during timing uncertainty. A late write requires a fresh
-clock edge before more writes. Check that the image resumes without selecting
-Double Buffer. During acquisition and signal loss the viewer can still present
-the receiver preview. Aspect Auto keeps the uncropped 4:3 image in JIT.
-Double Buffer allows automatic letterbox zoom and at most two outstanding
-VIDEO0 buffers. The second FPS number counts on-time panel coverage in JIT
-and accepted full fields in Double Buffer.
+In **Receiver > Display**, switch between **JIT 100Hz (Standard)** and
+**PhaseLock 60Hz (Low Latency)** for NTSC (59.94 Hz) or **PhaseLock 50Hz (Low Latency)**
+for PAL. Close the menu to apply. Verify persistence, retained channel and RF
+bandwidth, the diagnostics label and the confirmed standard change. Check
+that signal loss retains the selected panel mode. N3 keeps standard presentation.
 
 ### Historical camera-synchronized beam racing and panel timing
 

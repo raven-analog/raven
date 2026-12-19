@@ -622,7 +622,7 @@ static inline void rk_beam_pacer_note_late_field(struct rk_beam_pacer *p, int32_
     }
 }
 
-/* Safe Beam only: unwrap the last twelve field minima around the newest
+/* PhaseLock only: unwrap the last twelve field minima around the newest
  * sample and reject two slow outliers. Advance the window by four fields. */
 static inline int rk_safe_window(struct rk_beam_pacer *p, int32_t period)
 {

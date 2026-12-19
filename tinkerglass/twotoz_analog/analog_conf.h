@@ -136,7 +136,7 @@ typedef struct {
 } rk_conf_t;
 
 enum { RK_LAT_DOUBLE = 0, RK_LAT_GENLOCK = 1, RK_LAT_BEAM = 2, RK_LAT_JIT = 3,
-       RK_LAT_SAFE = 4 };
+       RK_LAT_PHASELOCK = 4 };
 
 /* Only G3 has a qualified JIT scan clock; N3 uses standard whole-field presentation.
  * Legacy low_latency values (including Double Buffer) migrate to JIT on G3. */
@@ -146,15 +146,15 @@ static inline int rk_latency_normalize(int mode)
 #ifdef RK_N3
     return RK_LAT_DOUBLE;
 #else
-    return mode == RK_LAT_SAFE ? mode : RK_LAT_JIT;
+    return mode == RK_LAT_PHASELOCK ? mode : RK_LAT_JIT;
 #endif
 }
 
 static inline int rk_latency_next(int mode, int dir)
 {
-    if (mode < RK_LAT_JIT || mode > RK_LAT_SAFE || !dir)
+    if (mode < RK_LAT_JIT || mode > RK_LAT_PHASELOCK || !dir)
         return rk_latency_normalize(mode);
-    return rk_latency_normalize(mode == RK_LAT_JIT ? RK_LAT_SAFE : RK_LAT_JIT);
+    return rk_latency_normalize(mode == RK_LAT_JIT ? RK_LAT_PHASELOCK : RK_LAT_JIT);
 }
 
 static inline const char *rk_rf_bw_name(int rf_bw)
