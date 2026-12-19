@@ -209,7 +209,10 @@ struct v0_beam_state {
     pthread_mutex_t mu;
     struct rk_pll_trim pll;
     struct v0_beam_cmd pend_cmd;
-    double pll_trim_req, hold_ppm;
+    double pll_trim_req, hold_ppm, applied_ppm;
+    unsigned transition;
+    uint64_t modeset_us;
+    const struct rk_beam_ring *startup_ring;
     uint64_t phase_sample_us;
     double pll_clock_ppm;
     volatile int stop_req;
@@ -256,6 +259,10 @@ static double v0_beam_trim_target(const struct v0_beam_state *beam, uint64_t now
         return beam->hold_ppm;
     return beam->pll_trim_req;
 }
+
+/* The previous worker is joined before another starts. Separate stock→matched
+ * and PAL↔NTSC phase offsets. No calibration modesets. */
+static uint32_t v0_start_delay[4];
 
 /* In-process single-handle V0.disp pacer thread: eliminates dual-display fights and SIGKILL
  * blackouts, filters VSync wake jitter, and slews media0_pll for continuous hardware genlock. */
@@ -358,15 +365,22 @@ static void *v0_beam_clock_thread(void *arg)
             bad_delta = 0;
         }
         previous = now;
+        if (beam->modeset_us && stable >= 4u && period && est_edge >= beam->modeset_us) {
+            uint64_t elapsed = est_edge - beam->modeset_us;
+            if (elapsed < 12ull * period && w[4] == beam->set_h && w[9] == beam->set_v)
+                v0_start_delay[beam->transition] = (uint32_t)(elapsed % period);
+            beam->modeset_us = 0;
+        }
 
         if (beam->pll.reg && period > 12000u) {
             pthread_mutex_lock(&beam->mu);
             trim_target = v0_beam_trim_target(beam, now);
-            pthread_mutex_unlock(&beam->mu);
             double d = trim_target - beam->pll_clock_ppm;
             if (d > RK_BEAM_PLL_STEP_PPM) d = RK_BEAM_PLL_STEP_PPM;
             else if (d < -RK_BEAM_PLL_STEP_PPM) d = -RK_BEAM_PLL_STEP_PPM;
             beam->pll_clock_ppm += d;
+            beam->applied_ppm = beam->pll_clock_ppm;
+            pthread_mutex_unlock(&beam->mu);
             rk_pll_trim_set(&beam->pll, beam->pll_clock_ppm);
         }
 
@@ -430,16 +444,27 @@ static int v0_beam_fixed_start(struct v0_beam_state *beam, unsigned height)
     if (!V0.timing_ready || !V0H.timing_set || !V0H.timing_get ||
         !rk_beam_choose_timing_mode(height, 0, 0, 0, 1, &beam->set_h, &beam->set_v))
         return 0;
+    beam->transition = (height == 288u) + (V0.timing_modified ? 2u : 0u);
+    const struct rk_beam_ring *ring = beam->startup_ring;
+    if (ring) {
+        uint32_t ns = __atomic_load_n(&ring->field_ns, __ATOMIC_ACQUIRE);
+        uint32_t ready = __atomic_load_n(&ring->first_ready_us, __ATOMIC_ACQUIRE);
+        uint32_t wait = rk_safe_start_wait((uint32_t)v0_now_us(), ready, ns, height,
+                                           beam->set_v, v0_start_delay[beam->transition]);
+        if (wait) usleep(wait);
+    }
     V0.timing_modified = 1;
+    beam->modeset_us = v0_now_us();
     return v0_child_set_timing(V0H.timing_set, V0.disp, beam->set_h, beam->set_v) == 0 &&
            V0H.timing_get(V0.disp, check) == 0 &&
            check[V0_T_H] == beam->set_h && check[V0_T_V] == beam->set_v;
 }
 
-static void v0_beam_start_mode(struct v0_beam_state *beam, unsigned fixed_height, int mode)
+static void v0_beam_start_mode(struct v0_beam_state *beam, unsigned fixed_height, int mode,
+                               const struct rk_beam_ring *ring)
 {
     *beam = (struct v0_beam_state){ .clock_fd = -1, .cmd_fd = -1, .pipe_wr = -1,
-                                    .wake_in_fd = -1, .wake_out_fd = -1, .mode = mode };
+                                    .wake_in_fd = -1, .wake_out_fd = -1, .mode = mode, .startup_ring = ring };
     pthread_mutex_init(&beam->mu, NULL);
     pthread_mutex_init(&beam->state_mu, NULL);
     beam->state_mu_init = 1;
@@ -490,7 +515,7 @@ static void v0_beam_start_mode(struct v0_beam_state *beam, unsigned fixed_height
 static void v0_beam_start(struct v0_beam_state *beam, int allow_panel_sync)
 {
     (void)allow_panel_sync;
-    v0_beam_start_mode(beam, 0, 2);
+    v0_beam_start_mode(beam, 0, 2, NULL);
 }
 
 static void v0_beam_release_front(struct v0_beam_state *beam)
@@ -652,6 +677,12 @@ static int v0_beam_scale_stripe(struct v0_beam_state *beam, struct rk_beam_ring 
     return 1;
 }
 
+static int v0_finish_field(struct v0_beam_state *beam)
+{
+    if (beam->fixed_height) return rk_safe_window(&beam->pacer, beam->clock.period_us);
+    return rk_beam_pacer_finish_field(&beam->pacer, beam->clock.period_us);
+}
+
 static void v0_beam_handle_window_decision(struct v0_beam_state *beam, struct rk_beam_ring *ring,
                                            unsigned height)
 {
@@ -667,18 +698,19 @@ static void v0_beam_handle_window_decision(struct v0_beam_state *beam, struct rk
             beam->pacer.pll_fit_ppm = prior + 0.125 * (beam->pacer.pll_fit_ppm - prior);
         if (ns) beam->have_fit = 1;
     }
-    if (beam->fixed_height && (beam->pacer.need_phase_sync || beam->pacer.fallback_whole)) {
-        /* Return to whole fields and slew towards the nearest usable phase.
-         * Positive trim speeds up scanout, reducing a positive lead error. */
+    if (beam->fixed_height) {
         struct rk_beam_pacer *p = &beam->pacer;
-        int32_t period = (int32_t)beam->clock.period_us;
-        int32_t error = p->last_third_lead - p->aim_lead_us;
-        if (error > period / 2) error -= period;
-        if (error < -period / 2) error += period;
-        p->need_phase_sync = p->fallback_whole = p->phase_aligned = 0;
-        if (p->pll_locked)
-            p->pll_trim_ppm = error > 0 ? RK_BEAM_PLL_MOST_PPM : -RK_BEAM_PLL_MOST_PPM;
-        v0_beam_release_front(beam);
+        p->need_phase_sync = p->fallback_whole = 0;
+        if (!p->phase_aligned) v0_beam_release_front(beam);
+        if (p->pll_locked) {
+            if (beam->clock_thread_up) pthread_mutex_lock(&beam->mu);
+            p->pll_trim_ppm = rk_safe_predict(p, beam->clock.period_us, beam->applied_ppm);
+            beam->hold_ppm = p->pll_fit_ppm;
+            beam->phase_sample_us = v0_now_us();
+            beam->pll_trim_req = p->pll_trim_ppm;
+            if (beam->clock_thread_up) pthread_mutex_unlock(&beam->mu);
+        }
+        return;
     }
     if (beam->clock_thread_up && beam->pacer.pll_locked) {
         pthread_mutex_lock(&beam->mu);
@@ -687,7 +719,6 @@ static void v0_beam_handle_window_decision(struct v0_beam_state *beam, struct rk
         beam->pll_trim_req = beam->pacer.pll_trim_ppm;
         pthread_mutex_unlock(&beam->mu);
     }
-    if (beam->fixed_height) return;
     if (beam->mode == 1) {
         /* Safe Genlock never executes black phase-resync blinks or enters fallback. */
         beam->pacer.need_phase_sync = 0u;
@@ -782,7 +813,7 @@ static void v0_beam_stage_stripe(struct v0_beam_state *beam, struct rk_beam_ring
             beam->pacer.phase_aligned = 1u;
             rk_beam_pacer_begin_field(&beam->pacer);
             rk_beam_pacer_observe_row(&beam->pacer, &beam->clock, 0u, pushed_us);
-            if (rk_beam_pacer_finish_field(&beam->pacer, beam->clock.period_us))
+            if (v0_finish_field(beam))
                 v0_beam_handle_window_decision(beam, ring, height);
         }
     } else {
@@ -1006,7 +1037,7 @@ static void v0_beam_update(struct v0_beam_state *beam, struct rk_beam_ring *ring
             rk_beam_consume(ring);
             if (end == height) {
                 v0_beam_release_stage(beam);
-                if (rk_beam_pacer_finish_field(&beam->pacer, beam->clock.period_us)) {
+                if (v0_finish_field(beam)) {
                     v0_beam_handle_window_decision(beam, ring, height);
                     if (beam->pacer.phase_aligned && !beam->front)
                         beam->seed = 1;
@@ -1056,7 +1087,7 @@ static void v0_beam_update(struct v0_beam_state *beam, struct rk_beam_ring *ring
         } else if (!row) {
             if (beam->target) {
                 /* Previous field missed its final stripe(s); finalize & start new field cleanly */
-                if (rk_beam_pacer_finish_field(&beam->pacer, beam->clock.period_us))
+                if (v0_finish_field(beam))
                     v0_beam_handle_window_decision(beam, ring, height);
                 beam->target = 0;
                 if (!beam->front) { rk_beam_consume(ring); return; }
@@ -1089,7 +1120,7 @@ static void v0_beam_update(struct v0_beam_state *beam, struct rk_beam_ring *ring
             rk_beam_consume(ring);
             beam->aborted_field = field;
             beam->target = 0;
-            if (rk_beam_pacer_finish_field(&beam->pacer, beam->clock.period_us)) {
+            if (v0_finish_field(beam)) {
                 v0_beam_handle_window_decision(beam, ring, height);
                 if (!beam->front) return;
             }
@@ -1103,7 +1134,9 @@ static void v0_beam_update(struct v0_beam_state *beam, struct rk_beam_ring *ring
                 __atomic_add_fetch(&ring->late_stripes, 1u, __ATOMIC_RELAXED);
                 rk_beam_consume(ring);
                 v0_beam_release_front(beam);
+                int32_t aim = beam->pacer.aim_lead_us;
                 rk_beam_pacer_reset_signal(&beam->pacer);
+                rk_beam_pacer_set_aim(&beam->pacer, aim + RK_BEAM_ADAPT_UP_STEP);
                 return;
             }
             /* Keep scaling/writing through the late stripe to avoid mid-field abort glitches;
@@ -1137,7 +1170,7 @@ static void v0_beam_update(struct v0_beam_state *beam, struct rk_beam_ring *ring
             beam->target = 0;
             beam->completed_us = beam->syncing_since = post_flush_now;
             __atomic_add_fetch(&ring->shown, 1u, __ATOMIC_RELAXED);
-            if (rk_beam_pacer_finish_field(&beam->pacer, beam->clock.period_us)) {
+            if (v0_finish_field(beam)) {
                 v0_beam_handle_window_decision(beam, ring, height);
                 if (!beam->front) return;
             }

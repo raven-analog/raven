@@ -972,7 +972,7 @@ static void start_beam_mode(struct v0_beam_state *beam, unsigned fixed_height, i
 {
     stop_beam_mode(beam);
     if (mode <= 0 || mode >= 3 || !V0.active || !shared_canvas) return;
-    v0_beam_start_mode(beam, fixed_height, mode);
+    v0_beam_start_mode(beam, fixed_height, mode, &shared_canvas->beam);
     beam->frames = shared_canvas->frames;
     if (canvas_event >= 0 && v0_beam_worker_start(beam, canvas_event,
                                                   &shared_canvas->beam, &shared_canvas->front) == 0)

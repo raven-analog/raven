@@ -52,3 +52,25 @@ UV pairing, write extent, next-refresh deferral, and existing simulations.
 Host simulation (synthetic costs, not target benchmarks): six scenarios spanning PAL/NTSC,
 2/4/8 source rows and ten arrival phases each exercised the causal tier with zero
 modeled guard violations. Predicted scanout p50 6.0 ms; p99 10.75–11.0 ms.
+
+## Predictive Safe Beam controller (G3)
+
+At an authorized mode change the decoder's first eight completed rows provide
+a monotonic phase reference. Schedule the single timing write within one
+field, subtracting vertical blanking and the observed write-to-VSync offset
+modulo the field period. The first transition of each type uses zero offset.
+Only the next transition of that type in this process can use the learned
+value. Without a fresh matching reference, switch immediately. The timestamp
+precedes scaling and the hardware may latch on another edge. This is an
+initial estimate, never a reason to repeat the write.
+
+Every four fields after the first twelve, use the third-lowest per-field
+lead from an overlapping twelve-field window. Subtract the estimated phase
+travel while returning from the applied trim to the filtered camera rate.
+Use a ±75 µs deadband on the predicted residual. The 1,600 µs target is
+the floor. Late feedback adds margin and 45 clean updates remove 100 µs.
+The previous hard-resync policy is excluded from Safe Beam decisions.
+
+Host simulation covers both field rates, initial phase errors from −5 to
++5 ms, and −40/0/+40 ppm offsets assuming an accurate rate estimate.
+Validate startup and steady-state behavior separately on the physical panel.

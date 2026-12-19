@@ -197,7 +197,40 @@ static void push_stripe(struct rk_beam_ring *ring, uint32_t field, uint16_t row,
     rk_beam_submit(ring);
 }
 
+/* Closed loop with an accurate rate estimate, 50 us jitter and occasional
+ * 700 us scheduling stalls. Exercise both pull directions and both clocks. */
+static void simulate_safe(int period) {
+    for (int drift = -40; drift <= 40; drift += 40) {
+        for (int start = -5000; start <= 5000; start += 1000) {
+            struct rk_beam_pacer p;
+            rk_beam_pacer_init(&p);
+            rk_beam_pacer_set_pll(&p, 1);
+            double lead = RK_BEAM_AIM_LEAD_US + start;
+            for (int i = 1; i <= 9000; ++i) {
+                rk_beam_pacer_begin_field(&p);
+                p.cur_has_obs = 1;
+                p.cur_min_lead = (int)lead + i * 37 % 101 - 50 - (i % 31 == 0 ? 700 : 0);
+                int update = rk_safe_window(&p, period);
+                assert(update == (i >= 12 && i % 4 == 0));
+                if (update) {
+                    p.pll_fit_ppm = drift;
+                    p.pll_trim_ppm = rk_safe_predict(&p, period, p.pll_clock_ppm);
+                    assert(rk_beam_absd(p.pll_trim_ppm) <= 100.0);
+                }
+                double prev = p.pll_clock_ppm;
+                double clock = rk_beam_pacer_step_clock(&p);
+                assert(rk_beam_absd(clock - prev) <= 1.00001);
+                lead -= (clock - drift) * period * 1.e-6;
+                assert(!p.need_phase_sync && !p.fallback_whole);
+                assert(p.aim_lead_us == RK_BEAM_AIM_LEAD_US);
+                if (i > 8500) assert(p.phase_aligned && rk_beam_absd(lead - 1600) < 110);
+            }
+        }
+    }
+}
+
 int main(void) {
+    assert(__builtin_offsetof(struct rk_beam_ring, stripe) == 88);
     V0.timing_ready = 1;
     V0H.timing_set = set_timing;
     V0H.timing_get = get_timing;
@@ -205,6 +238,13 @@ int main(void) {
         struct v0_beam_state safe = { .clock_fd = 10, .mode = 2 };
         struct rk_beam_ring sr = {0};
         unsigned period = h == 240 ? 16683 : 20000;
+        simulate_safe(period);
+        uint32_t wait = rk_safe_start_wait(100u, UINT32_MAX - 899u, period * 1000u,
+                                           h, 1200u, 350u);
+        assert(wait < period);
+        assert((wait + 1000u + 350u + 16u * period / 1200u) % period == 1600u);
+        assert(!rk_safe_start_wait(100000u, 1u, period * 1000u, h, 1200u, 0u));
+        assert(!rk_safe_start_wait(1000u, 999u, period * 1000u, 528u - h, 1200u, 0u));
         writes_count = restores = 0;
         rk_beam_pacer_init(&safe.pacer);
         rk_beam_pacer_set_pll(&safe.pacer, 1);
@@ -291,7 +331,7 @@ int main(void) {
     struct rk_beam_ring ring = {0};
     ring.slot_gen[0] = 1u;
     struct v0_beam_state beam = {0};
-    v0_beam_start_mode(&beam, 0, 2);
+    v0_beam_start_mode(&beam, 0, 2, NULL);
     beam.clock_fd = 10;
     beam.frames = slots;
     beam.front = &front;
@@ -336,7 +376,7 @@ int main(void) {
     struct rk_beam_ring hring = {0};
     hring.slot_gen[0] = 1u;
     struct v0_beam_state hbeam = {0};
-    v0_beam_start_mode(&hbeam, 0, 2);
+    v0_beam_start_mode(&hbeam, 0, 2, NULL);
     hbeam.clock_fd = 10;
     hbeam.frames = slots;
     hbeam.pacer.phase_aligned = 1u;

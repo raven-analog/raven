@@ -954,10 +954,15 @@ static void beam_offer_row(const struct rk_cvbs_line *l, unsigned slot_idx,
     if (g_beam_enabled && row == 0u && (!locked ||
         (g_beam_rate.have_origins && g_beam_rate.is_pal != (height == 288u)))) {
         rk_beam_rate_reset(&g_beam_rate);
+        __atomic_store_n(&g_shared_canvas->beam.first_ready_us, 0u, __ATOMIC_RELEASE);
         __atomic_store_n(&g_shared_canvas->beam.field_ns, 0u, __ATOMIC_RELEASE);
     }
     if (g_beam_enabled && locked && (height == 240u || height == 288u))
         beam_update_camera_rate(l, row, height);
+    /* Capture phase even before the viewer enables stripe consumption. */
+    if (g_beam_enabled && row == RK_BEAM_ROWS - 1u)
+        __atomic_store_n(&g_shared_canvas->beam.first_ready_us,
+                         locked && !l->missed_hsync ? (u32)now_us() : 0u, __ATOMIC_RELEASE);
     /* Wait for clean camera lock before starting; once enabled, keep streaming through
      * transient static/noise (tinkerglass philosophy: never tear down the display pipeline). */
     if (!g_beam_enabled || !enabled || (!locked && !g_beam_growing && !g_beam_field)) {
