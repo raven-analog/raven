@@ -19,15 +19,22 @@
     ldrd r8, r9, [r0], #16
     shadd8 r8, r8, r10
     shadd8 r9, r9, r11
+    // Start the low pair's MACs around the independent high pair extracts.
+    sxtb16 r10, r8
+    sxtb16 r8, r8, ror #8
+    smuad \cur, r10, r4
+    sxtb16 r11, r9
+    smuad r10, r10, r5
+    sxtb16 r9, r9, ror #8
     .else
     ldrd r8, r9, [r0], #8
-    .endif
     sxtb16 r10, r8
     sxtb16 r8, r8, ror #8
     sxtb16 r11, r9
     sxtb16 r9, r9, ror #8
     smuad \cur, r10, r4
     smuad r10, r10, r5
+    .endif
     smlad \cur, r11, r6, \cur
     smlad r10, r11, r7, r10
     smuad r11, r8, r5
