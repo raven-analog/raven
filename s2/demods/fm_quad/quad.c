@@ -71,6 +71,18 @@ static uint32_t quad_seed(struct quad_state *state)
 int32_t quad8_bias_q8 = QUAD8_BIAS_Q8;
 #endif
 
+/* Each signed ADC byte becomes the high byte of a Q8 halfword.
+ * With a fractional bias in [0,255] neither half carries into its neighbour.
+ * Complement negative halves independently, just as in the scalar peak OR. */
+static inline uint32_t probe20(uint32_t iq, uint32_t *peak)
+{
+    uint32_t pair = ((iq & 255u) << 8) | ((iq & 0xff00u) << 16)
+                  | ((uint32_t)quad8_bias_q8 * 0x10001u);
+    uint32_t signs = (pair >> 15) & 0x10001u;
+    *peak |= pair ^ (signs * 0xffffu);
+    return pair;
+}
+
 uint32_t quad8_weights(struct quad_state *state, const uint32_t *rec,
                        unsigned samples, unsigned stride_words)
 {
@@ -95,6 +107,18 @@ uint32_t quad8_weights(struct quad_state *state, const uint32_t *rec,
             if ((uint8_t)word || (uint8_t)(word >> 8)) { any = 1u; break; }
         }
         if (!any) dead |= 1u << a;
+    }
+    if (stride_words == 4 && !dead && (uint32_t)quad8_bias_q8 <= 255u) {
+        uint32_t peak_pair = 0;
+        for (unsigned k = 0; k < POINTS; ++k) {
+            uint32_t lo = sample[k * step], hi = sample[k * step + 1];
+            probes[k][0] = probe20(lo, &peak_pair);
+            probes[k][1] = probe20(lo >> 16, &peak_pair);
+            probes[k][2] = probe20(hi, &peak_pair);
+            probes[k][3] = probe20(hi >> 16, &peak_pair);
+        }
+        peak_input = (peak_pair & 0xffffu) | (peak_pair >> 16);
+        return quad_weights_probes(state, probes, peak_input);
     }
     for (unsigned k = 0; k < POINTS; ++k) {
         for (unsigned a = 0; a < 4; ++a) {
@@ -122,9 +146,18 @@ static uint32_t quad_weights_probes(struct quad_state *state, uint32_t probes[QU
     for (unsigned k = 0; k < POINTS; ++k) {
         for (unsigned a = 0; a < 4; ++a) {
             uint32_t word = probes[k][a];
-            int32_t i = (int32_t)((uint32_t)i_part(word) << gain_shift) >> 21;
-            int32_t q = (int32_t)((uint32_t)q_part(word) << gain_shift) >> 21;
-            uint32_t reduced = pack(i, q);
+            /* peak_input is at most 0x7fff, so gain_shift >= 16.
+             * The left shift discards Q before I is sign-extended. */
+            uint32_t is = word << gain_shift;
+            uint32_t qs = (word >> 16) << gain_shift;
+#if defined(__ARM_FEATURE_DSP)
+            uint32_t reduced;
+            /* Q bits 31:21 land at 26:16 with sign extension above. */
+            __asm__("pkhtb %0, %1, %2, asr #21"
+                    : "=r"(reduced) : "r"((int32_t)qs >> 5), "r"(is));
+#else
+            uint32_t reduced = pack((int32_t)is >> 21, (int32_t)qs >> 21);
+#endif
             probes[k][a] = reduced;
             uint32_t envelope = (uint32_t)dot(reduced, reduced) >> 9;
             power[a] += envelope;

@@ -544,7 +544,7 @@ static void vm_rx_change(struct view_menu *vm, int dir)
         vm_rx_send(cmd);
         break;
     case RAVEN_RX_RF_BW:
-        vm->conf.rf_bw = (vm->conf.rf_bw + 3 + dir) % 3;
+        vm->conf.rf_bw = !vm->conf.rf_bw;
         vm->m.rf_bw = vm->conf.rf_bw;
         snprintf(cmd, sizeof cmd, "set-bw %s\n", rk_rf_bw_name(vm->conf.rf_bw));
         vm_rx_send(cmd);

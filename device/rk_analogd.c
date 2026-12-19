@@ -727,7 +727,6 @@ static int g_search_hold_cfg = 1, g_dc_slow_cfg = 1;
 static u32 g_bw_cur;              /* the code the last tune sent, 0 before the first */
 static int g_bw20_cap;            /* the hook advertises RK_FM_CAP_BW20 (qualified profile) */
 static struct rk_bw_ctrl g_bw_ctrl;
-static u32 g_bw_want_apply;       /* pending target BW from 1s auto tick (0 none) */
 static int g_search_held;
 /* Fast gain (hook RK_FAST_GAIN, rk_fast_gain.h, after upstream tinkerglass PR #125): with the
  * search held and the gain on auto, the hook writes the radio chips' gain registers itself, block
@@ -3147,10 +3146,6 @@ static void write_status(void)
     p = p_str(p, "\nst_line_ns="); p = p_u64(p, rk_cvbs_decode_line_ns());
     u32 d_req_err = work_delta(&st_req_err, &last_req_err);
     p = p_str(p, "\nst_req_err="); p = p_u64(p, d_req_err);
-    if (S.live && S.mode == MODE_ANALOG && g_threads_up) {
-        u32 next_bw = rk_bw_ctrl_tick(&g_bw_ctrl, now_ms(), (int)S.locked, S.dbm, d_drops, d_gap_ov, d_req_err);
-        if (next_bw != g_bw_cur) g_bw_want_apply = next_bw;
-    }
     p = p_str(p, "\nst_demod_pct="); p = p_u64(p, st_demod_us / 10000u);
     p = p_str(p, "\nst_synced="); p = p_u64(p, (u64)g_stream_synced);
     p = p_str(p, "\nst_skipped="); p = p_u64(p, work_delta(&st_skipped, &last_skipped));
@@ -3383,7 +3378,7 @@ static void handle_line_cmd(const char *line)
         rk_cvbs_set_picture(starts_with(a, "sharp") ? 0 : starts_with(a, "rescue") ? 2 : 1);
     } else if (starts_with(line, "set-bw ")) {
         const char *a = line + 7;
-        int m = starts_with(a, "20") ? RK_BW_MODE_20M : starts_with(a, "auto") ? RK_BW_MODE_AUTO : RK_BW_MODE_10M;
+        int m = starts_with(a, "10") ? RK_BW_MODE_10M : RK_BW_MODE_20M;
         u32 next_bw = rk_bw_ctrl_set_mode(&g_bw_ctrl, m, g_bw20_cap, now_ms());
         if (S.mode == MODE_ANALOG && next_bw != g_bw_cur) (void)apply_bw(next_bw);
     } else if (starts_with(line, "set-std ")) {
@@ -3842,11 +3837,6 @@ int c_main(int argc, char **argv)
         if (t - last_status >= 1000u) {
             last_status = t;
             write_status();
-            if (g_bw_want_apply) {
-                u32 next_bw = g_bw_want_apply;
-                g_bw_want_apply = 0u;
-                (void)apply_bw(next_bw);
-            }
         }
     }
     stream_pause();

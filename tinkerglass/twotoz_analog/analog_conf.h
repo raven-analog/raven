@@ -131,7 +131,7 @@ typedef struct {
     int aspect;     /* 0 Auto, 1 4:3, 2 16:9 */
     int topbar;     /* OSD Mode: 0 off, 1 auto (default), 2 classic, 3 rapid */
     int picture;    /* docs/PICTURE-PLAN.md: 0 auto (default), 1 sharp, 2 rescue */
-    int rf_bw;      /* 0: 10 MHz Rescue (default), 1: 20 MHz, 2: Auto (20 MHz w/ 10 MHz Rescue) */
+    int rf_bw;      /* 0: 10 MHz, 1: 20 MHz (default) */
     int low_latency; /* legacy persisted field; G3 always uses stock 100 Hz JIT */
 } rk_conf_t;
 
@@ -157,7 +157,7 @@ static inline int rk_latency_next(int mode, int dir)
 
 static inline const char *rk_rf_bw_name(int rf_bw)
 {
-    return rf_bw == 1 ? "20" : rf_bw == 2 ? "auto" : "10";
+    return rf_bw == 0 ? "10" : "20";
 }
 
 static inline const char *rk_picture_name(int picture)
@@ -344,7 +344,7 @@ static inline void rk_conf_parse(rk_conf_t *c, const char *text)
     c->aspect = 0;
     c->topbar = 1;
     c->picture = 0;
-    c->rf_bw = 0;
+    c->rf_bw = 1;
     c->low_latency = rk_latency_normalize(RK_LAT_JIT);
     if (!text) return;
 
@@ -384,8 +384,8 @@ static inline void rk_conf_parse(rk_conf_t *c, const char *text)
     if (pq && !strncmp(pq, "sharp", 5)) c->picture = 1;
     else if (pq && !strncmp(pq, "rescue", 6)) c->picture = 2;
     const char *rbw = rk_kv_find(text, "rf_bw");
-    if (rbw && !strncmp(rbw, "20", 2)) c->rf_bw = 1;
-    else if (rbw && !strncmp(rbw, "auto", 4)) c->rf_bw = 2;
+    /* Legacy Auto settings use the manual 20 MHz default. */
+    if (rbw && !strncmp(rbw, "10", 2)) c->rf_bw = 0;
     int ll = rk_kv_int(text, "low_latency", RK_LAT_JIT);
     c->low_latency = rk_latency_normalize(ll);
 }

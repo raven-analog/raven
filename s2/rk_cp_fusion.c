@@ -3,6 +3,24 @@
 
 #define CP_REG(a) (*(volatile uint32_t *)(uintptr_t)(a))
 
+/* Keep GE production and SEL together. For -128, 0 - x yields
+ * unsigned magnitude 128, so subsequent comparisons must be unsigned. */
+static inline uint32_t abs4(uint32_t x)
+{
+    uint32_t r;
+    __asm__("ssub8 %0, %1, %2\n\tsel %0, %0, %2"
+            : "=&r"(r) : "r"(0u), "r"(x) : "cc");
+    return r;
+}
+
+static inline uint32_t max4(uint32_t a, uint32_t b)
+{
+    uint32_t r;
+    __asm__("usub8 %0, %1, %2\n\tsel %0, %1, %2"
+            : "=&r"(r) : "r"(a), "r"(b) : "cc");
+    return r;
+}
+
 static uint32_t cp_dcache_sets, cp_dcache_ways, cp_dcache_lines;
 
 static void cp_dcache_init(void)
@@ -36,12 +54,18 @@ static inline void cp_dcache_inv(uintptr_t a, uint32_t n)
     uintptr_t end = a + n;
     a &= ~(uintptr_t)31u;
     __asm__ volatile("dsb sy" ::: "memory");
-    while (a + 128u <= end) {
+    /* Eight lines per iteration. Keep the final partial line and
+     * each side of a ring wrap inside its own requested span. */
+    while (a + 256u <= end) {
         *dcimvac = (uint32_t)a;
         *dcimvac = (uint32_t)(a + 32u);
         *dcimvac = (uint32_t)(a + 64u);
         *dcimvac = (uint32_t)(a + 96u);
-        a += 128u;
+        *dcimvac = (uint32_t)(a + 128u);
+        *dcimvac = (uint32_t)(a + 160u);
+        *dcimvac = (uint32_t)(a + 192u);
+        *dcimvac = (uint32_t)(a + 224u);
+        a += 256u;
     }
     for (; a < end; a += 32u)
         *dcimvac = (uint32_t)a;
@@ -188,14 +212,6 @@ static void rk_cp_main(uint32_t stock_rbar12, uint32_t stock_rasr12)
         uint32_t c0 = CP_REG(0xe0001004u);
         uint32_t pos0 = job->position;
         rk_cp_serve(job, &fusion, RK_CP_RING_BASE, RK_CP_RING_END);
-        uint32_t cycles = CP_REG(0xe0001004u) - c0;
-        diag[RK_CP_D_CP_CYCLES] = cycles;
-        if (cycles > diag[RK_CP_D_CP_CYCLES_MAX]) diag[RK_CP_D_CP_CYCLES_MAX] = cycles;
-        if (job->count == QUAD_BLOCK && !job->error &&
-            (!diag[RK_CP_D_CP_CYCLES_MIN] || cycles < diag[RK_CP_D_CP_CYCLES_MIN]))
-            diag[RK_CP_D_CP_CYCLES_MIN] = cycles;
-        diag[RK_CP_D_CP_COUNT] = diag[RK_CP_D_CP_COUNT] + 1u;
-        diag[RK_CP_D_CP_SAMPLES] = job->count;
         {
             /* Pack actual QuadFusion antenna weights (L1 magnitude of complex Q13 weight,
              * scaled 0..255; sum(|re|+|im|) <= 8192) into one 32-bit telemetry word. */
@@ -217,15 +233,12 @@ static void rk_cp_main(uint32_t stock_rbar12, uint32_t stock_rasr12)
                 const uint32_t *ring = (const uint32_t *)(uintptr_t)job->ring;
                 uint32_t rn = job->ring_n, st = job->stride, cnt = job->count, p = pos0;
                 for (uint32_t s = 0u; s < cnt; s += 64u) {
-                    const int8_t *bytes = (const int8_t *)(ring + p * st);
-                    uint32_t row_clip = 0u;
-                    for (uint32_t b = 0u; b < 8u; ++b) {
-                        int32_t v = bytes[b];
-                        uint32_t av = (uint32_t)(v < 0 ? -v : v);
-                        if (av > peak) peak = av;
-                        if (av >= 122u) row_clip = 1u;
-                    }
-                    clips += row_clip;
+                    const uint32_t *row = ring + p * st;
+                    uint32_t m = max4(abs4(row[0]), abs4(row[1]));
+                    m = max4(m, m >> 16);
+                    m = max4(m, m >> 8) & 255u;
+                    if (m > peak) peak = m;
+                    clips += (m >= 122u);
                     p += 64u;
                     if (p >= rn) p -= rn;
                 }
@@ -234,6 +247,15 @@ static void rk_cp_main(uint32_t stock_rbar12, uint32_t stock_rasr12)
             if (clips > 0xffffu) clips = 0xffffu;
             diag[RK_CP_D_CLIP] = (clips << 16) | peak;
         }
+        /* Include telemetry in the service time before publishing completion. */
+        uint32_t cycles = CP_REG(0xe0001004u) - c0;
+        diag[RK_CP_D_CP_CYCLES] = cycles;
+        if (cycles > diag[RK_CP_D_CP_CYCLES_MAX]) diag[RK_CP_D_CP_CYCLES_MAX] = cycles;
+        if (job->count == QUAD_BLOCK && !job->error &&
+            (!diag[RK_CP_D_CP_CYCLES_MIN] || cycles < diag[RK_CP_D_CP_CYCLES_MIN]))
+            diag[RK_CP_D_CP_CYCLES_MIN] = cycles;
+        diag[RK_CP_D_CP_COUNT] = diag[RK_CP_D_CP_COUNT] + 1u;
+        diag[RK_CP_D_CP_SAMPLES] = job->count;
         done = request;
         __atomic_store_n(&job->done, done, __ATOMIC_RELEASE);
     }

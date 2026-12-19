@@ -58,6 +58,17 @@ int main(void){
     }
     quad8_lanes(w,lanes);
     if(trial%4==3 || (trial>=120 && trial%4==2)) lanes[4]=(uint32_t)(uint16_t)rnd(32767)|((uint32_t)(uint16_t)rnd(32767)<<16);
+    /* Include every short 20 MHz remainder, checking the first
+     * untouched output word as well as the final previous sample. */
+    if (avg && trial < 33) {
+      unsigned len = (unsigned)trial / 2;
+      uint32_t prev = 123u, ref = prev;
+      iqa[len] = 0xabcdef01u;
+      quad8_iq_avg(rec, iqa, len, lanes, &prev);
+      if (len) quad8_iq_avg_ref(rec, iqb, len, lanes, &ref);
+      if (prev != ref || memcmp(iqa, iqb, len * 4) || iqa[len] != 0xabcdef01u)
+        return 1;
+    }
     unsigned n=N-(trial%5);
     uint32_t p1=0x11112222u, p2=p1;
     if(avg){ quad8_iq_avg(rec,iqa,n,lanes,&p1); quad8_iq_avg_ref(rec,iqb,n,lanes,&p2);} else { quad8_iq(rec,iqa,n,lanes,&p1); quad8_iq_ref(rec,iqb,n,lanes,&p2);}

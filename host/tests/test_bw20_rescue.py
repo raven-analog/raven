@@ -255,8 +255,10 @@ def test_bw20_and_rescue_integration_invariants():
     assert 'starts_with(line, "set-bw ")' in daemon
     assert "bw_cap_20=" in daemon and "bw_trips=" in daemon
 
-    # 3. 10 MHz stays the default until 20 MHz is HW-qualified; RF BW is separable from Picture
-    assert "c->rf_bw = 0;" in conf
+    # 3. The local receiver only accepts manual bandwidth selection.
+    assert "RK_BW_MODE_AUTO" not in daemon and "rk_bw_ctrl_tick(" not in daemon
+    assert "Auto Rescue" not in ui_c
+    assert "c->rf_bw = 1;" in conf
     assert "rf_bw=%s" in conf
     assert "set-bw %s" in view
     assert "RAVEN_RX_RF_BW" in ui_h and '"RF Bandwidth"' in ui_c
