@@ -61,7 +61,7 @@
 .text
 // quad8_iq(rec r0, out r1, n r2, lanes r3, previous [sp]); n > 0 any count. Writes n combined
 // samples (Im << 16 | Re, int16), 4 bytes each. 10 MHz (avg=0) stays untouched; 20 MHz (avg=1)
-// unrolls 2 samples per 32-byte cache line with bias in r12 (1 PLD per cache line, no stack loads).
+// unrolls 4 samples across two 32-byte cache lines with bias in r12 (1 PLD per cache line, no stack loads).
 .macro kernel_iq name, avg
 .p2align 3
 .global \name
@@ -89,14 +89,24 @@
     .else
     ldr r12, [r3, #16]
     ldm r3, {r4-r7}
-    lsrs lr, r2, #1
+    // C is bit 1 of n. Enter halfway for an extra pair, leaving bit 0
+    // in r2 for the existing one-sample tail (also handles n == 1).
+    lsrs lr, r2, #2
+    bcc .Lgroups\@
+    add.w lr, lr, #1
+    b .Lpair\@
+.Lgroups\@:
     beq .Ltail\@
-.Lloop2\@:
+.Lloop4\@:
+    pld [r0, #192]
+    sample8 r3, 1, 1
+    sample8 r3, 1, 1
+.Lpair\@:
     pld [r0, #192]
     sample8 r3, 1, 1
     sample8 r3, 1, 1
     subs lr, lr, #1
-    bne .Lloop2\@
+    bne .Lloop4\@
 .Ltail\@:
     tst r2, #1
     beq .Ldone\@
