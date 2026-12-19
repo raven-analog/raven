@@ -54,12 +54,18 @@ static inline void cp_dcache_inv(uintptr_t a, uint32_t n)
     uintptr_t end = a + n;
     a &= ~(uintptr_t)31u;
     __asm__ volatile("dsb sy" ::: "memory");
-    while (a + 128u <= end) {
+    /* Eight lines per iteration. Keep the final partial line and
+     * each side of a ring wrap inside its own requested span. */
+    while (a + 256u <= end) {
         *dcimvac = (uint32_t)a;
         *dcimvac = (uint32_t)(a + 32u);
         *dcimvac = (uint32_t)(a + 64u);
         *dcimvac = (uint32_t)(a + 96u);
-        a += 128u;
+        *dcimvac = (uint32_t)(a + 128u);
+        *dcimvac = (uint32_t)(a + 160u);
+        *dcimvac = (uint32_t)(a + 192u);
+        *dcimvac = (uint32_t)(a + 224u);
+        a += 256u;
     }
     for (; a < end; a += 32u)
         *dcimvac = (uint32_t)a;
