@@ -15,17 +15,19 @@ the highest quality that can still fit the next safe write window.
   active fetch/prefetch window. Keep generation pinning, stock clock qualification,
   cost high-water guards, and coherent whole-field fallback.
 
-On G3, Receiver → Next session defaults to JIT. Legacy low_latency values
+On G3, Receiver → Display defaults to JIT. Legacy low_latency values
 0–3 still select JIT. N3 retains whole-field presentation. The JIT path
 ignores legacy IPC overrides and leaves panel timing and PLL alone.
 
-Experimental Safe Beam uses a separate setting for NTSC (4, 59.94 Hz)
-and PAL (5, 50 Hz). Reopen analog to apply it. Each VIDEO0 open attempts
-one direct timing change before presentation. Closing VIDEO0 (including
-Album pause) restores stock timing. A failed timing check or mismatched
-source uses whole fields. There is no automatic panel standard switch.
-Acquisition and recovery use whole fields while the PLL slews at up to
-±100 ppm. Large phase offsets can take over a minute to settle. If trim
+Experimental Safe Beam (4) applies on menu close. It opens at 59.94 Hz
+unless PAL is selected or detected when entering from JIT. Only change
+between 50 and 59.94 Hz after 16 distinct fields with matching camera
+cadence and source geometry. Each change attempts one direct timing write,
+without blanking or passing through 100 Hz. Failed timing checks leave
+whole-field presentation active. JIT entry or VIDEO0 close (including
+Album pause) restores stock timing. Acquisition and recovery use whole
+fields. Trim is limited to ±100 ppm with a maximum step of 1 ppm per refresh.
+After 1.2 s without phase feedback, only the filtered frequency estimate applies. Large phase offsets can take over a minute to settle. If trim
 is unavailable or the source drifts too fast, stripe racing may never lock.
 Validate on G3 with a probe before flight, including signal loss, reacquisition,
 switching standards, Album resume and return to digital.

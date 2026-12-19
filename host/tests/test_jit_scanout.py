@@ -627,7 +627,7 @@ def test_jit_invariants_and_isolation():
     assert "JIT 100Hz" in ui_c
     assert '"Double Buffer"' not in ui_c and "RAVEN_RX_DISPLAY" in ui_c
     assert '"/beam_racing"' not in view_c
-    assert "const int use_beam = fixed_height ? RK_LAT_BEAM : session.low_latency;" in view_c
+    assert "int use_beam = fixed_height ? RK_LAT_BEAM : session.low_latency;" in view_c
     assert "v0_double_buffer = 0;" in view_c
     assert "start_jit_mode" in view_c and "v0_jit_worker_start" in view_c
 

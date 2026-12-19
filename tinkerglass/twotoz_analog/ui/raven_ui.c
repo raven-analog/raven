@@ -364,9 +364,8 @@ void raven_draw_receiver(tg_ui *ui, const raven_model *m, int sel)
 #ifdef RK_N3
     row(ui, MENU_X, y, MENU_W, ROW_H, "Display", "Standard", ROW_PLAIN, 0, RV_MUTED);
 #else
-    const char *lat_val = m->beam == 4 ? "Safe Beam 59.94Hz" :
-                          m->beam == 5 ? "Safe Beam 50Hz" : "JIT 100Hz";
-    row(ui, MENU_X, y, MENU_W, ROW_H, "Next session", lat_val,
+    const char *lat_val = m->beam == 4 ? "Safe Beam" : "JIT 100Hz";
+    row(ui, MENU_X, y, MENU_W, ROW_H, "Display", lat_val,
         ROW_CHOICE, sel == RAVEN_RX_DISPLAY, RV_TEXT);
 #endif
     y += ROW_H;

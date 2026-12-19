@@ -996,16 +996,16 @@ static int run_video0_loop(struct menu_start *start, int lock_fd)
 
     stock_ui_stop();      /* N3: own VIDEO0 (no-op when the mod runs us inside dji_glasses) */
 
-    struct v0_beam_state beam = {.clock_fd = -1, .cmd_fd = -1, .pipe_wr = -1};
+    struct v0_beam_state beam = {.wake_out_fd = -1, .wake_in_fd = -1, .clock_fd = -1, .cmd_fd = -1, .pipe_wr = -1};
     struct v0_jit_state jit = {.clock_fd = -1, .pipe_wr = -1, .wake_in_fd = -1, .wake_out_fd = -1};
     unsigned beam_height = 0u;
     uint32_t beam_shown = 0u;
     struct v0_aspect aspect = {0};
     rk_conf_t session;
     (void)rk_conf_load(&session);
-    const unsigned fixed_height = session.low_latency == RK_LAT_SAFE_NTSC ? 240u :
-                                  session.low_latency == RK_LAT_SAFE_PAL ? 288u : 0u;
-    const int use_beam = fixed_height ? RK_LAT_BEAM : session.low_latency;
+    unsigned fixed_height = session.low_latency == RK_LAT_SAFE ? (session.std == 2 ? 288u : 240u) : 0u;
+    int use_beam = fixed_height ? RK_LAT_BEAM : session.low_latency;
+    struct v0_standard_watch standard = {0};
     v0_double_buffer = 0;
     int threads_fd = open(RK_ANALOG_IPC "/scale_threads", O_RDONLY | O_CLOEXEC);
     char threads_setting = '2';
@@ -1188,6 +1188,34 @@ static int run_video0_loop(struct menu_start *start, int lock_fd)
             update_osd(1);
             #endif
         }
+        /* Settle menu edits before switching workers. Never restart on loss of lock. */
+        unsigned requested = fixed_height;
+#ifndef RK_NO_RAVEN_MENU
+        if (vm.ready && !vm.open && session.low_latency != vm.m.beam) {
+            session.low_latency = rk_latency_normalize(vm.m.beam);
+            requested = session.low_latency == RK_LAT_SAFE ?
+                (vm.conf.std == 2 || (!vm.conf.std && native_frame && native_frame->hdr.h == 288u)
+                    ? 288u : 240u) : 0u;
+        }
+#endif
+        if (fixed_height && requested && shared_canvas && V0.active && status > 0) {
+            unsigned h = native_frame && native_frame->hdr.mode == MODE_ANALOG ? native_frame->hdr.h : 0u;
+            requested = v0_confirm_standard(&standard, fixed_height, h,
+                __atomic_load_n(&shared_canvas->beam.field_ns, __ATOMIC_ACQUIRE),
+                canvas_sequence(), loop_us);
+        }
+        if (requested != fixed_height) {
+            if (fixed_height) stop_beam_mode(&beam);
+            else stop_jit_mode(&jit);
+            fixed_height = requested;
+            standard = (struct v0_standard_watch){0};
+            beam_height = 0;
+            use_beam = fixed_height ? RK_LAT_BEAM : RK_LAT_JIT;
+            if (V0.active && shared_canvas) {
+                if (fixed_height) start_beam_mode(&beam, fixed_height, use_beam);
+                else start_jit_mode(&jit);
+            }
+        }
         if (native_frame) {
             unsigned mode = 2;
 #ifndef RK_NO_RAVEN_MENU
@@ -1197,7 +1225,7 @@ static int run_video0_loop(struct menu_start *start, int lock_fd)
                 ? native_frame->hdr.h : 0;
             unsigned was_cropped = aspect.crop;
             /* Automatic zoom needs a whole-field read. Keep the uncropped
-             * 4:3 view in JIT Auto so letterbox detection cannot switch paths. */
+             * 4:3 view in JIT and Safe Beam Auto so letterbox detection cannot switch paths. */
             if (use_beam && !mode) mode = 1;
             v0_aspect_update(&aspect, mode, native_frame->hdr.freq_mhz, h, native_frame->pixels.y);
             if (fixed_height && beam.state_mu_init) {

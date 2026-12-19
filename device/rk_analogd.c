@@ -949,6 +949,13 @@ static void beam_offer_row(const struct rk_cvbs_line *l, unsigned slot_idx,
 {
     int locked = l->hsync_locked && ldi(&g_stream_synced);
     int enabled = ld_acq(&g_shared_canvas->beam.enabled) != 0u;
+    /* Invalidate stale rate evidence on loss or a change of standard.
+     * The camera estimator runs independently of the display stripe ring. */
+    if (g_beam_enabled && row == 0u && (!locked ||
+        (g_beam_rate.have_origins && g_beam_rate.is_pal != (height == 288u)))) {
+        rk_beam_rate_reset(&g_beam_rate);
+        __atomic_store_n(&g_shared_canvas->beam.field_ns, 0u, __ATOMIC_RELEASE);
+    }
     if (g_beam_enabled && locked && (height == 240u || height == 288u))
         beam_update_camera_rate(l, row, height);
     /* Wait for clean camera lock before starting; once enabled, keep streaming through

@@ -209,7 +209,8 @@ struct v0_beam_state {
     pthread_mutex_t mu;
     struct rk_pll_trim pll;
     struct v0_beam_cmd pend_cmd;
-    double pll_trim_req;
+    double pll_trim_req, hold_ppm;
+    uint64_t phase_sample_us;
     double pll_clock_ppm;
     volatile int stop_req;
     struct rk_beam_clock clock;
@@ -226,7 +227,8 @@ struct v0_beam_state {
     unsigned rendered_y, rendered_uv;   /* already-rendered output rows for current beam field */
     int mode;                           /* 0=off, 1=safe genlock, 2=beam racing */
     int handover;                       /* V0_BEAM_WHOLE, V0_BEAM_ARMING, V0_BEAM_RACING */
-    unsigned fixed_height; /* Safe Beam: immutable until VIDEO0 closes */
+    int have_fit;
+    unsigned fixed_height; /* Safe Beam: immutable for this worker */
     int seed, failed, tracing, panel_sync_allowed;
     int fail_reason;                    /* 0=none, 1=eof, 2=tmo, 3=ack0, 4=hv, 5=syncs */
     int32_t last_missed_us;
@@ -244,6 +246,16 @@ struct v0_beam_state {
     uint32_t worker_height;
     uint32_t last_fwd_seq;
 };
+
+/* Caller holds mu. Two normal 30-field PAL windows without phase evidence
+ * expire a pull request even if the decoder has stopped publishing entirely. */
+static double v0_beam_trim_target(const struct v0_beam_state *beam, uint64_t now)
+{
+    if (beam->fixed_height && (!beam->phase_sample_us ||
+        (now > beam->phase_sample_us && now - beam->phase_sample_us > 1200000u)))
+        return beam->hold_ppm;
+    return beam->pll_trim_req;
+}
 
 /* In-process single-handle V0.disp pacer thread: eliminates dual-display fights and SIGKILL
  * blackouts, filters VSync wake jitter, and slews media0_pll for continuous hardware genlock. */
@@ -349,7 +361,7 @@ static void *v0_beam_clock_thread(void *arg)
 
         if (beam->pll.reg && period > 12000u) {
             pthread_mutex_lock(&beam->mu);
-            trim_target = beam->pll_trim_req;
+            trim_target = v0_beam_trim_target(beam, now);
             pthread_mutex_unlock(&beam->mu);
             double d = trim_target - beam->pll_clock_ppm;
             if (d > RK_BEAM_PLL_STEP_PPM) d = RK_BEAM_PLL_STEP_PPM;
@@ -382,6 +394,32 @@ static void v0_beam_release_stage(struct v0_beam_state *beam)
         v0_return_free_buf(beam->stage);
         beam->stage = NULL;
     }
+}
+
+/* Require consistent source dimensions AND camera cadence across distinct
+ * fields. A held field, snow or a brief misclassification cannot change mode. */
+struct v0_standard_watch {
+    uint32_t seq;
+    unsigned count;
+    uint64_t last_us;
+};
+
+static unsigned v0_confirm_standard(struct v0_standard_watch *watch, unsigned active,
+                                     unsigned h, uint32_t ns, uint32_t seq, uint64_t now)
+{
+    if (!seq || h == active ||
+        !((h == 240 && ns >= 16590000u && ns <= 16780000u) ||
+          (h == 288 && ns >= 19900000u && ns <= 20100000u))) {
+        watch->count = 0;
+        return active;
+    }
+    if (seq == watch->seq) return active;
+    if (now - watch->last_us > 60000u) watch->count = 0;
+    watch->last_us = now;
+    watch->seq = seq;
+    if (++watch->count < 16u) return active;
+    watch->count = 0;
+    return h;
 }
 
 /* Only called before starting the clock worker. No blanking or retries. */
@@ -522,7 +560,7 @@ static void v0_beam_stop(struct v0_beam_state *beam, struct rk_beam_ring *ring)
     if (beam->pipe_wr >= 0) close(beam->pipe_wr);
     if (beam->clock_fd >= 0) close(beam->clock_fd);
     rk_pll_trim_close(&beam->pll);
-    v0_restore_panel_mode();
+    /* VIDEO0 close or JIT entry restores stock. PAL/NTSC go directly to the new rate. */
     *beam = (struct v0_beam_state){.clock_fd = -1, .cmd_fd = -1, .pipe_wr = -1,
                                     .wake_in_fd = -1, .wake_out_fd = -1};
 }
@@ -621,7 +659,13 @@ static void v0_beam_handle_window_decision(struct v0_beam_state *beam, struct rk
     if (beam->fixed_height && beam->pacer.pll_locked) {
         uint32_t ns = __atomic_load_n(&ring->field_ns, __ATOMIC_RELAXED);
         int32_t skew = __atomic_load_n(&ring->skew_ppm_x100, __ATOMIC_RELAXED);
+        /* Low-pass the source frequency separately from phase correction.
+         * Never integrate a stripe scheduling delay into the camera estimate. */
+        double prior = beam->pacer.pll_fit_ppm;
         rk_beam_pacer_set_pll_fit(&beam->pacer, beam->set_h, beam->set_v, ns, skew);
+        if (beam->have_fit)
+            beam->pacer.pll_fit_ppm = prior + 0.125 * (beam->pacer.pll_fit_ppm - prior);
+        if (ns) beam->have_fit = 1;
     }
     if (beam->fixed_height && (beam->pacer.need_phase_sync || beam->pacer.fallback_whole)) {
         /* Return to whole fields and slew towards the nearest usable phase.
@@ -638,6 +682,8 @@ static void v0_beam_handle_window_decision(struct v0_beam_state *beam, struct rk
     }
     if (beam->clock_thread_up && beam->pacer.pll_locked) {
         pthread_mutex_lock(&beam->mu);
+        beam->hold_ppm = beam->pacer.pll_fit_ppm;
+        beam->phase_sample_us = v0_now_us();
         beam->pll_trim_req = beam->pacer.pll_trim_ppm;
         pthread_mutex_unlock(&beam->mu);
     }
@@ -799,7 +845,7 @@ static void v0_beam_update(struct v0_beam_state *beam, struct rk_beam_ring *ring
             rk_beam_pacer_mark_synced(&beam->pacer);
         beam->pending_op = V0_BEAM_CMD_NONE;
     }
-    if (height != 240u && height != 288u) {
+    if (!beam->fixed_height && height != 240u && height != 288u) {
         beam->syncing_since = 0;
         if (beam->front) v0_beam_release_front(beam);
         return;
@@ -843,9 +889,17 @@ static void v0_beam_update(struct v0_beam_state *beam, struct rk_beam_ring *ring
 
     uint32_t field_ns = __atomic_load_n(&ring->field_ns, __ATOMIC_RELAXED);
 
-    if (beam->fixed_height && (height != beam->fixed_height ||
+    if (beam->fixed_height && (!field_ns || height != beam->fixed_height ||
         !rk_beam_clock_matches(&beam->clock, height))) {
-        v0_beam_release_front(beam);
+        /* Hold frequency, never a saturated phase catch-up command, through RF loss. */
+        if (beam->tracing) {
+            v0_beam_disarm(beam, ring, 0, 0);
+            if (beam->clock_thread_up && beam->pacer.pll_locked) {
+                pthread_mutex_lock(&beam->mu);
+                beam->pll_trim_req = beam->pacer.pll_fit_ppm;
+                pthread_mutex_unlock(&beam->mu);
+            }
+        }
         rk_beam_pacer_reset_signal(&beam->pacer);
         return;
     }

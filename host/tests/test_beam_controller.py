@@ -219,14 +219,31 @@ int main(void) {
             assert(!safe.pacer.need_phase_sync && !safe.pacer.phase_aligned);
             assert(sign * safe.pacer.pll_trim_ppm == RK_BEAM_PLL_MOST_PPM);
         }
+        safe.pll_trim_req = 100.0;
+        safe.hold_ppm = -15.0;
+        safe.phase_sample_us = 1000000u;
+        assert(v0_beam_trim_target(&safe, 1600000u) == 100.0);
+        assert(v0_beam_trim_target(&safe, 2300000u) == -15.0);
+        struct v0_standard_watch watch = {0};
+        unsigned other = 528 - h;
+        uint32_t ns = other == 288 ? 20000000u : 16683333u;
+        for (unsigned i = 1; i < 40; ++i) {
+            assert(v0_confirm_standard(&watch, h, other, ns, 1, i * 20000u) == h);
+            assert(v0_confirm_standard(&watch, h, other, 0, i, i * 20000u) == h);
+        }
+        for (unsigned i = 1; i <= 16; ++i)
+            assert(v0_confirm_standard(&watch, h, other, ns, i + 50, 900000u + i * 20000u)
+                   == (i == 16 ? other : h));
         unsigned heights[] = {h, 0, 528 - h, h};
         for (unsigned i = 0; i < 4; ++i) {
             g_msg_r = g_msg_w = 0;
             g_now_us = 10000000u * (i + 1);
             push_clock_msg(g_now_us - 10, period);
+            sr.field_ns = heights[i] ? period * 1000 : 0;
             sr.reset++;
             v0_beam_update(&safe, &sr, heights[i]);
             assert(!safe.pending_op && !safe.cooldown_until);
+            assert(safe.tracing == (heights[i] == h));
         }
         v0_beam_disarm(&safe, &sr, 1, 1);
         assert(writes_count == 1 && !restores && !sr.panel_syncs);
