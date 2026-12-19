@@ -71,6 +71,18 @@ static uint32_t quad_seed(struct quad_state *state)
 int32_t quad8_bias_q8 = QUAD8_BIAS_Q8;
 #endif
 
+/* Each signed ADC byte becomes the high byte of a Q8 halfword.
+ * With a fractional bias in [0,255] neither half carries into its neighbour.
+ * Complement negative halves independently, just as in the scalar peak OR. */
+static inline uint32_t probe20(uint32_t iq, uint32_t *peak)
+{
+    uint32_t pair = ((iq & 255u) << 8) | ((iq & 0xff00u) << 16)
+                  | ((uint32_t)quad8_bias_q8 * 0x10001u);
+    uint32_t signs = (pair >> 15) & 0x10001u;
+    *peak |= pair ^ (signs * 0xffffu);
+    return pair;
+}
+
 uint32_t quad8_weights(struct quad_state *state, const uint32_t *rec,
                        unsigned samples, unsigned stride_words)
 {
@@ -95,6 +107,18 @@ uint32_t quad8_weights(struct quad_state *state, const uint32_t *rec,
             if ((uint8_t)word || (uint8_t)(word >> 8)) { any = 1u; break; }
         }
         if (!any) dead |= 1u << a;
+    }
+    if (stride_words == 4 && !dead && (uint32_t)quad8_bias_q8 <= 255u) {
+        uint32_t peak_pair = 0;
+        for (unsigned k = 0; k < POINTS; ++k) {
+            uint32_t lo = sample[k * step], hi = sample[k * step + 1];
+            probes[k][0] = probe20(lo, &peak_pair);
+            probes[k][1] = probe20(lo >> 16, &peak_pair);
+            probes[k][2] = probe20(hi, &peak_pair);
+            probes[k][3] = probe20(hi >> 16, &peak_pair);
+        }
+        peak_input = (peak_pair & 0xffffu) | (peak_pair >> 16);
+        return quad_weights_probes(state, probes, peak_input);
     }
     for (unsigned k = 0; k < POINTS; ++k) {
         for (unsigned a = 0; a < 4; ++a) {
