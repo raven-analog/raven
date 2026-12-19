@@ -231,6 +231,7 @@ struct v0_beam_state {
     int mode;                           /* 0=off, 1=safe genlock, 2=beam racing */
     int handover;                       /* V0_BEAM_WHOLE, V0_BEAM_ARMING, V0_BEAM_RACING */
     int have_fit;
+    unsigned recovery_fields;
     unsigned fixed_height; /* Safe Beam: immutable for this worker */
     int seed, failed, tracing, panel_sync_allowed;
     int fail_reason;                    /* 0=none, 1=eof, 2=tmo, 3=ack0, 4=hv, 5=syncs */
@@ -436,21 +437,51 @@ static unsigned v0_confirm_standard(struct v0_standard_watch *watch, unsigned ac
     return h;
 }
 
+/* The first stripe starts at zero, later stripes inherit the previous
+ * scaler support boundary. Budget the tightest luma/chroma deadline. */
+static uint32_t v0_scaler_margin(unsigned height, unsigned rows, uint32_t ns)
+{
+    if (!rows || (height != 240u && height != 288u)) return 0;
+    double period = ns * 0.001;
+    double line = period / (height == 240u ? 262.5 : 312.5);
+    double margin = 0;
+    for (unsigned row = RK_BEAM_ROWS; row < height; row += RK_BEAM_ROWS) {
+        /* Negative shift gives the earliest luma boundary. */
+        unsigned y = rk_scale_ready_bottom(row, height, V0_PANEL_H, -3);
+        unsigned uv = 2u * rk_scale_ready_bottom(row / 2, height / 2, V0_PANEL_H / 2, 0);
+        unsigned top = y < uv ? y : uv;
+        double deficit = row * line - top * period / rows;
+        if (deficit > margin) margin = deficit;
+    }
+    return (uint32_t)(margin + 0.5);
+}
+
 /* Only called before starting the clock worker. No blanking or retries. */
 static int v0_beam_fixed_start(struct v0_beam_state *beam, unsigned height)
 {
     uint32_t check[64] = {0};
     beam->fixed_height = height;
-    if (!V0.timing_ready || !V0H.timing_set || !V0H.timing_get ||
-        !rk_beam_choose_timing_mode(height, 0, 0, 0, 1, &beam->set_h, &beam->set_v))
-        return 0;
-    beam->transition = (height == 288u) + (V0.timing_modified ? 2u : 0u);
+    if (!V0.timing_ready || !V0H.timing_set || !V0H.timing_get) return 0;
     const struct rk_beam_ring *ring = beam->startup_ring;
-    if (ring) {
-        uint32_t ns = __atomic_load_n(&ring->field_ns, __ATOMIC_ACQUIRE);
-        uint32_t ready = __atomic_load_n(&ring->first_ready_us, __ATOMIC_ACQUIRE);
-        uint32_t wait = rk_safe_start_wait((uint32_t)v0_now_us(), ready, ns, height,
-                                           beam->set_v, v0_start_delay[beam->transition]);
+    uint32_t ns = ring ? __atomic_load_n(&ring->field_ns, __ATOMIC_ACQUIRE) : 0;
+    uint32_t ready = ring ? __atomic_load_n(&ring->first_ready_us, __ATOMIC_ACQUIRE) : 0;
+    int32_t skew = ring ? __atomic_load_n(&ring->skew_ppm_x100, __ATOMIC_RELAXED) : 0;
+    uint32_t nominal = height == 288u ? 20000000u : 16683333u;
+    /* field_ns requires eight validated camera pairs. Reject stale or
+     * mismatched evidence before selecting the one permitted timing. */
+    int fresh = ready && (uint32_t)v0_now_us() - ready <= 2u * (nominal / 1000u) &&
+                ns >= nominal - nominal / 200u && ns <= nominal + nominal / 200u &&
+                skew >= -RK_BEAM_MAX_SKEW_PPM_X100 && skew <= RK_BEAM_MAX_SKEW_PPM_X100;
+    if (!rk_beam_choose_timing_mode(height, fresh ? ns : 0, fresh ? skew : 0,
+                                    0, 1, &beam->set_h, &beam->set_v)) return 0;
+    beam->transition = (height == 288u) + (V0.timing_modified ? 2u : 0u);
+    if (fresh) {
+        uint32_t corrected = (uint32_t)(ns * (1.0 + skew * 1.0e-8) + 0.5);
+        uint32_t margin = v0_scaler_margin(height, beam->set_v, corrected);
+        uint32_t period = (corrected + 500u) / 1000u;
+        uint32_t offset = v0_start_delay[beam->transition] + period - margin;
+        uint32_t wait = rk_safe_start_wait((uint32_t)v0_now_us(), ready, corrected, height,
+                                           beam->set_v, offset);
         if (wait) usleep(wait);
     }
     V0.timing_modified = 1;
@@ -1012,7 +1043,7 @@ static void v0_beam_update(struct v0_beam_state *beam, struct rk_beam_ring *ring
 
         /* Phase-measurement mode prior to locking VSync phase & seeding `beam->front`:
          * pre-scale into a staging buffer so pacer measures real scale + flush cost. */
-        if (!beam->pacer.phase_aligned) {
+        if (!beam->pacer.phase_aligned || beam->recovery_fields) {
             if (!row) {
                 v0_beam_release_stage(beam);
                 beam->stage = v0_borrow_free_buf();
@@ -1021,6 +1052,12 @@ static void v0_beam_update(struct v0_beam_state *beam, struct rk_beam_ring *ring
                 beam->rendered_y = 0u;
                 beam->rendered_uv = 0u;
                 rk_beam_pacer_begin_field(&beam->pacer);
+            }
+            if (beam->fixed_height && (!beam->stage || field != beam->field || row != beam->next_row)) {
+                v0_beam_release_stage(beam);
+                beam->aborted_field = field;
+                rk_beam_consume(ring);
+                continue;
             }
             if (beam->stage && field == beam->field && row == beam->next_row && has_write) {
                 if (!v0_beam_scale_stripe(beam, ring, beam->stage, field, slot, sgen,
@@ -1037,11 +1074,17 @@ static void v0_beam_update(struct v0_beam_state *beam, struct rk_beam_ring *ring
             rk_beam_consume(ring);
             if (end == height) {
                 v0_beam_release_stage(beam);
-                if (v0_finish_field(beam)) {
-                    v0_beam_handle_window_decision(beam, ring, height);
-                    if (beam->pacer.phase_aligned && !beam->front)
-                        beam->seed = 1;
+                if (beam->recovery_fields) {
+                    int32_t lead = beam->pacer.cur_min_lead;
+                    if (lead >= RK_BEAM_INIT_OK_MIN_US && lead <= RK_BEAM_INIT_OK_MAX_US)
+                        --beam->recovery_fields;
+                    else
+                        beam->recovery_fields = 2;
                 }
+                if (v0_finish_field(beam))
+                    v0_beam_handle_window_decision(beam, ring, height);
+                if (beam->pacer.phase_aligned && !beam->recovery_fields && !beam->front)
+                    beam->seed = 1;
             }
             continue;
         }
@@ -1134,9 +1177,13 @@ static void v0_beam_update(struct v0_beam_state *beam, struct rk_beam_ring *ring
                 __atomic_add_fetch(&ring->late_stripes, 1u, __ATOMIC_RELAXED);
                 rk_beam_consume(ring);
                 v0_beam_release_front(beam);
-                int32_t aim = beam->pacer.aim_lead_us;
-                rk_beam_pacer_reset_signal(&beam->pacer);
-                rk_beam_pacer_set_aim(&beam->pacer, aim + RK_BEAM_ADAPT_UP_STEP);
+                /* A render miss invalidates this field, not the clock fit.
+                 * Recheck two complete staged fields before touching the front. */
+                beam->aborted_field = field;
+                beam->recovery_fields = 2;
+                beam->pacer.clean_windows = 0;
+                rk_beam_pacer_begin_field(&beam->pacer);
+                rk_beam_pacer_set_aim(&beam->pacer, beam->pacer.aim_lead_us + RK_BEAM_ADAPT_UP_STEP);
                 return;
             }
             /* Keep scaling/writing through the late stripe to avoid mid-field abort glitches;

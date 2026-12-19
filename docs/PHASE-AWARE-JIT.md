@@ -74,3 +74,24 @@ The previous hard-resync policy is excluded from Safe Beam decisions.
 Host simulation covers both field rates, initial phase errors from −5 to
 +5 ms, and −40/0/+40 ppm offsets assuming an accurate rate estimate.
 Validate startup and steady-state behavior separately on the physical panel.
+
+### Timing selection and recovery
+
+At an allowed mode change, use the measured field duration and radio skew
+only with a matching standard and a first-stripe timestamp at most two
+fields old. Otherwise use nominal timing. Phase placement includes the
+largest geometric deficit across all eight-row stripes, using both the
+luma and chroma scaler support boundaries. The estimate excludes execution
+time. Check actual scanout and the selected totals on hardware.
+
+During acquisition the available pull in each direction depends on the
+frequency fit. Compare the times to enter the initial lead window and to
+reach ±200 µs around the target. Prefer a different direction only when
+both estimates improve by over a second. Only the existing slew-limited
+PLL request changes. No extra timing writes are scheduled.
+
+A missed active write deadline releases the front, skips the broken field
+and retains the PLL fit and phase history. Require two complete staged
+fields within the acquisition lead window before requesting a fresh front.
+Actual RF or clock loss still invalidates phase confidence. Front ownership
+and stripe deadlines must still pass before active writing resumes.

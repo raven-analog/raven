@@ -288,6 +288,26 @@ int main(void) {
         v0_beam_disarm(&safe, &sr, 1, 1);
         assert(writes_count == 1 && !restores && !sr.panel_syncs);
     }
+    struct rk_beam_pacer route;
+    rk_beam_pacer_init(&route);
+    route.pll_fit_ppm = 40;
+    route.last_third_lead = 8600;
+    assert(rk_safe_predict(&route, 16683, 0) == -100.0);
+    route.phase_aligned = 1;
+    route.last_third_lead = 1600;
+    assert(rk_safe_predict(&route, 16683, 40) == 40.0);
+    assert(v0_scaler_margin(240, 1178, 16683333) == 197);
+    assert(v0_scaler_margin(288, 1171, 20000000) == 205);
+
+    struct rk_beam_ring measured = {.field_ns = 16682666u, .first_ready_us = 990000u};
+    struct v0_beam_state startup = {.startup_ring = &measured};
+    g_now_us = 1000000u;
+    writes_count = 0;
+    assert(v0_beam_fixed_start(&startup, 240));
+    assert(startup.set_h == 3362 && startup.set_v == 1179 && writes_count == 1);
+    g_now_us += 100000;
+    assert(v0_beam_fixed_start(&startup, 240));
+    assert(startup.set_h == 3365 && startup.set_v == 1178 && writes_count == 2);
     V0.timing_ready = 0;
     g_now_us = 0;
     /* 1. Large +10ms PLL-locked offset triggers resync within 2 windows (~1.2s) instead of 80s slew,
@@ -415,6 +435,37 @@ int main(void) {
     assert(hring.shown == 2u);
     assert(g_stage_pushes == 1u); /* Field 2 went directly to beam front, not stage! */
 
+    /* A real late stripe drops ownership, preserves the fit/window, and
+     * qualifies the renderer again after two complete staged fields. */
+    hbeam.fixed_height = 240;
+    hring.field_ns = 16683333;
+    hbeam.pacer.pll_locked = 1;
+    hbeam.pacer.pll_fit_ppm = 17;
+    hbeam.pacer.window_count = 6;
+    unsigned before = g_scale_calls;
+    g_msg_r = g_msg_w = 0;
+    push_clock_msg(race_edge, T);
+    for (unsigned r = 0; r <= 8; r += 8) {
+        g_now_us = r ? race_edge + T + 400u : race_edge + T - 1800u;
+        push_stripe(&hring, 3, r, r + 8, 240, 1, 1);
+        v0_beam_update(&hbeam, &hring, 240);
+    }
+    assert(!hbeam.front && g_scale_calls == before + 1);
+    assert(hbeam.pacer.phase_aligned && hbeam.pacer.window_count == 6);
+    assert(hbeam.pacer.pll_fit_ppm == 17 && hbeam.recovery_fields == 2);
+    for (unsigned f = 4; f <= 5; ++f) {
+        race_edge += T;
+        g_msg_r = g_msg_w = 0;
+        push_clock_msg(race_edge, T);
+        for (unsigned r = 0; r < 240; r += 8) {
+            g_now_us = race_edge + T - 1800u + r * 63556u / 1000u;
+            push_stripe(&hring, f, r, r + 8, 240, 1, 1);
+            v0_beam_update(&hbeam, &hring, 240);
+        }
+        assert(hbeam.seed == (f == 5));
+    }
+    assert(hbeam.pacer.window_count == 8 && !hring.panel_syncs);
+    hbeam.fixed_height = 0;
     /* Stalled Arming (>250ms from arming_started_us, even with fresh stage pushes advancing
      * arming_push_us) must still trigger the watchdog and release back to Whole-field cleanly. */
     hbeam.front = &front;
