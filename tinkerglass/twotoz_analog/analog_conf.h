@@ -132,10 +132,11 @@ typedef struct {
     int topbar;     /* OSD Mode: 0 off, 1 auto (default), 2 classic, 3 rapid */
     int picture;    /* docs/PICTURE-PLAN.md: 0 auto (default), 1 sharp, 2 rescue */
     int rf_bw;      /* 0: 10 MHz, 1: 20 MHz (default) */
-    int low_latency; /* legacy persisted field; G3 always uses stock 100 Hz JIT */
+    int low_latency; /* display choice for next session */
 } rk_conf_t;
 
-enum { RK_LAT_DOUBLE = 0, RK_LAT_GENLOCK = 1, RK_LAT_BEAM = 2, RK_LAT_JIT = 3 };
+enum { RK_LAT_DOUBLE = 0, RK_LAT_GENLOCK = 1, RK_LAT_BEAM = 2, RK_LAT_JIT = 3,
+       RK_LAT_SAFE_NTSC = 4, RK_LAT_SAFE_PAL = 5 };
 
 /* Only G3 has a qualified JIT scan clock; N3 uses standard whole-field presentation.
  * Legacy low_latency values (including Double Buffer) migrate to JIT on G3. */
@@ -145,14 +146,15 @@ static inline int rk_latency_normalize(int mode)
 #ifdef RK_N3
     return RK_LAT_DOUBLE;
 #else
-    return RK_LAT_JIT;
+    return mode == RK_LAT_SAFE_NTSC || mode == RK_LAT_SAFE_PAL ? mode : RK_LAT_JIT;
 #endif
 }
 
 static inline int rk_latency_next(int mode, int dir)
 {
-    (void)dir;
-    return rk_latency_normalize(mode);
+    if (mode < RK_LAT_JIT || mode > RK_LAT_SAFE_PAL || !dir)
+        return rk_latency_normalize(mode);
+    return rk_latency_normalize(RK_LAT_JIT + (mode - RK_LAT_JIT + (dir > 0 ? 1 : 2)) % 3);
 }
 
 static inline const char *rk_rf_bw_name(int rf_bw)

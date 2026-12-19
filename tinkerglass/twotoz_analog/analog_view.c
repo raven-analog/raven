@@ -968,11 +968,11 @@ static void stop_beam_mode(struct v0_beam_state *beam)
     v0_beam_stop(beam, shared_canvas ? &shared_canvas->beam : NULL);
 }
 
-static void start_beam_mode(struct v0_beam_state *beam, int allow_panel_sync, int mode)
+static void start_beam_mode(struct v0_beam_state *beam, unsigned fixed_height, int mode)
 {
     stop_beam_mode(beam);
     if (mode <= 0 || mode >= 3 || !V0.active || !shared_canvas) return;
-    v0_beam_start_mode(beam, allow_panel_sync, mode);
+    v0_beam_start_mode(beam, fixed_height, mode);
     beam->frames = shared_canvas->frames;
     if (canvas_event >= 0 && v0_beam_worker_start(beam, canvas_event,
                                                   &shared_canvas->beam, &shared_canvas->front) == 0)
@@ -1001,7 +1001,11 @@ static int run_video0_loop(struct menu_start *start, int lock_fd)
     unsigned beam_height = 0u;
     uint32_t beam_shown = 0u;
     struct v0_aspect aspect = {0};
-    const int use_beam = rk_latency_normalize(RK_LAT_JIT);
+    rk_conf_t session;
+    (void)rk_conf_load(&session);
+    const unsigned fixed_height = session.low_latency == RK_LAT_SAFE_NTSC ? 240u :
+                                  session.low_latency == RK_LAT_SAFE_PAL ? 288u : 0u;
+    const int use_beam = fixed_height ? RK_LAT_BEAM : session.low_latency;
     v0_double_buffer = 0;
     int threads_fd = open(RK_ANALOG_IPC "/scale_threads", O_RDONLY | O_CLOEXEC);
     char threads_setting = '2';
@@ -1009,7 +1013,6 @@ static int run_video0_loop(struct menu_start *start, int lock_fd)
         v0_scale_one_thread = read(threads_fd, &threads_setting, 1) == 1 && threads_setting == '1';
         close(threads_fd);
     }
-    const int allow_panel_sync = 0; /* legacy paths are unreachable */
 
     if (v0_load_hal() < 0) {
         stock_ui_restore();
@@ -1036,7 +1039,7 @@ static int run_video0_loop(struct menu_start *start, int lock_fd)
         }
 #endif
         vm_init(&vm, logo);
-        vm.m.beam = use_beam;
+        vm.m.beam = session.low_latency;
         vm_lease_ready(&vm);   /* the lease, once taken, claims the 5D press */
     }
 #endif
@@ -1195,9 +1198,15 @@ static int run_video0_loop(struct menu_start *start, int lock_fd)
             unsigned was_cropped = aspect.crop;
             /* Automatic zoom needs a whole-field read. Keep the uncropped
              * 4:3 view in JIT Auto so letterbox detection cannot switch paths. */
-            if (use_beam == RK_LAT_JIT && !mode) mode = 1;
+            if (use_beam && !mode) mode = 1;
             v0_aspect_update(&aspect, mode, native_frame->hdr.freq_mhz, h, native_frame->pixels.y);
-            if (use_beam == RK_LAT_JIT && jit.state_mu_init && jit.worker_up) {
+            if (fixed_height && beam.state_mu_init) {
+                pthread_mutex_lock(&beam.state_mu);
+                v0_width = aspect.width;
+                v0_pq_level = rk_canvas_pq_level(native_frame->hdr.reserved[RK_CANVAS_PQ]);
+                if (!beam.front) v0_vshift = rk_canvas_pq_vshift(native_frame->hdr.reserved[RK_CANVAS_PQ]);
+                pthread_mutex_unlock(&beam.state_mu);
+            } else if (use_beam == RK_LAT_JIT && jit.state_mu_init && jit.worker_up) {
                 pthread_mutex_lock(&jit.state_mu);
                 v0_width = aspect.width;
                 v0_pq_level = rk_canvas_pq_level(native_frame->hdr.reserved[RK_CANVAS_PQ]);
@@ -1210,13 +1219,13 @@ static int run_video0_loop(struct menu_start *start, int lock_fd)
                 v0_vshift = rk_canvas_pq_vshift(native_frame->hdr.reserved[RK_CANVAS_PQ]);
             }
             /* Beam deadlines refer to uncropped panel rows. Zoom needs full fields. */
-            if (use_beam && shared_canvas && V0.active && !!was_cropped != !!aspect.crop) {
+            if (!fixed_height && use_beam && shared_canvas && V0.active && !!was_cropped != !!aspect.crop) {
                 if (aspect.crop) {
                     if (use_beam == 3) stop_jit_mode(&jit);
                     else stop_beam_mode(&beam);
                 } else {
                     if (use_beam == 3) start_jit_mode(&jit);
-                    else start_beam_mode(&beam, allow_panel_sync, use_beam);
+                    else start_beam_mode(&beam, fixed_height, use_beam);
                 }
             }
         }
@@ -1252,9 +1261,9 @@ static int run_video0_loop(struct menu_start *start, int lock_fd)
                     if (!stop_peek()) snprintf(failure, sizeof failure, "%s", v0_error);
                     break;
                 }
-                if (use_beam && shared_canvas && !aspect.crop) {
+                if (use_beam && shared_canvas && (!aspect.crop || fixed_height)) {
                     if (use_beam == 3) start_jit_mode(&jit);
-                    else start_beam_mode(&beam, allow_panel_sync, use_beam);
+                    else start_beam_mode(&beam, fixed_height, use_beam);
                 }
             }
             struct timespec now = {0};

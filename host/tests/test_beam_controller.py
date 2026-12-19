@@ -159,7 +159,15 @@ static struct {
     int (*timing_get)(void *, void *); int (*timing_set)(void *, void *);
 } V0H;
 static uint64_t v0_now_us(void) { return g_now_us; }
-static void v0_restore_panel_mode(void) {}
+static unsigned restores, writes_count;
+static uint32_t timing[64];
+static void v0_restore_panel_mode(void) { restores++; }
+static int set_timing(void *d, void *w) {
+    (void)d; writes_count++; memcpy(timing, w, sizeof timing); return 0;
+}
+static int get_timing(void *d, void *w) {
+    (void)d; memcpy(w, timing, sizeof timing); return 0;
+}
 static void v0_return_free_buf(v0_buf_t *b) { (void)b; }
 static void v0_retire_beam_front(v0_buf_t *b) { (void)b; }
 
@@ -190,6 +198,41 @@ static void push_stripe(struct rk_beam_ring *ring, uint32_t field, uint16_t row,
 }
 
 int main(void) {
+    V0.timing_ready = 1;
+    V0H.timing_set = set_timing;
+    V0H.timing_get = get_timing;
+    for (unsigned h = 240; h <= 288; h += 48) {
+        struct v0_beam_state safe = { .clock_fd = 10, .mode = 2 };
+        struct rk_beam_ring sr = {0};
+        unsigned period = h == 240 ? 16683 : 20000;
+        writes_count = restores = 0;
+        rk_beam_pacer_init(&safe.pacer);
+        rk_beam_pacer_set_pll(&safe.pacer, 1);
+        assert(v0_beam_fixed_start(&safe, h));
+        assert(safe.set_h * (uint64_t)safe.set_v * 1000 / RK_BEAM_PIXEL_KHZ >= period - 1);
+        assert(safe.set_h * (uint64_t)safe.set_v * 1000 / RK_BEAM_PIXEL_KHZ <= period + 1);
+        safe.clock.period_us = period;
+        for (int sign = -1; sign <= 1; sign += 2) {
+            safe.pacer.last_third_lead = RK_BEAM_AIM_LEAD_US + sign * 5500;
+            safe.pacer.need_phase_sync = 1;
+            v0_beam_handle_window_decision(&safe, &sr, h);
+            assert(!safe.pacer.need_phase_sync && !safe.pacer.phase_aligned);
+            assert(sign * safe.pacer.pll_trim_ppm == RK_BEAM_PLL_MOST_PPM);
+        }
+        unsigned heights[] = {h, 0, 528 - h, h};
+        for (unsigned i = 0; i < 4; ++i) {
+            g_msg_r = g_msg_w = 0;
+            g_now_us = 10000000u * (i + 1);
+            push_clock_msg(g_now_us - 10, period);
+            sr.reset++;
+            v0_beam_update(&safe, &sr, heights[i]);
+            assert(!safe.pending_op && !safe.cooldown_until);
+        }
+        v0_beam_disarm(&safe, &sr, 1, 1);
+        assert(writes_count == 1 && !restores && !sr.panel_syncs);
+    }
+    V0.timing_ready = 0;
+    g_now_us = 0;
     /* 1. Large +10ms PLL-locked offset triggers resync within 2 windows (~1.2s) instead of 80s slew,
      *    while +3.5ms stays blink-free on PLL slew. */
     struct rk_beam_pacer p;

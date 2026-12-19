@@ -621,13 +621,13 @@ def test_jit_invariants_and_isolation():
     assert "V0H.output_ctrl" not in v0_jit
     assert "rk_pll_trim_set" not in v0_jit
     assert "rk_pll_trim_open" not in v0_jit
-    # G3 always uses stock 100 Hz JIT; Double Buffer selector is removed.
+    # G3 defaults to stock 100 Hz JIT; Double Buffer selector is removed.
     assert "c->low_latency = rk_latency_normalize(RK_LAT_JIT);" in conf
     assert "c->low_latency = rk_latency_normalize(ll);" in conf
     assert "JIT 100Hz" in ui_c
-    assert '"Double Buffer"' not in ui_c and "RAVEN_RX_DISPLAY" not in ui_c
+    assert '"Double Buffer"' not in ui_c and "RAVEN_RX_DISPLAY" in ui_c
     assert '"/beam_racing"' not in view_c
-    assert "const int use_beam = rk_latency_normalize(RK_LAT_JIT);" in view_c
+    assert "const int use_beam = fixed_height ? RK_LAT_BEAM : session.low_latency;" in view_c
     assert "v0_double_buffer = 0;" in view_c
     assert "start_jit_mode" in view_c and "v0_jit_worker_start" in view_c
 

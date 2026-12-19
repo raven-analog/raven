@@ -15,11 +15,20 @@ the highest quality that can still fit the next safe write window.
   active fetch/prefetch window. Keep generation pinning, stock clock qualification,
   cost high-water guards, and coherent whole-field fallback.
 
-The saved latency field is retained for compatibility, but all values normalize
-to JIT; the Receiver menu has a read-only display status. Legacy IPC mode and
-panel-sync overrides are ignored. No camera-driven changes to refresh rate,
-PLL, or display geometry. Unqualified stock profiles retain the whole-field
-fallback rather than assuming a measured 100 Hz clock.
+On G3, Receiver → Next session defaults to JIT. Legacy low_latency values
+0–3 still select JIT. N3 retains whole-field presentation. The JIT path
+ignores legacy IPC overrides and leaves panel timing and PLL alone.
+
+Experimental Safe Beam uses a separate setting for NTSC (4, 59.94 Hz)
+and PAL (5, 50 Hz). Reopen analog to apply it. Each VIDEO0 open attempts
+one direct timing change before presentation. Closing VIDEO0 (including
+Album pause) restores stock timing. A failed timing check or mismatched
+source uses whole fields. There is no automatic panel standard switch.
+Acquisition and recovery use whole fields while the PLL slews at up to
+±100 ppm. Large phase offsets can take over a minute to settle. If trim
+is unavailable or the source drifts too fast, stripe racing may never lock.
+Validate on G3 with a probe before flight, including signal loss, reacquisition,
+switching standards, Album resume and return to digital.
 
 The causal 50-us starting cost floor is provisional, plus the same existing
 flush headroom and session high-water feedback; it is not a hardware guarantee.

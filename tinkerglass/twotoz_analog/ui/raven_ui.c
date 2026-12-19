@@ -361,10 +361,14 @@ void raven_draw_receiver(tg_ui *ui, const raven_model *m, int sel)
     row(ui, MENU_X, y, MENU_W, ROW_H, "RF Bandwidth",
         m->rf_bw ? "20 MHz" : "10 MHz",
         ROW_CHOICE, sel == RAVEN_RX_RF_BW, RV_TEXT); y += ROW_H;
-    const char *lat_val = m->beam == 0 ? "Standard" :
-        m->beam_state == RAVEN_ACTIVE ? "JIT 100Hz · Active" : "JIT 100Hz · Wait";
-    row(ui, MENU_X, y, MENU_W, ROW_H, "Display", lat_val,
-        ROW_PLAIN, 0, RV_MUTED);
+#ifdef RK_N3
+    row(ui, MENU_X, y, MENU_W, ROW_H, "Display", "Standard", ROW_PLAIN, 0, RV_MUTED);
+#else
+    const char *lat_val = m->beam == 4 ? "Safe Beam 59.94Hz" :
+                          m->beam == 5 ? "Safe Beam 50Hz" : "JIT 100Hz";
+    row(ui, MENU_X, y, MENU_W, ROW_H, "Next session", lat_val,
+        ROW_CHOICE, sel == RAVEN_RX_DISPLAY, RV_TEXT);
+#endif
     y += ROW_H;
     row(ui, MENU_X, y, MENU_W, ROW_H, "Aspect ratio",
         m->aspect == 1 ? "4:3" : m->aspect == 2 ? "16:9" : "Auto",

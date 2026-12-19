@@ -226,6 +226,7 @@ struct v0_beam_state {
     unsigned rendered_y, rendered_uv;   /* already-rendered output rows for current beam field */
     int mode;                           /* 0=off, 1=safe genlock, 2=beam racing */
     int handover;                       /* V0_BEAM_WHOLE, V0_BEAM_ARMING, V0_BEAM_RACING */
+    unsigned fixed_height; /* Safe Beam: immutable until VIDEO0 closes */
     int seed, failed, tracing, panel_sync_allowed;
     int fail_reason;                    /* 0=none, 1=eof, 2=tmo, 3=ack0, 4=hv, 5=syncs */
     int32_t last_missed_us;
@@ -263,7 +264,7 @@ static void *v0_beam_clock_thread(void *arg)
         struct v0_beam_cmd cmd = {0};
         double trim_target = 0.0;
         pthread_mutex_lock(&beam->mu);
-        cmd = beam->pend_cmd;
+        if (!beam->fixed_height) cmd = beam->pend_cmd;
         beam->pend_cmd.op = V0_BEAM_CMD_NONE;
         trim_target = beam->pll_trim_req;
         pthread_mutex_unlock(&beam->mu);
@@ -310,7 +311,7 @@ static void *v0_beam_clock_thread(void *arg)
         if (V0H.wait_sync(V0.disp)) {
             stable = 0;
             est_edge = 0;
-            if (++bad_syncs > 20u && V0H.output_ctrl) (void)V0H.output_ctrl(V0.disp, 1);
+            if (!beam->fixed_height && ++bad_syncs > 20u && V0H.output_ctrl) (void)V0H.output_ctrl(V0.disp, 1);
             usleep(10000);
             continue;
         }
@@ -383,7 +384,21 @@ static void v0_beam_release_stage(struct v0_beam_state *beam)
     }
 }
 
-static void v0_beam_start_mode(struct v0_beam_state *beam, int allow_panel_sync, int mode)
+/* Only called before starting the clock worker. No blanking or retries. */
+static int v0_beam_fixed_start(struct v0_beam_state *beam, unsigned height)
+{
+    uint32_t check[64] = {0};
+    beam->fixed_height = height;
+    if (!V0.timing_ready || !V0H.timing_set || !V0H.timing_get ||
+        !rk_beam_choose_timing_mode(height, 0, 0, 0, 1, &beam->set_h, &beam->set_v))
+        return 0;
+    V0.timing_modified = 1;
+    return v0_child_set_timing(V0H.timing_set, V0.disp, beam->set_h, beam->set_v) == 0 &&
+           V0H.timing_get(V0.disp, check) == 0 &&
+           check[V0_T_H] == beam->set_h && check[V0_T_V] == beam->set_v;
+}
+
+static void v0_beam_start_mode(struct v0_beam_state *beam, unsigned fixed_height, int mode)
 {
     *beam = (struct v0_beam_state){ .clock_fd = -1, .cmd_fd = -1, .pipe_wr = -1,
                                     .wake_in_fd = -1, .wake_out_fd = -1, .mode = mode };
@@ -395,7 +410,7 @@ static void v0_beam_start_mode(struct v0_beam_state *beam, int allow_panel_sync,
     if (mode == 1) beam->pacer.phase_aligned = 1u;
     v0_row_cache_reset(&beam->scale_cache[0]);
     v0_row_cache_reset(&beam->scale_cache[1]);
-    beam->panel_sync_allowed = allow_panel_sync;
+    beam->panel_sync_allowed = 0;
 
     char build[PROP_VALUE_MAX] = {0};
     if (!__system_property_get("ro.build.version.incremental", build) || strcmp(build, "38460") != 0)
@@ -411,7 +426,13 @@ static void v0_beam_start_mode(struct v0_beam_state *beam, int allow_panel_sync,
         return;
     }
 
-    if (allow_panel_sync && rk_pll_trim_open(&beam->pll) == 0)
+    if (fixed_height && !v0_beam_fixed_start(beam, fixed_height)) {
+        close(out_fd[0]);
+        close(out_fd[1]);
+        beam->failed = 1;
+        return;
+    }
+    if (fixed_height && rk_pll_trim_open(&beam->pll) == 0)
         rk_beam_pacer_set_pll(&beam->pacer, 1);
 
     beam->clock_fd = out_fd[0];
@@ -430,7 +451,8 @@ static void v0_beam_start_mode(struct v0_beam_state *beam, int allow_panel_sync,
 
 static void v0_beam_start(struct v0_beam_state *beam, int allow_panel_sync)
 {
-    v0_beam_start_mode(beam, allow_panel_sync, 2);
+    (void)allow_panel_sync;
+    v0_beam_start_mode(beam, 0, 2);
 }
 
 static void v0_beam_release_front(struct v0_beam_state *beam)
@@ -474,7 +496,7 @@ static void v0_beam_disarm(struct v0_beam_state *beam, struct rk_beam_ring *ring
     beam->tracing = 0;
     if (permanent) {
         beam->failed = 1;
-        v0_beam_request_restore(beam);
+        if (!beam->fixed_height) v0_beam_request_restore(beam);
     }
 }
 
@@ -508,7 +530,7 @@ static void v0_beam_stop(struct v0_beam_state *beam, struct rk_beam_ring *ring)
 static int v0_beam_send_panel_cmd(struct v0_beam_state *beam, struct rk_beam_ring *ring,
                                   uint32_t op, unsigned height, uint64_t target_at_us)
 {
-    if (!beam->panel_sync_allowed || !V0.timing_ready ||
+    if (beam->fixed_height || !beam->panel_sync_allowed || !V0.timing_ready ||
         (!beam->clock_thread_up && beam->cmd_fd < 0))
         return 0;
     uint32_t field_ns = ring ? __atomic_load_n(&ring->field_ns, __ATOMIC_RELAXED) : 0u;
@@ -596,11 +618,30 @@ static void v0_beam_handle_window_decision(struct v0_beam_state *beam, struct rk
                                            unsigned height)
 {
     __atomic_store_n(&ring->lead_us, beam->pacer.last_third_lead, __ATOMIC_RELAXED);
+    if (beam->fixed_height && beam->pacer.pll_locked) {
+        uint32_t ns = __atomic_load_n(&ring->field_ns, __ATOMIC_RELAXED);
+        int32_t skew = __atomic_load_n(&ring->skew_ppm_x100, __ATOMIC_RELAXED);
+        rk_beam_pacer_set_pll_fit(&beam->pacer, beam->set_h, beam->set_v, ns, skew);
+    }
+    if (beam->fixed_height && (beam->pacer.need_phase_sync || beam->pacer.fallback_whole)) {
+        /* Return to whole fields and slew towards the nearest usable phase.
+         * Positive trim speeds up scanout, reducing a positive lead error. */
+        struct rk_beam_pacer *p = &beam->pacer;
+        int32_t period = (int32_t)beam->clock.period_us;
+        int32_t error = p->last_third_lead - p->aim_lead_us;
+        if (error > period / 2) error -= period;
+        if (error < -period / 2) error += period;
+        p->need_phase_sync = p->fallback_whole = p->phase_aligned = 0;
+        if (p->pll_locked)
+            p->pll_trim_ppm = error > 0 ? RK_BEAM_PLL_MOST_PPM : -RK_BEAM_PLL_MOST_PPM;
+        v0_beam_release_front(beam);
+    }
     if (beam->clock_thread_up && beam->pacer.pll_locked) {
         pthread_mutex_lock(&beam->mu);
         beam->pll_trim_req = beam->pacer.pll_trim_ppm;
         pthread_mutex_unlock(&beam->mu);
     }
+    if (beam->fixed_height) return;
     if (beam->mode == 1) {
         /* Safe Genlock never executes black phase-resync blinks or enters fallback. */
         beam->pacer.need_phase_sync = 0u;
@@ -789,7 +830,7 @@ static void v0_beam_update(struct v0_beam_state *beam, struct rk_beam_ring *ring
         }
     }
 
-    if (beam->mode != 1 && !beam->pacer.fallback_whole &&
+    if (!beam->fixed_height && beam->mode != 1 && !beam->pacer.fallback_whole &&
         !beam->front && !beam->pending_op && now - beam->syncing_since > 3000000u) {
         uint32_t fns = __atomic_load_n(&ring->field_ns, __ATOMIC_RELAXED);
         v0_beam_disarm(beam, ring, 0, 0);
@@ -802,6 +843,12 @@ static void v0_beam_update(struct v0_beam_state *beam, struct rk_beam_ring *ring
 
     uint32_t field_ns = __atomic_load_n(&ring->field_ns, __ATOMIC_RELAXED);
 
+    if (beam->fixed_height && (height != beam->fixed_height ||
+        !rk_beam_clock_matches(&beam->clock, height))) {
+        v0_beam_release_front(beam);
+        rk_beam_pacer_reset_signal(&beam->pacer);
+        return;
+    }
     /* Switch panel from stock 100 Hz (or wrong standard) to matched 59.94 / 50.00 Hz rate
      * once camera cadence is locked (field_ns != 0) and any cooldown has elapsed! */
     if (!rk_beam_clock_matches(&beam->clock, height)) {
@@ -825,6 +872,10 @@ static void v0_beam_update(struct v0_beam_state *beam, struct rk_beam_ring *ring
 
     if (beam->clock.edge_us == 0u || now < beam->clock.edge_us ||
         now - beam->clock.edge_us > 10u * beam->clock.period_us) {
+        if (beam->fixed_height) {
+            v0_beam_release_front(beam);
+            rk_beam_pacer_reset_signal(&beam->pacer);
+        }
         /* Transient VSync wait gap: skip active writes for the current field only */
         beam->target = 0;
         return;
@@ -994,6 +1045,13 @@ static void v0_beam_update(struct v0_beam_state *beam, struct rk_beam_ring *ring
         now = v0_now_us();
         if (has_write && !rk_beam_can_write_lead(&beam->clock, beam->target, now,
                                                  write_top, write_bot, RK_BEAM_ACTIVE_LEAD_US)) {
+            if (beam->fixed_height) {
+                __atomic_add_fetch(&ring->late_stripes, 1u, __ATOMIC_RELAXED);
+                rk_beam_consume(ring);
+                v0_beam_release_front(beam);
+                rk_beam_pacer_reset_signal(&beam->pacer);
+                return;
+            }
             /* Keep scaling/writing through the late stripe to avoid mid-field abort glitches;
              * feed note_late_field so aim_lead_us widens at window end (accepts rare stripe tear). */
             __atomic_add_fetch(&ring->late_stripes, 1u, __ATOMIC_RELAXED);
