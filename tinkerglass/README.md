@@ -37,10 +37,15 @@ node tests/check_tg_mod.mjs ../build/tg-sdk ../build/tinkerglass/tinkerglass-mod
 ```
 
 The [SDK packer](https://github.com/tinkerglass-org/tinkerglass/blob/27ce5cb5b4efb7c64e112eaace8b85d094d12366/docs/mods.md)
-builds a schema 3 archive from a temporary copy. Raven 0.1.9.2 maps to SemVer
-`0.1.9-raven.2` in the mod manifest. Only the mod goes into `build/tinkerglass/`.
-The standalone G3 and N3 packages keep their native version and release workflow.
-The external build produces a CI artifact without publishing a marketplace release.
+builds a schema 3 archive from the same source tree that is synced to the
+[mod repository](https://github.com/raven-analog/tinkerglass-mod-raven). Add
+`--export ../build/mod-source` to the Python command to save that tree in an empty directory.
+The G3 firmware images are built from this checkout. `SOURCE.json` records the source commit.
+
+The independent marketplace version in [MOD_VERSION](MOD_VERSION) uses plain SemVer.
+Raven 0.1.9.2 ships the initial mod build 0.1.92. Bump MOD_VERSION before a new mod release.
+The mod repository checks for new stable Raven releases and can also import a branch manually.
+It publishes only on a matching mod tag. Standalone G3 and N3 keep their own release workflow.
 
 ## Legacy try-out route
 

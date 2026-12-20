@@ -14,7 +14,10 @@ def test_tg_build_is_separate(monkeypatch, tmp_path):
     monkeypatch.setenv("RAVEN_VERSION", "0.1.9.2")
     source = (tg.REPO / "tinkerglass/twotoz_analog/mod.json").read_text(encoding="utf-8")
     mod = tg.manifest(source)
-    assert mod["version"] == "0.1.9-raven.2"
+    assert mod["version"] == tg.mod_version()
+    assert "Raven 0.1.9.2" in mod["description"]
+    assert mod["links"]["source"].endswith("/tinkerglass-mod-raven")
+    assert mod["build"]["preload"]["src"] == ["src/native_ui/*.c"]
     assert mod["summary"] == "Analog mod, made by the same developers as C5VRX"
     assert mod["name"] == "Raven Analog"
     assert mod["platforms"] == {"zv902": "1.0.1600"}
@@ -32,10 +35,24 @@ def test_tg_build_is_separate(monkeypatch, tmp_path):
         tg.check_archive(bad, mod)
 
 
-def test_tg_version():
-    assert tg.mod_version("0.1.09.1") == "0.1.9-raven.1"
-    assert tg.mod_version("0.1.10") == "0.1.10"
-    assert tg.mod_version("0.1.10-beta.1") == "0.1.10-beta.1"
+def test_tg_version(monkeypatch, tmp_path):
+    monkeypatch.setattr(tg, "REPO", tmp_path)
+    path = tmp_path / "tinkerglass/MOD_VERSION"
+    path.parent.mkdir()
+    path.write_text("0.1.92")
+    assert tg.mod_version() == "0.1.92"
+    for version in ("0.1.9.2", "0.1.9-raven.2", "0.1.09", "v0.1.92"):
+        path.write_text(version)
+        with pytest.raises(ValueError, match="plain SemVer"):
+            tg.mod_version()
+
+
+def test_export_preserves_existing_files(tmp_path):
+    marker = tmp_path / "README.md"
+    marker.write_text("existing")
+    with pytest.raises(ValueError, match="empty"):
+        tg.export_mod(tmp_path)
+    assert marker.read_text() == "existing"
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="uses POSIX flock and faccessat")
