@@ -24,7 +24,7 @@ From the Raven repository root, prepare a dedicated unmodified SDK checkout once
 
 ```sh
 git clone https://github.com/tinkerglass-org/tinkerglass.git build/tg-sdk
-git -C build/tg-sdk checkout 27ce5cb5b4efb7c64e112eaace8b85d094d12366
+git -C build/tg-sdk checkout fc3614797a3bb6ba793be9da451d31a71dae0663
 pnpm --dir build/tg-sdk install --frozen-lockfile --ignore-scripts
 ```
 
@@ -36,7 +36,7 @@ python -m raven_analog.tg_mod --sdk ../build/tg-sdk
 node tests/check_tg_mod.mjs ../build/tg-sdk ../build/tinkerglass/tinkerglass-mod.zip
 ```
 
-The [SDK packer](https://github.com/tinkerglass-org/tinkerglass/blob/27ce5cb5b4efb7c64e112eaace8b85d094d12366/docs/mods.md)
+The [SDK packer](https://github.com/tinkerglass-org/tinkerglass/blob/fc3614797a3bb6ba793be9da451d31a71dae0663/docs/mods.md)
 builds a schema 3 archive from the same source tree that is synced to the
 [mod repository](https://github.com/raven-analog/tinkerglass-mod-raven). Add
 `--export ../build/mod-source` to the Python command to save that tree in an empty directory.
