@@ -540,6 +540,8 @@ def build(out: Path, channel: str | None = None, log=print, *, profile=STANDALON
     # is g3_1600) and package the two receiver images for the target profile instead.
     manifest["assets"] = [a for a in manifest.get("assets", []) if not a.endswith(".bin")]
     manifest["assets"] += [f"assets/{name}" for name in image_names(profile)]
+    # White line icons for the More menu rows; the TinkerGlass mod has no such rows.
+    manifest["assets"] += ["assets/more_stock.rgba", "assets/more_uninstall.rgba"]
     manifest["firmware"] = metadata["firmware"]
     work = out / f"standalone-build-{profile}"
     shutil.rmtree(work, ignore_errors=True)
