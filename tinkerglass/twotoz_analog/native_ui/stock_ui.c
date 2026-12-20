@@ -18,6 +18,7 @@
 #include "bgsupp.h"
 #include "record.h"
 #include "stock_ui.h"
+#include "entry.h"
 
 #define EXPORT __attribute__((visibility("default")))
 #define REAL(ret, name, ...) \
@@ -96,7 +97,7 @@ EXPORT void DuStatusMenuStatusMenuDataSource_onUavType(void *self, void *sender)
 EXPORT void *DuUAVUAV__GetName(void *self)
 {
     REAL(void *, "DuUAVUAV__GetName", void *);
-    void *s = t_title && g_new_str ? g_new_str("ANALOG") : NULL;
+    void *s = t_title && g_new_str ? g_new_str(RAVEN_AIRCRAFT_NAME) : NULL;
     return s ? s : real ? real(self) : NULL;
 }
 
@@ -413,24 +414,53 @@ void *stock_ui_icon(void)
 #ifdef RAVEN_STANDALONE
 /* More menu adapter derived from Tinkerglass device/core/menu/menu.c
  * (Zuim and contributors, based on natartos by grom-labs, AGPL-3.0-or-later).
- * Append one native action after DJI has populated its own entries. */
+ * Each row needs its own backing objects for the lifetime of the menu. */
+struct more_row {
+    uintptr_t item[32], action[8];
+};
 static struct {
     void *menu_class;
     void (*add)(void *, void *);
     void (*refresh)(void *);
     void (*set_count)(void *, int);
-    uintptr_t item[32], action[8];
+    struct more_row stock, uninstall;
 } more;
 
 static void back_to_stock(void *context)
 {
-    if (context != &more || stock_ui_flying() || stock_ui_analog()) return;
+    if (context != &more.stock || stock_ui_flying() || stock_ui_analog()) return;
     /* The session supervisor handles normal shutdown and restores the DJI UI.
      * The boot preference lives separately and stays armed across this stop. */
     int fd = open(TG_PATH_RUN "/" TG_FILE_STOP_REQ,
                   O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
     if (fd >= 0) close(fd);
     else TG_LOG(H, TG_WARN, "Could not request a return to the stock UI");
+}
+
+#ifndef RK_N3
+static void request_uninstall(void *context)
+{
+    if (context == &more.uninstall) analog_confirm_uninstall();
+}
+#endif
+
+static void more_add_row(void *self, const uintptr_t *model, struct more_row *row,
+                         const char *title, const char *detail, void (*select)(void *))
+{
+    void *label = g_new_str(title);
+    if (!label) return;
+    void *subtitle = detail ? g_new_str(detail) : NULL;
+    memcpy(row->item, model, sizeof row->item);
+    memcpy(row->action, (void *)model[4], sizeof row->action);
+    row->action[4] = (uintptr_t)row;
+    row->action[5] = (uintptr_t)select;
+    row->action[6] = (uintptr_t)subtitle;
+    row->item[4] = (uintptr_t)row->action;
+    row->item[16] = (uintptr_t)label;
+    row->item[17] = (uintptr_t)subtitle;
+    void *icon = stock_ui_icon();
+    if (icon) row->item[5] = (uintptr_t)icon;
+    more.add(self, row->item);
 }
 
 EXPORT void MxBindableAbstractMenu_Reload(void *self)
@@ -452,25 +482,19 @@ EXPORT void MxBindableAbstractMenu_Reload(void *self)
     if (n <= 0) return;
     uintptr_t *model = item(data, n - 1);
     if (!model || !model[4]) return;
-    void *label = g_new_str("Back to stock till next reboot");
-    if (!label) return;
-    memcpy(more.item, model, sizeof more.item);
-    memcpy(more.action, (void *)model[4], sizeof more.action);
-    more.action[4] = (uintptr_t)&more;
-    more.action[5] = (uintptr_t)back_to_stock;
-    more.action[6] = 0;
-    more.item[4] = (uintptr_t)more.action;
-    more.item[16] = (uintptr_t)label;
-    more.item[17] = 0;
-    void *icon = stock_ui_icon();
-    if (icon) more.item[5] = (uintptr_t)icon;
-    more.add(self, more.item);
+#ifdef RK_N3
+    more_add_row(self, model, &more.stock, "Back to stock till next reboot",
+                 "To uninstall Raven, use the web flasher", back_to_stock);
+#else
+    more_add_row(self, model, &more.stock, "Back to stock till next reboot", NULL, back_to_stock);
+    more_add_row(self, model, &more.uninstall, "Uninstall Raven", NULL, request_uninstall);
+#endif
     more.set_count(self, 0);
     more.refresh(self);
 }
 #endif
 
-void stock_ui_start(const tg_host *host)
+int stock_ui_start(const tg_host *host)
 {
     H = host;
     int ok = 1;
@@ -508,7 +532,7 @@ void stock_ui_start(const tg_host *host)
     if (U.load_str && U.rec_literals) *(void **)&U.rec_flicker = dlsym(RTLD_DEFAULT, "DuOSDRecordIndicators_flickerTopRec");
     for (int i = 0; i < NHIDE; i++) g_hide[i] = dlsym(RTLD_DEFAULT, HIDE[i]);
     const tg_display_api *d = host->service_get(TG_SERVICE_DISPLAY, 2);
-    if (!ok || !d) { TG_LOG(H, TG_WARN, "stock UI hooks disabled: missing %s", d ? "symbols" : "core.display"); return; }
+    if (!ok || !d) { TG_LOG(H, TG_WARN, "stock UI hooks disabled: missing %s", d ? "symbols" : "core.display"); return -1; }
     g_toast_class = U.toast;
     icon_load();
 #ifdef RAVEN_STANDALONE
@@ -518,4 +542,5 @@ void stock_ui_start(const tg_host *host)
     more.menu_class = dlsym(RTLD_DEFAULT, "__vmt_DuThemedControlsMoreMenu");
 #endif
     g_display = d;
+    return A.motors && g_auto_object ? 0 : -1;
 }

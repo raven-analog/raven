@@ -4,6 +4,9 @@
 #endif
 
 #include "analog_conf.h"
+#ifdef RAVEN_TG_MOD
+#include "tg_guard.h"
+#endif
 #include "rk_canvas.h"
 #include "tg_ui.h"
 #include "sparrow_load.h"
@@ -791,6 +794,7 @@ static void make_colour_bars(void)
 #define VIEW_FPS_OVERLAY draw_fps
 #endif
 
+#ifndef RAVEN_TG_MOD
 static int present_video(tg_ui *ui, const struct fps_counter *fps)
 {
     unsigned height = native_frame ? native_frame->hdr.h : HEIGHT;
@@ -806,6 +810,8 @@ static int present_video(tg_ui *ui, const struct fps_counter *fps)
     if (fps) draw_fps(fps, nv12, nv12 + luma_size, WIDTH, 1u, height);
     return tg_ui_present_video(ui, nv12, WIDTH, height, WIDTH, 16, 9);
 }
+
+#endif
 
 static uint32_t canvas_sequence(void)
 {
@@ -1021,7 +1027,16 @@ static int run_video0_loop(struct menu_start *start, int lock_fd)
         show_view_failure(v0_error);
         return 1;
     }
-    write_view_status("starting", "Starting Twotoz-Analog...");
+#ifdef RAVEN_TG_MOD
+    /* Acquire core.display before changing radio state. A busy display
+     * belongs to the current app until it releases the lease. */
+    if (v0_lease_take() != 0) {
+        write_view_status("error", v0_error);
+        close(lock_fd);
+        return 1;
+    }
+#endif
+    write_view_status("starting", "Starting Raven Analog...");
 #ifndef RK_NO_RAVEN_MENU
     static struct view_menu vm;
     {
@@ -1594,6 +1609,9 @@ static int run_video0_loop(struct menu_start *start, int lock_fd)
 
 int main(int argc, char **argv)
 {
+#ifdef RAVEN_TG_MOD
+    if (!raven_can_launch()) return 1;
+#endif
     int prefer_video0 = 1;
     int do_stop = 0;
     int scan_only = 0;
@@ -1657,6 +1675,11 @@ int main(int argc, char **argv)
     (void)stop_requested(); /* clear any stale stop.req from an earlier stopped session */
 
     struct menu_start start = { .scan_only = scan_only, .start_frequency = start_frequency };
+#ifdef RAVEN_TG_MOD
+    /* The optional fullscreen renderer belongs to the standalone UI library. */
+    if (!prefer_video0) { close(lock_fd); return 1; }
+    return run_video0_loop(&start, lock_fd);
+#else
     if (prefer_video0)
         return run_video0_loop(&start, lock_fd);
 
@@ -1764,4 +1787,5 @@ int main(int argc, char **argv)
     close_shared_canvas();
     close(lock_fd);
     return rc < 0 ? 1 : 0;
+#endif
 }

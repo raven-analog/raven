@@ -586,6 +586,8 @@ def build(out: Path, channel: str | None = None, log=print, *, profile=STANDALON
     for name, unit in manifest["build"]["bins"].items():
         srcs = _glob(mod_dir, unit["src"])
         cflags = [*unit.get("cflags", []), *model_cflags, *[x for i in unit.get("include", []) for x in ("-I", mod_dir / i)]]
+        if name == "analog_channels" and metadata["model"] == "G3":
+            cflags.append("-DRAVEN_STANDALONE")
         libs = list(unit.get("libs", []))
         if "ui" in unit.get("use", []):
             srcs += [ui / "ui.c", ui / "draw.c", common / "tgc.c"]

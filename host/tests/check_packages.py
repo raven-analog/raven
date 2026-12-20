@@ -32,6 +32,14 @@ def verify_package(out: Path, profile: str, images: dict) -> None:
         for path in binaries:
             assert hashlib.sha256(archive.read(path)).hexdigest() == images[Path(path).name]["sha256"]
         viewer = archive.read(f"{root}/bin/analog_view")
+        ui = archive.read(f"{root}/twotoz_analog.so")
+        channels = archive.read(f"{root}/bin/analog_channels")
+        assert b"Back to stock till next reboot" in ui
+        assert (b"Uninstall Raven" in ui) == (profile == "g3_1600")
+        assert (b"Are you sure you want to uninstall Raven?" in channels) == (profile == "g3_1600")
+        assert b"/data/tinkerglass/run/twotoz_analog/receiver" not in viewer
+        assert "files/core/background.so" in archive.namelist()
+        assert "files/core/sounds.so" in archive.namelist()
         # The N3 bins are built with -DRK_N3, so their receiver IPC is the writable /data run root
         # (the flasher's RAM-daemon route runs from /data); the G3 keeps the historical /dev path.
         if profile == "n3_0900":

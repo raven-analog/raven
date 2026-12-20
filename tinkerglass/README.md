@@ -1,4 +1,48 @@
-# tinkerglass side of the try-out route
+# Raven Analog for TinkerGlass
+
+Analog mod, made by the same developers as C5VRX
+
+**Install only one analog mod at a time.** Deselect Analog FPV and stop standalone Raven first.
+Goggles 3 on firmware 01.00.1600 only. This alpha build is host-tested. Operation on goggles
+still needs verification. The digital link is unavailable while analog reception is active.
+
+The `raven-tinkerglass-g3_1600` CI artifact contains `tinkerglass-mod.zip`.
+Select **Raven Analog** in Select Aircraft or open **Raven Analog** in the TinkerGlass Mods
+console for band search and channels. Manage the mod through TinkerGlass.
+
+The mod shares Raven's G3 receiver and UI sources. TinkerGlass supplies the loader, menu
+and display services. The package excludes the standalone background, sounds, boot files,
+uninstaller and runtime. It uses mod-specific data and run directories. The planner rejects
+`analog` alongside Raven. Startup also checks for an active standalone session, other mod IDs
+containing `analog` and forks with a matching receiver executable. A third-party mod with an
+unrelated name and different executables may be undetectable.
+
+## Build the external mod
+
+Use Python 3.12 with `ziglang`, Android NDK r27c, Node 24 and pnpm 12.23.0.
+From the Raven repository root, prepare a dedicated unmodified SDK checkout once.
+
+```sh
+git clone https://github.com/tinkerglass-org/tinkerglass.git build/tg-sdk
+git -C build/tg-sdk checkout 27ce5cb5b4efb7c64e112eaace8b85d094d12366
+pnpm --dir build/tg-sdk install --frozen-lockfile --ignore-scripts
+```
+
+With `ANDROID_NDK_HOME` set, build and run the offline planner checks.
+
+```sh
+cd host
+python -m raven_analog.tg_mod --sdk ../build/tg-sdk
+node tests/check_tg_mod.mjs ../build/tg-sdk ../build/tinkerglass/tinkerglass-mod.zip
+```
+
+The [SDK packer](https://github.com/tinkerglass-org/tinkerglass/blob/27ce5cb5b4efb7c64e112eaace8b85d094d12366/docs/mods.md)
+builds a schema 3 archive from a temporary copy. Raven 0.1.9.2 maps to SemVer
+`0.1.9-raven.2` in the mod manifest. Only the mod goes into `build/tinkerglass/`.
+The standalone G3 and N3 packages keep their native version and release workflow.
+The external build produces a CI artifact without publishing a marketplace release.
+
+## Legacy try-out route
 
 Used by `python -m raven_analog.tryout` (guide: [docs/TRY-ON-TINKERGLASS.md](../docs/TRY-ON-TINKERGLASS.md)).
 

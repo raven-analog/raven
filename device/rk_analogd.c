@@ -460,7 +460,12 @@ static int s2_ensure(void)
 #define MODE_ANALOG   1u
 #define MODE_SCANNING 2u
 
+#ifdef RAVEN_TG_MOD
+/* Require the mod-scoped --ipc path from analog_view. No standalone fallback. */
+#define RK_VOLATILE_IPC ""
+#else
 #define RK_VOLATILE_IPC "/dev/raven-analog"
+#endif
 static char g_ipc_dir[160] = RK_VOLATILE_IPC;
 static int  g_band4_expanded;              /* from <ipc>/band4 written by bringup */
 

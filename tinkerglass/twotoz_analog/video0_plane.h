@@ -248,6 +248,11 @@ static int v0_lease_take(void)
             if (access(V0.ack_path, F_OK) == 0) { V0.lease = fd; return 0; }
             usleep(20000);
         }
+#ifdef RAVEN_TG_MOD
+        unlink(V0.lease_path);
+        close(fd);
+        return v0_fail("core.display lease timeout", ETIMEDOUT);
+#else
         /* No core.display here (N3 RAM trial). Try to hide the GUI ourselves; if the plane is
          * owned by DJI's UI that fails, and the video still presents when the UI is not drawing
          * over it (the flasher stops the stock UI for the trial). Never abort on the lease. */
@@ -255,6 +260,7 @@ static int v0_lease_take(void)
         unlink(V0.lease_path);
         close(fd);
         return 0;
+#endif
     }
     return v0_fail("open GUI lease", EAGAIN);
 }

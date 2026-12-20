@@ -8,7 +8,13 @@
 #include <stdint.h>
 #include "tg.h"
 
-void stock_ui_start(const tg_host *host);
+#ifdef RAVEN_TG_MOD
+#define RAVEN_AIRCRAFT_NAME "Raven Analog"
+#else
+#define RAVEN_AIRCRAFT_NAME "ANALOG"
+#endif
+
+int stock_ui_start(const tg_host *host);
 #define STOCK_UI_MESSAGE 160
 void stock_ui_set(int analog, int connecting, const char *message);
 int stock_ui_analog(void);

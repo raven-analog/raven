@@ -20,6 +20,9 @@
 #include <unistd.h>
 
 #include "tg.h"
+#ifdef RAVEN_TG_MOD
+#include "../tg_guard.h"
+#endif
 #include "aircraft_order.h"
 #include "entry.h"
 #include "playback.h"
@@ -64,7 +67,11 @@ static const tg_host *H;
 static char g_dir[192] = "";
 static ew_syms_t g_ew;
 static int g_row = -1;
+#ifdef RAVEN_TG_MOD
+static int g_priority_menu; /* Leave DJI and Aircraft List in charge of ordering. */
+#else
 static int g_priority_menu = 1;   /* O4 Pro, O4, ANALOG first; aircraft_priority=0 turns it off */
+#endif
 static __thread int t_stock_index;
 static struct rk_aircraft_order g_order = { .o4 = -1, .pro = -1 };
 static void *g_order_ds;
@@ -106,9 +113,13 @@ int request_digital(void)
 static void *make_tile(void *ds)
 {
     char *stock = g_ew.at(ds, 0);
+#ifdef RAVEN_TG_MOD
+    /* Aircraft List can hide row zero. Use the first visible stock tile. */
+    for (int i = 1; !stock && i < g_order.count; i++) stock = g_ew.at(ds, i);
+#endif
     if (!stock || *(int32_t *)(stock + TILE_TYPE) != TILE_TYPE_UAV_SWITCH)
         return NULL;
-    void *title = g_ew.new_str("ANALOG");
+    void *title = g_ew.new_str(RAVEN_AIRCRAFT_NAME);
     void *value = g_ew.new_obj(g_ew.value_class, 0);
     void *icon = value && g_ew.set_bitmap ? stock_ui_icon() : NULL;
     if (icon) g_ew.set_bitmap(value, icon);
@@ -288,7 +299,12 @@ static void resolve(void *h, ew_syms_t *s)
 #define SYM(field, name) (*(void **)(&s->field) = dlsym(h, name))
     SYM(ds_vmt, "__vmt_DuStatusMenuUavSwitchItemMenuDataSource");
     SYM(size, "DuStatusMenuUavSwitchItemMenuDataSource_Size");
+#ifdef RAVEN_TG_MOD
+    /* Preserve the Aircraft List wrapper if the loader has installed it. */
+    *(void **)(&s->at) = dlsym(RTLD_DEFAULT, "DuStatusMenuUavSwitchItemMenuDataSource_At");
+#else
     SYM(at, "DuStatusMenuUavSwitchItemMenuDataSource_At");
+#endif
     SYM(set, "DuStatusMenuUavSwitchDataSource_OnSetToSetUavType");
     SYM(dismiss, "DuStatusMenuUavSwitchDataSource_DismissCurrentMenu");
     SYM(value_class, "__vmt_MxBindableMenuItemIndexedImageValue");
@@ -316,7 +332,14 @@ static void *worker(void *arg)
             if (install(&s)) {
                 record_start(H);
                 playback_start(H, g_dir);
+#ifdef RAVEN_TG_MOD
+                if (stock_ui_start(H) != 0) return NULL;
+                /* A stale file cannot grant access after the host UI exits. */
+                int ready = open(RAVEN_READY, O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+                if (ready >= 0 && flock(ready, LOCK_EX | LOCK_NB) != 0) close(ready);
+#else
                 stock_ui_start(H);
+#endif
             }
             return NULL;
         }
@@ -330,6 +353,12 @@ __attribute__((visibility("default")))
 int tg_mod_init(const tg_host *host)
 {
     H = host;
+#ifdef RAVEN_TG_MOD
+    if (raven_conflict()) {
+        TG_LOG(H, TG_WARN, "Raven Analog disabled. Stop standalone Raven and install only one analog mod at a time.");
+        return 0;
+    }
+#endif
     if (host->path(TG_PATH_KIND_RUN, NULL, g_dir, sizeof g_dir) < 0)
         snprintf(g_dir, sizeof g_dir, "%s/%s", TG_PATH_RUN, host->mod_id);
     mkdir(g_dir, 0771);

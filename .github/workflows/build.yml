@@ -8,7 +8,7 @@
 #                   for both profiles. Artifacts "raven-standalone" and "receiver-checks".
 #                   release.yml attaches the package(s) to a GitHub release.
 #
-# The tinkerglass package is built locally (python -m raven_analog.tryout build), see AGENTS.md.
+#   tinkerglass     G3 1600 only. Independent mod artifact, never a web flasher package.
 name: build
 on:
   push:
@@ -78,4 +78,42 @@ jobs:
           path: |
             build/raven-*-standalone.zip
             build/raven-*.json
+          if-no-files-found: error
+
+  tinkerglass:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: tinkerglass-org/tinkerglass
+          ref: 27ce5cb5b4efb7c64e112eaace8b85d094d12366
+          path: build/tg-sdk
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115
+        with:
+          version: 12.23.0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+          cache-dependency-path: build/tg-sdk/pnpm-lock.yaml
+      - run: pnpm install --frozen-lockfile --ignore-scripts
+        working-directory: build/tg-sdk
+      - name: Build and verify Raven Analog for TinkerGlass
+        working-directory: host
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq clang lld llvm
+          python -m pip install -q ziglang
+          export ANDROID_NDK_HOME="$ANDROID_NDK_LATEST_HOME"
+          python -m raven_analog.tg_mod --sdk ../build/tg-sdk
+          node tests/check_tg_mod.mjs ../build/tg-sdk ../build/tinkerglass/tinkerglass-mod.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: raven-tinkerglass-g3_1600
+          path: build/tinkerglass/tinkerglass-mod.zip
           if-no-files-found: error

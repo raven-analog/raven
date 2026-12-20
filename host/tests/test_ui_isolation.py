@@ -314,3 +314,49 @@ int main(void) {
     )
 
     _compile_and_run(src, exe, [tmp_path, MOD, MOD / "ui"])
+
+
+def test_uninstall_requires_visible_selection_and_fresh_confirmation(tmp_path):
+    src = tmp_path / "confirm.c"
+    exe = tmp_path / ("confirm.exe" if sys.platform == "win32" else "confirm")
+    src.write_text(r"""
+#include <assert.h>
+#include <string.h>
+#include "tg_ui.h"
+static int step, armed, running, selected, fail, scenario;
+static int64_t mono_ms(void) { return step * 100; }
+static int is_flying_armed(void) { return armed; }
+static int view_is_running(void) { return running; }
+#include "raven_uninstall.h"
+
+void tg_ui_list(tg_ui *ui, const char *title, const char *prompt, const tg_ui_item *items,
+                int n, int row, const char *hint) {
+    (void)ui; (void)title; (void)hint;
+    assert(!strcmp(prompt, "Are you sure you want to uninstall Raven?"));
+    assert(n == 2 && !strcmp(items[0].label, "Cancel"));
+    if (!step) assert(row == 0);
+    selected = row;
+}
+int tg_ui_present(tg_ui *ui) { (void)ui; return fail && selected; }
+int tg_ui_key(tg_ui *ui, int timeout) {
+    (void)ui; (void)timeout;
+    ++step;
+    if (scenario == 0) return TG_UI_OK;
+    if (step == 1) return TG_UI_DOWN;
+    if (scenario == 1) return TG_UI_BACK;
+    if (scenario == 2) return TG_UI_EXIT;
+    if (scenario == 3) return TG_UI_NONE;
+    if (scenario == 4) armed = 1;
+    if (scenario == 5) running = 1;
+    if (scenario == 6 && step == 2) return TG_UI_UP;
+    return TG_UI_OK;
+}
+int main(void) {
+    for (scenario = 0; scenario <= 8; ++scenario) {
+        step = armed = running = 0;
+        fail = scenario == 7;
+        assert(confirm_uninstall(NULL) == (scenario == 8));
+    }
+}
+""", encoding="utf-8")
+    _compile_and_run(src, exe, [UI_LIB])

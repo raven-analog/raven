@@ -21,6 +21,9 @@
 
 #include "../analog_conf.h"
 #include "entry.h"
+#ifdef RAVEN_TG_MOD
+#include "tg_request.h"
+#endif
 #include "record.h"
 #include "stock_ui.h"
 
@@ -98,6 +101,13 @@ static void view_start(void)
 
 static void launch_channels(const char *arg)
 {
+#ifdef RAVEN_TG_MOD
+    char path[TG_REQUEST_PATH], line[128];
+    int len = snprintf(line, sizeof line, "%s%s%s\n", H->mod_id, arg ? " " : "", arg ? arg : "");
+    if (len <= 0 || (size_t)len >= sizeof line ||
+        tg_request_put(g_launch, H->mod_id, line, (size_t)len, path, sizeof path) != 0)
+        TG_LOG(H, TG_WARN, "Could not open Raven Analog");
+#else
     char tmp[256], line[128];
     snprintf(tmp, sizeof tmp, "%s.tmp", g_launch);
     snprintf(line, sizeof line, "%s.0%s%s", H->mod_id, arg ? " " : "", arg ? arg : "");
@@ -110,7 +120,16 @@ static void launch_channels(const char *arg)
         close(fd);
         unlink(tmp);
     }
+#endif
 }
+
+#if defined(RAVEN_STANDALONE) && !defined(RK_N3)
+void analog_confirm_uninstall(void)
+{
+    if (!stock_ui_flying() && !stock_ui_analog() && !view_runs())
+        launch_channels("--confirm-uninstall");
+}
+#endif
 
 static void flying_step(void)
 {
@@ -229,7 +248,11 @@ int analog_entry_start(const tg_host *host, const char *run_dir)
     snprintf(g_status, sizeof g_status, "%s/view.status", g_dir);
     snprintf(g_stop, sizeof g_stop, "%s/stop.req", g_dir);
     snprintf(g_out, sizeof g_out, "%s/analog_view.log", g_dir);
+#ifdef RAVEN_TG_MOD
+    snprintf(g_launch, sizeof g_launch, "%s/%s", TG_PATH_RUN, TG_FILE_LAUNCH);
+#else
     snprintf(g_launch, sizeof g_launch, "%s/%s", TG_PATH_RUN, TG_FILE_LAUNCH_REQ);
+#endif
     unlink(g_flying);
 
     char files[200];

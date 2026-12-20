@@ -1,8 +1,8 @@
 # Raven standalone runtime
 
 Raven on DJI Goggles 3 (fw 01.00.1600) **without tinkerglass**: the receiver with its own small
-runtime, installed by the web flasher (`raven-analog/raven-webflasher`). The only thing added to
-DJI's menus is **ANALOG** in Select Aircraft; the Raven UI (5D in the analog view) does the rest.
+runtime, installed by the web flasher (`raven-analog/raven-webflasher`). Select **ANALOG** in
+Select Aircraft. Press the 5D button for the Raven menu.
 
 Evidence level: `source-code verified` and `host-tested` (the package builds with the NDK, the
 index and launch table are checked in `host/tests/test_standalone.py`). **Not yet verified on
@@ -14,14 +14,18 @@ Raven remembers the last channel with video lock and saves receiver and display 
 In analog, choose **Exit digital**, select **Exit digital** again and press OK to confirm.
 Cancel or Back returns to the analog menu.
 
-In the digital UI, **More ? Back to stock till next reboot** ends the current Raven session.
+In the digital UI, **More > Back to stock till next reboot** ends the current Raven session.
 Automatic startup resumes at the next boot if previously enabled.
+
+On an installed G3, **More > Uninstall Raven** asks for confirmation with Cancel selected.
+Back or a 30-second timeout cancels. Removal uses the existing `tgd uninstall` command and
+keeps channels and settings. A RAM trial cannot remove the underlying installation.
+Use the web flasher on N3 or if the G3 preflight refuses removal.
 
 ## Supported setups
 
-For users Raven supports fully stock goggles (this runtime) for now; adding Raven to an installed
-tinkerglass from the flasher is coming later (developers can already try Raven on tinkerglass with
-`docs/TRY-ON-TINKERGLASS.md`). The flasher refuses to install when it
+The standalone flasher is for stock goggles. TinkerGlass users can build the separate
+[Raven Analog mod](../tinkerglass/README.md). The flasher refuses to install when it
 finds tinkerglass, a running natartos, a library preloaded into `dji_glasses` that isn't Raven's, a
 program running from writable storage, or a saved boot command that isn't Raven's; `tgd arm` itself
 never overwrites a foreign boot command.

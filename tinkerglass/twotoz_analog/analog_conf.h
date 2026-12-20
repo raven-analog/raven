@@ -6,6 +6,10 @@
 #ifndef RK_ANALOG_CONF_H
 #define RK_ANALOG_CONF_H
 
+#if defined(RAVEN_TG_MOD) && (defined(RAVEN_STANDALONE) || defined(RK_N3))
+#error "TinkerGlass is a separate G3 build target"
+#endif
+
 #include <errno.h>
 #include <fcntl.h>
 #include <stdint.h>
@@ -41,7 +45,9 @@
  * /data/raven/run) uses it; without one the historical /dev/raven-analog is kept. On the N3
  * /dev is a read-only devtmpfs, so the run root is the path that works there. */
 #ifndef RK_ANALOG_IPC
-#if defined(RK_N3) && defined(TG_PATH_RUN)
+#if defined(RAVEN_TG_MOD)
+#define RK_ANALOG_IPC TG_PATH_RUN "/twotoz_analog/receiver"
+#elif defined(RK_N3) && defined(TG_PATH_RUN)
 #define RK_ANALOG_IPC TG_PATH_RUN "/raven-analog"
 #else
 #define RK_ANALOG_IPC "/dev/raven-analog"
