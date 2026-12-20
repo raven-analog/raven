@@ -82,6 +82,22 @@ int main(void) {
     rk_data_dir_path(conf_path, sizeof conf_path, "analog.conf");
     rk_conf_parse(&c, NULL); assert(c.rf_bw == 1);
     rk_conf_parse(&c, "rf_bw=auto\n"); assert(c.rf_bw == 1);
+    remove(conf_path);
+    c.low_latency = RK_LAT_PHASELOCK;
+    c.aspect = 2;
+    c.picture = 1;
+    c.std = 2;
+    c.scan_all = 1;
+    c.rf_bw = 0;
+    assert(rk_remember_channel(&c, 4, 4, RK_BAND_FREQ[4][4], 1) == 1);
+    assert(rk_remember_channel(&c, 0, 0, RK_BAND_FREQ[0][0], 0) == 0);
+    assert(rk_remember_channel(&c, 0, 0, 5000, 1) == 0);
+    assert(rk_remember_channel(&c, 4, 4, RK_BAND_FREQ[4][4], 1) == 0);
+    rk_conf_t saved;
+    assert(rk_conf_load(&saved) == 0);
+    assert(saved.locked && saved.band == 4 && saved.channel == 4 && saved.freq == RK_BAND_FREQ[4][4]);
+    assert(saved.low_latency == RK_LAT_PHASELOCK && saved.aspect == 2 && saved.picture == 1);
+    assert(saved.std == 2 && saved.scan_all == 1 && saved.rf_bw == 0);
     int modes[4] = { 2, 3, 1, 0 };
     for (int i = 0; i < 4; i++) {
         remove(conf_path); /* Windows rename() does not overwrite existing files */

@@ -124,7 +124,7 @@ EXPORT void *DuStatusMenuStatusMenuDataSource_At(void *self, int i)
     char *item = real ? real(self, i) : NULL;
     const int ours = t_row && item && g_share_str && g_set_frame && CONNECTING(t_note);
     t_row = 0;
-    void *s = ours ? g_new_str("Tap Band Search & Channels in More menu") : NULL;
+    void *s = ours ? g_new_str("Press 5D to select a channel") : NULL;
     if (s) {
         *(void **)(item + ITEM_TITLE) = g_share_str(s);
         if (*(void **)(item + ITEM_VALUE)) g_set_frame(*(void **)(item + ITEM_VALUE), none);
@@ -410,6 +410,66 @@ void *stock_ui_icon(void)
     return o;
 }
 
+#ifdef RAVEN_STANDALONE
+/* More menu adapter derived from Tinkerglass device/core/menu/menu.c
+ * (Zuim and contributors, based on natartos by grom-labs, AGPL-3.0-or-later).
+ * Append one native action after DJI has populated its own entries. */
+static struct {
+    void *menu_class;
+    void (*add)(void *, void *);
+    void (*refresh)(void *);
+    void (*set_count)(void *, int);
+    uintptr_t item[32], action[8];
+} more;
+
+static void back_to_stock(void *context)
+{
+    if (context != &more || stock_ui_flying() || stock_ui_analog()) return;
+    /* The session supervisor handles normal shutdown and restores the DJI UI.
+     * The boot preference lives separately and stays armed across this stop. */
+    int fd = open(TG_PATH_RUN "/" TG_FILE_STOP_REQ,
+                  O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+    if (fd >= 0) close(fd);
+    else TG_LOG(H, TG_WARN, "Could not request a return to the stock UI");
+}
+
+EXPORT void MxBindableAbstractMenu_Reload(void *self)
+{
+    REAL(void, "MxBindableAbstractMenu_Reload", void *);
+    if (!real) return;
+    real(self);
+    if (!self || !more.menu_class || *(void **)self != more.menu_class ||
+        !more.add || !more.refresh || !more.set_count || !g_new_str ||
+        stock_ui_analog() || stock_ui_flying()) return;
+
+    void *data = ((void **)self)[73];
+    if (!data) return;
+    void **methods = *(void ***)data;
+    if (!methods || !methods[11] || !methods[12]) return;
+    int (*count)(void *) = (int (*)(void *))methods[11];
+    uintptr_t *(*item)(void *, int) = (uintptr_t *(*)(void *, int))methods[12];
+    int n = count(data);
+    if (n <= 0) return;
+    uintptr_t *model = item(data, n - 1);
+    if (!model || !model[4]) return;
+    void *label = g_new_str("Back to stock till next reboot");
+    if (!label) return;
+    memcpy(more.item, model, sizeof more.item);
+    memcpy(more.action, (void *)model[4], sizeof more.action);
+    more.action[4] = (uintptr_t)&more;
+    more.action[5] = (uintptr_t)back_to_stock;
+    more.action[6] = 0;
+    more.item[4] = (uintptr_t)more.action;
+    more.item[16] = (uintptr_t)label;
+    more.item[17] = 0;
+    void *icon = stock_ui_icon();
+    if (icon) more.item[5] = (uintptr_t)icon;
+    more.add(self, more.item);
+    more.set_count(self, 0);
+    more.refresh(self);
+}
+#endif
+
 void stock_ui_start(const tg_host *host)
 {
     H = host;
@@ -451,5 +511,11 @@ void stock_ui_start(const tg_host *host)
     if (!ok || !d) { TG_LOG(H, TG_WARN, "stock UI hooks disabled: missing %s", d ? "symbols" : "core.display"); return; }
     g_toast_class = U.toast;
     icon_load();
+#ifdef RAVEN_STANDALONE
+    *(void **)&more.add = dlsym(RTLD_DEFAULT, "MxBindableAbstractMenu_AddItemFromData");
+    *(void **)&more.refresh = dlsym(RTLD_DEFAULT, "MxBindableAbstractMenu_Postreload");
+    *(void **)&more.set_count = dlsym(RTLD_DEFAULT, "CoreVerticalList_OnSetNoOfItems");
+    more.menu_class = dlsym(RTLD_DEFAULT, "__vmt_DuThemedControlsMoreMenu");
+#endif
     g_display = d;
 }

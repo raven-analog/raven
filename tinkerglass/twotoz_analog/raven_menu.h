@@ -7,7 +7,7 @@
  * The host can hook in before including it:
  *   VM_LEASE_KEYS(keys)  which buttons the host claims (the view's GUI lease; default none)
  *   VM_BEFORE_SCAN(vm)   make sure a receiver runs before a scan, < 0 = it did not start
- *   VM_AFTER_TUNE(vm)    after a channel is picked (and saved): e.g. start the receiver
+ *   VM_AFTER_TUNE(vm)    after a channel is picked: e.g. start the receiver
  * SPDX-License-Identifier: AGPL-3.0-or-later
  */
 #ifndef RAVEN_MENU_H
@@ -77,6 +77,9 @@ struct view_menu {
     rk_conf_t conf;
     int dirty;
     uint64_t last_key_ms, last_refresh_ms;
+    uint64_t save_retry_ms;
+    int confirm_exit;
+    int requested_band, requested_ch, requested_freq;
     int want_exit;
     int want_close;         /* a tune from the grid or scan result: close after this key */
     uint64_t show_until;             /* Auto mode: minimum visibility hold timer */
@@ -87,7 +90,7 @@ struct view_menu {
     char busy_path[256];
 };
 
-enum { VM_SCR_MENU, VM_SCR_SCAN, VM_SCR_GRID, VM_SCR_RX, VM_SCR_DIAG, VM_SCR_ABOUT };
+enum { VM_SCR_MENU, VM_SCR_SCAN, VM_SCR_GRID, VM_SCR_LEAVE, VM_SCR_RX, VM_SCR_DIAG, VM_SCR_ABOUT };
 #define VM_SCAN_POLL_MS    200
 #define VM_AUTO_SHOW_MS    4000    /* Auto mode: minimum visibility duration (ms) */
 #define VM_AUTO_POOR_ENTER 45      /* Auto mode: show when signal_pct <= this */
@@ -237,12 +240,14 @@ static void vm_tune(struct view_menu *vm, int band, int ch)
     char cmd[96];
     snprintf(cmd, sizeof cmd, "set-mode analog band %c ch %d freq %d\n", RK_BAND_LETTERS[band], ch + 1, freq);
     const char *step;
-    if (rk_queue_receiver_command(RK_ANALOG_IPC, cmd, &step) < 0) vm_log("tune command failed");
-    vm->conf.band = band;
-    vm->conf.channel = ch;
-    vm->conf.freq = freq;
-    vm->conf.locked = 1;
-    if (rk_conf_save(&vm->conf) < 0) vm_log("cannot save analog.conf");
+    if (rk_queue_receiver_command(RK_ANALOG_IPC, cmd, &step) < 0) {
+        vm_log("tune command failed");
+        return;
+    }
+    /* Keep the last confirmed channel in conf while browsing empty channels. */
+    vm->requested_band = band;
+    vm->requested_ch = ch;
+    vm->requested_freq = freq;
     VM_AFTER_TUNE(vm);
 }
 
@@ -626,6 +631,18 @@ static void vm_key(struct view_menu *vm, enum vm_key k)
         if (k == VM_OK) vm_open(vm);
         return;
     }
+    if (vm->screen == VM_SCR_LEAVE) {
+        if (k == VM_BACK || (k == VM_OK && !vm->confirm_exit)) {
+            vm->screen = VM_SCR_MENU;
+        } else if (k == VM_OK) {
+            vm->want_exit = 1;
+            vm_close(vm);
+        } else if (k == VM_UP || k == VM_DOWN || k == VM_LEFT || k == VM_RIGHT) {
+            vm->confirm_exit = !vm->confirm_exit;
+        }
+        vm->dirty = 1;
+        return;
+    }
     if (vm->screen >= VM_SCR_RX) {
         vm_rx_key(vm, k);
         return;
@@ -669,8 +686,9 @@ static void vm_key(struct view_menu *vm, enum vm_key k)
             int b = vm_best(&vm->m);
             if (b >= 0) vm_tune(vm, vm->m.scan[b].band, vm->m.scan[b].ch);
         } else if (vm->sel == RAVEN_ROW_EXIT) {
-            vm->want_exit = 1;
-            vm_close(vm);
+            vm->confirm_exit = 0;
+            vm->screen = VM_SCR_LEAVE;
+            vm->dirty = 1;
         }
         break;
     default: break;
@@ -716,7 +734,10 @@ static void vm_tick(struct view_menu *vm, uint64_t now)
 static void vm_draw_screen(tg_ui *ui, const raven_model *m, int screen, int sel, int cur,
                            const raven_diag *d, int *top, int *bottom)
 {
-    if (screen == VM_SCR_SCAN) {
+    if (screen == VM_SCR_LEAVE) {
+        raven_draw_leave(ui, cur);
+        raven_menu_rows(top, bottom);
+    } else if (screen == VM_SCR_SCAN) {
         raven_draw_scan(ui, m, cur);
         raven_scan_rows(top, bottom);
     } else if (screen == VM_SCR_RX) {
@@ -739,6 +760,7 @@ static void vm_draw_screen(tg_ui *ui, const raven_model *m, int screen, int sel,
 
 static int vm_cur(const struct view_menu *vm)
 {
+    if (vm->screen == VM_SCR_LEAVE) return vm->confirm_exit;
     return vm->screen == VM_SCR_GRID ? vm->grid_b * 8 + vm->grid_c
          : vm->screen == VM_SCR_RX ? vm->rx_sel : vm->scan_sel;
 }

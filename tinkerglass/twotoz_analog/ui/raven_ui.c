@@ -288,7 +288,7 @@ void raven_draw_menu(tg_ui *ui, const raven_model *m, int sel)
     tg_ui_rect(ui, MENU_X + 32, y - 2, MENU_W - 64, 2, 0, RV_LINE);
     char v[48], name[4];
     static const char *const names[RAVEN_ROW_COUNT] = {
-        "Channel", "Band", "Scan", "Best signal", "OSD Mode", "Receiver", "Exit to digital",
+        "Channel", "Band", "Scan", "Best signal", "OSD Mode", "Receiver", "Exit digital",
     };
     for (int r = 0; r < RAVEN_ROW_COUNT; r++, y += ROW_H) {
         int s = r == sel;
@@ -332,7 +332,7 @@ void raven_draw_menu(tg_ui *ui, const raven_model *m, int sel)
             row(ui, MENU_X, y, MENU_W, ROW_H, "Receiver", NULL, ROW_LINK, s, RV_MUTED);
             break;
         case RAVEN_ROW_EXIT:
-            row(ui, MENU_X, y, MENU_W, ROW_H, "Exit to digital", NULL, ROW_LINK, s, RV_MUTED);
+            row(ui, MENU_X, y, MENU_W, ROW_H, "Exit digital", NULL, ROW_LINK, s, RV_MUTED);
             break;
         }
     }
@@ -626,14 +626,17 @@ void raven_draw_novideo(tg_ui *ui, const raven_model *m)
     tg_ui_text(ui, TG_FONT_BODY, x + 72, y + 80, f, RV_MUTED);
 }
 
-void raven_draw_leave(tg_ui *ui)
+void raven_draw_leave(tg_ui *ui, int confirm)
 {
-    int w = 720, h = 260, x = (TG_UI_W - w) / 2, y = (TG_UI_H - h) / 2;
+    const int w = MENU_W, h = 2 * ROW_H + 196;
+    const int x = MENU_X, y = (TG_UI_H - h) / 2;
     card(ui, x, y, w, h);
-    tg_ui_rect(ui, x + 26, y + 46, 6, 52, 3, RV_RED);
-    tg_ui_text(ui, TG_FONT_TITLE, x + 48, y + 36, "Leave analog?", RV_TEXT);
-    tg_ui_text(ui, TG_FONT_BODY, x + 48, y + 112, "The goggles go back to digital (O4).", RV_MUTED);
-    hint(ui, x, y + h - 76, w, "OK leave   BACK stay");
+    const char *question = "Are you sure you want to leave analog?";
+    int font = tg_ui_text_width(ui, TG_FONT_STRONG, question) > w - 96 ? TG_FONT_SMALL : TG_FONT_STRONG;
+    text_c(ui, font, x + 48, y + 60, question, RV_TEXT);
+    row(ui, x, y + 108, w, ROW_H, "Cancel", NULL, ROW_PLAIN, !confirm, RV_TEXT);
+    row(ui, x, y + 108 + ROW_H, w, ROW_H, "Exit digital", NULL, ROW_PLAIN, confirm, RV_TEXT);
+    hint(ui, x, y + h - 72, w, "OK select   BACK cancel");
 }
 
 void raven_draw_message(tg_ui *ui, const char *title, const char *text)

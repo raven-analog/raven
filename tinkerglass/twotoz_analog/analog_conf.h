@@ -124,7 +124,7 @@ typedef struct {
     int band;       /* 0..6 ('A' = 0 default) */
     int channel;    /* 0..7 (0 default: A1 = 5865) */
     int freq;       /* MHz */
-    int locked;     /* 1 once a user has picked/tuned a channel */
+    int locked;     /* 1 once the receiver confirms video on this channel */
     int rf_assist;  /* always 1: search hold + slow DC estimate (the "RF mode" choice is gone) */
     int std;        /* 0 auto, 1 ntsc, 2 pal */
     int scan_all;   /* 0 common (A/B/E/F/R), 1 all (A..H) */
@@ -430,6 +430,22 @@ static inline int rk_conf_save(const rk_conf_t *c)
     if (lfd >= 0) close(lfd);
 #endif
     return rc;
+}
+
+/* Only a locked, consistent receiver report may replace the startup channel. */
+static inline int rk_remember_channel(rk_conf_t *c, int band, int ch, int freq, int locked)
+{
+    if (!locked || band < 0 || band >= RK_NUM_BANDS || ch < 0 || ch >= 8 ||
+        freq < 5470 || freq > 5969 || RK_BAND_FREQ[band][ch] != freq) return 0;
+    if (c->locked && c->freq == freq && c->band == band && c->channel == ch) return 0;
+    rk_conf_t next = *c;
+    next.band = band;
+    next.channel = ch;
+    next.freq = freq;
+    next.locked = 1;
+    if (rk_conf_save(&next) < 0) return -1;
+    *c = next;
+    return 1;
 }
 
 static inline int rk_fixed2_parse(const char *p)

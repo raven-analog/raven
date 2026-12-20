@@ -581,7 +581,7 @@ def build(out: Path, channel: str | None = None, log=print, *, profile=STANDALON
     # The N3 receiver bins put their IPC on the writable /data/raven/run root (analog_conf.h);
     # without -DRK_N3 they fall back to /dev/raven-analog, which is a read-only devtmpfs on the N3.
     b.compile("lib", preload_path(MOD), _glob(mod_dir, pre["src"]),
-              cflags=[*pre.get("cflags", []), *model_cflags, *[x for i in pre.get("include", []) for x in ("-I", mod_dir / i)]],
+              cflags=["-DRAVEN_STANDALONE", *pre.get("cflags", []), *model_cflags, *[x for i in pre.get("include", []) for x in ("-I", mod_dir / i)]],
               libs=["dl", *pre.get("libs", [])])
     for name, unit in manifest["build"]["bins"].items():
         srcs = _glob(mod_dir, unit["src"])

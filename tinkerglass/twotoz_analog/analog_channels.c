@@ -53,7 +53,7 @@ static int is_flying_armed(void)
     return access(p, F_OK) == 0;
 }
 
-static int launch_analog_view(int scan_only)
+static int launch_analog_view(int scan_only, int freq)
 {
     char exe[512];
 #ifdef RK_N3
@@ -83,7 +83,10 @@ static int launch_analog_view(int scan_only)
             dup2(nul, 2);
             if (nul > 2) close(nul);
         }
-        execl(exe, "analog_view", "--video0", scan_only ? "--scan-only" : (char *)NULL, (char *)NULL);
+        char mhz[16];
+        snprintf(mhz, sizeof mhz, "%d", freq);
+        execl(exe, "analog_view", "--video0", scan_only ? "--scan-only" : "--freq",
+              scan_only ? (char *)NULL : mhz, (char *)NULL);
         _exit(127);
     }
     if (pid > 0) waitpid(pid, NULL, 0);
@@ -137,7 +140,7 @@ static int ch_before_scan(struct view_menu *vm)
     (void)vm;
     if (view_is_running()) return 0;
     if (is_flying_armed()) return -1;
-    if (launch_analog_view(1) < 0) return -1;
+    if (launch_analog_view(1, 0) < 0) return -1;
     g_started_for_scan = 1;
     return wait_daemon_ready(g_ui) == 0 ? 0 : -1;
 }
@@ -256,7 +259,7 @@ int main(int argc, char **argv)
     if (vm.want_exit) {
         ch_request_stop();                 /* Exit to digital: analog_view stops and restores stock */
     } else if (g_tuned && !view_is_running()) {
-        if (!is_flying_armed()) (void)launch_analog_view(0);
+        if (!is_flying_armed()) (void)launch_analog_view(0, vm.requested_freq);
     } else if (g_started_for_scan && !g_tuned) {
         ch_request_stop();                 /* only scanned: leave the goggles as they were */
     }

@@ -176,6 +176,7 @@ static void vm_poll_events(struct view_menu *vm, int video_up, unsigned key_mask
                 if (ev[j].type != EV_KEY || ev[j].value == 0) continue;
                 enum vm_key k = vm_map(i, ev[j].code);
                 if (k == VM_NONE) continue;
+                if (ev[j].value != 1 && (k == VM_OK || vm->screen == VM_SCR_LEAVE)) continue;
                 /* DJI's own menu has the buttons while it is busy */
                 if (busy) continue;
                 if (!vm->open && (!video_up || ev[j].value != 1)) continue;   /* open on a press, not a repeat */
@@ -214,6 +215,19 @@ static void vm_osd(struct view_menu *vm, const struct rk_osd_state *st)
     int b = rk_band_index(st->band[0]);
     if (b >= 0 && st->band[1] >= '1' && st->band[1] <= '8') {
         int ch = st->band[1] - '1';
+        /* Several bands share frequencies. Keep the selected channel name. */
+        if (vm->requested_freq && vm->requested_freq == (int)st->freq_mhz) {
+            b = vm->requested_band;
+            ch = vm->requested_ch;
+        } else if (vm->conf.freq == (int)st->freq_mhz) {
+            b = vm->conf.band;
+            ch = vm->conf.channel;
+        }
+        if (!vm->scanning && now >= vm->save_retry_ms &&
+            rk_remember_channel(&vm->conf, b, ch, (int)st->freq_mhz, locked) < 0) {
+            vm_log("cannot save locked channel");
+            vm->save_retry_ms = now + 5000u;
+        }
         if (b != vm->m.band || ch != vm->m.ch) chan_changed = 1;
         vm->m.band = b;
         vm->m.ch = ch;
