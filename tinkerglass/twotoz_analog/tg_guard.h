@@ -25,6 +25,9 @@ static inline int raven_lock_state(const char *path)
     return state;
 }
 
+#define RAVEN_BLOCK_STANDALONE "Standalone Raven is running"
+#define RAVEN_BLOCK_MOD "Another analog mod is installed"
+
 /* Why the receiver may not start, or NULL. why (optional) gets the detail. */
 static inline const char *raven_conflict_why(const char *session, const char *root, char *why, size_t n)
 {
@@ -34,7 +37,7 @@ static inline const char *raven_conflict_why(const char *session, const char *ro
     int e;
     int state = raven_lock_state(session);
     e = errno;
-    if (state == 1) return "Standalone Raven is running";
+    if (state == 1) return RAVEN_BLOCK_STANDALONE;
     if (state < 0) {
         snprintf(why, n, "%s: errno %d", session, e);
         return "Cannot check standalone Raven";
@@ -56,14 +59,14 @@ static inline const char *raven_conflict_why(const char *session, const char *ro
         }
         const char *id = entry->d_name;
         if (id[0] == '.' || !strcmp(id, "twotoz_analog")) continue;
-        if (strstr(id, "analog") != NULL) { snprintf(why, n, "%s", id); reason = "Another analog mod is installed"; break; }
+        if (strstr(id, "analog") != NULL) { snprintf(why, n, "%s", id); reason = RAVEN_BLOCK_MOD; break; }
         static const char *const bins[] = { "bin/analog_view", "bin/rk_analogd" };
         for (unsigned i = 0; !reason && i < 2; i++) {
             char path[320];
             snprintf(path, sizeof path, "%s/%s", id, bins[i]);
             if (faccessat(dirfd(mods), path, F_OK, 0) == 0) {
                 snprintf(why, n, "%s", id);
-                reason = "Another analog mod is installed";
+                reason = RAVEN_BLOCK_MOD;
             } else if (errno != ENOENT && errno != ENOTDIR) {
                 snprintf(why, n, "%s: errno %d", path, errno);
                 reason = "Cannot read the installed mods";
@@ -83,11 +86,6 @@ static inline int raven_conflict_at(const char *session, const char *root)
 #define RAVEN_SESSION_LOCK "/data/raven/run/session.lock"
 #define RAVEN_MODS_DIR TG_PATH_CURRENT "/mods"
 
-static inline int raven_conflict(void)
-{
-    return raven_conflict_at(RAVEN_SESSION_LOCK, RAVEN_MODS_DIR);
-}
-
 /* NULL when the receiver may start; else a short reason and, in why, the detail. */
 static inline const char *raven_launch_block(char *why, size_t n)
 {
@@ -104,6 +102,16 @@ static inline const char *raven_launch_block(char *why, size_t n)
         return "Cannot check the Select Aircraft hook";
     }
     return raven_conflict_why(RAVEN_SESSION_LOCK, RAVEN_MODS_DIR, why, n);
+}
+
+/* The reason, what to do about it, then the detail: the popup shows one line and cuts its end.
+ * Only a real conflict may tell the user to remove another analog mod. */
+static inline void raven_block_text(char *out, size_t n, const char *reason, const char *why)
+{
+    const char *advice = !strcmp(reason, RAVEN_BLOCK_STANDALONE) ? "Stop it, then try again."
+                       : !strcmp(reason, RAVEN_BLOCK_MOD) ? "Install only one analog mod at a time."
+                       : "Restart the goggles and try again.";
+    snprintf(out, n, "%s. %s%s%s%s", reason, advice, why[0] ? " (" : "", why, why[0] ? ")" : "");
 }
 
 static inline int raven_can_launch(void)

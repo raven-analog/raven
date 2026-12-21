@@ -237,9 +237,8 @@ int main(int argc, char **argv)
     char why[200], text[320];
     const char *blocked = raven_launch_block(why, sizeof why);
     if (blocked) {
-        snprintf(text, sizeof text, "%s.%s%s Stop standalone Raven. Install only one analog mod at a time.",
-                 blocked, why[0] ? " " : "", why);
-        fprintf(stderr, "Raven Analog unavailable: %s (%s)\n", blocked, why);
+        raven_block_text(text, sizeof text, blocked, why);
+        fprintf(stderr, "Raven Analog unavailable: %s\n", text);
         tg_ui *popup = tg_ui_open_popup("twotoz_analog");
         if (popup) {
             tg_ui_message(popup, "Raven Analog unavailable", text);

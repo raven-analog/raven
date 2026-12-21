@@ -83,6 +83,23 @@ int main(void) {
     assert(!raven_conflict_at("session", "mods"));
     assert(!close(open("mods/fork/bin/analog_view", O_CREAT | O_WRONLY, 0600)));
     assert(raven_conflict_at("session", "mods"));
+
+    /* each reason gives its own advice; only a real conflict blames another analog mod */
+    char why[200], text[320];
+    const char *r = raven_conflict_why("session", "mods", why, sizeof why);
+    raven_block_text(text, sizeof text, r, why);
+    assert(!strcmp(text, "Another analog mod is installed. Install only one analog mod at a time. (fork)"));
+    assert(!unlink("mods/fork/bin/analog_view"));
+    fd = open("session", O_RDWR);
+    assert(fd >= 0 && !flock(fd, LOCK_EX | LOCK_NB));
+    raven_block_text(text, sizeof text, raven_conflict_why("session", "mods", why, sizeof why), why);
+    assert(!strcmp(text, "Standalone Raven is running. Stop it, then try again."));
+    close(fd);
+    assert(!raven_conflict_why("session", "mods", why, sizeof why));
+    /* no other analog mod, but the Select Aircraft hook is not up: 0.1.92 blamed another mod here */
+    r = raven_launch_block(why, sizeof why);
+    raven_block_text(text, sizeof text, r, why);
+    assert(r && !strstr(text, "analog mod") && strstr(text, "Restart the goggles"));
 }
 """, encoding="utf-8")
     exe = tmp_path / "guard"
