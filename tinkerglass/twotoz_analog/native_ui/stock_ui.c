@@ -18,6 +18,7 @@
 #include "bgsupp.h"
 #include "record.h"
 #include "stock_ui.h"
+#include "entry.h"
 
 #define EXPORT __attribute__((visibility("default")))
 #define REAL(ret, name, ...) \
@@ -96,7 +97,7 @@ EXPORT void DuStatusMenuStatusMenuDataSource_onUavType(void *self, void *sender)
 EXPORT void *DuUAVUAV__GetName(void *self)
 {
     REAL(void *, "DuUAVUAV__GetName", void *);
-    void *s = t_title && g_new_str ? g_new_str("ANALOG") : NULL;
+    void *s = t_title && g_new_str ? g_new_str(RAVEN_AIRCRAFT_NAME) : NULL;
     return s ? s : real ? real(self) : NULL;
 }
 
@@ -124,7 +125,7 @@ EXPORT void *DuStatusMenuStatusMenuDataSource_At(void *self, int i)
     char *item = real ? real(self, i) : NULL;
     const int ours = t_row && item && g_share_str && g_set_frame && CONNECTING(t_note);
     t_row = 0;
-    void *s = ours ? g_new_str("Tap Band Search & Channels in More menu") : NULL;
+    void *s = ours ? g_new_str("Press 5D to select a channel") : NULL;
     if (s) {
         *(void **)(item + ITEM_TITLE) = g_share_str(s);
         if (*(void **)(item + ITEM_VALUE)) g_set_frame(*(void **)(item + ITEM_VALUE), none);
@@ -361,26 +362,30 @@ void stock_ui_set(int analog, int connecting, const char *message)
 
 #define TILE_W 200
 #define TILE_H 120
+#define MORE_ICON 104
 static unsigned char g_icon[TILE_W * TILE_H * 4];
 static int g_icon_ok;
 static uint64_t xy(int x, int y) { return (uint32_t)x | (uint64_t)(uint32_t)y << 32; }
 
-static void icon_load(void)
+/* Read an NC01 asset centred into a w x h premultiplied BGRA picture. */
+static int nc01_load(const char *name, unsigned char *out, int tw, int th)
 {
     static unsigned char line[256 * 4];
     unsigned char h[12];
     char p[256];
-    if (H->path(TG_PATH_KIND_FILES, NULL, p, (int)sizeof p - 24) < 0) return;
-    strcat(p, "/assets/tile.rgba");
+    int ok = 0;
+    if (H->path(TG_PATH_KIND_FILES, NULL, p, (int)sizeof p - 40) < 0) return 0;
+    strcat(p, "/assets/");
+    strcat(p, name);
     int fd = open(p, O_RDONLY | O_CLOEXEC);
-    if (fd < 0) return;
+    if (fd < 0) return 0;
     if (read(fd, h, 12) == 12 && !memcmp(h, "NC01", 4)) {
-        const int w = h[4] | h[5] << 8, n = h[8] | h[9] << 8, x0 = (TILE_W - w) / 2, y0 = (TILE_H - n) / 2;
-        g_icon_ok = w > 0 && n > 0 && w <= TILE_W && n <= TILE_H;
-        for (int y = 0; g_icon_ok && y < n; y++) {
-            if (read(fd, line, (size_t)w * 4) != w * 4) { g_icon_ok = 0; break; }
+        const int w = h[4] | h[5] << 8, n = h[8] | h[9] << 8, x0 = (tw - w) / 2, y0 = (th - n) / 2;
+        ok = w > 0 && n > 0 && w <= tw && n <= th && w <= 256;
+        for (int y = 0; ok && y < n; y++) {
+            if (read(fd, line, (size_t)w * 4) != w * 4) { ok = 0; break; }
             for (int x = 0; x < w; x++) {
-                unsigned char *d = g_icon + ((y0 + y) * TILE_W + x0 + x) * 4;
+                unsigned char *d = out + ((y0 + y) * tw + x0 + x) * 4;
                 const unsigned a = line[4 * x + 3];
                 for (int c = 0; c < 3; c++) d[c] = (unsigned char)((line[4 * x + 2 - c] * a + 127) / 255);
                 d[3] = (unsigned char)a;
@@ -388,17 +393,23 @@ static void icon_load(void)
         }
     }
     close(fd);
+    return ok;
 }
 
-void *stock_ui_icon(void)
+static void icon_load(void)
 {
-    if (!g_icon_ok) return NULL;
-    unsigned char *raw = U.create_bmp(0, xy(TILE_W, TILE_H), 0, 1);
-    unsigned char *lk = raw ? U.lock_bmp(raw, 0, 0, xy(TILE_W, TILE_H), 0, 1) : NULL;
+    g_icon_ok = nc01_load("tile.rgba", g_icon, TILE_W, TILE_H);
+}
+
+/* A ResourcesBitmap holding a w x h picture from nc01_load. */
+static void *make_bitmap(const unsigned char *pic, int w, int h)
+{
+    unsigned char *raw = U.create_bmp(0, xy(w, h), 0, 1);
+    unsigned char *lk = raw ? U.lock_bmp(raw, 0, 0, xy(w, h), 0, 1) : NULL;
     if (!lk) return NULL;
     unsigned char *px = *(unsigned char **)lk;
-    const int dx = *(int *)(lk + 8), dy = *(int *)(lk + 12), ok = px && dx == 4 && dy >= TILE_W * 4;
-    for (int y = 0; ok && y < TILE_H; y++) memcpy(px + (long)y * dy, g_icon + y * TILE_W * 4, TILE_W * 4);
+    const int dx = *(int *)(lk + 8), dy = *(int *)(lk + 12), ok = px && dx == 4 && dy >= w * 4;
+    for (int y = 0; ok && y < h; y++) memcpy(px + (long)y * dy, pic + y * w * 4, (size_t)w * 4);
     U.unlock_bmp(lk);
     unsigned char *o = ok ? U.new_obj(U.res_bmp, 0) : NULL;
     if (!o) return NULL;
@@ -410,7 +421,98 @@ void *stock_ui_icon(void)
     return o;
 }
 
-void stock_ui_start(const tg_host *host)
+void *stock_ui_icon(void)
+{
+    return g_icon_ok ? make_bitmap(g_icon, TILE_W, TILE_H) : NULL;
+}
+
+#ifdef RAVEN_STANDALONE
+/* More menu adapter derived from Tinkerglass device/core/menu/menu.c
+ * (Zuim and contributors, based on natartos by grom-labs, AGPL-3.0-or-later).
+ * Each row needs its own backing objects for the lifetime of the menu. */
+struct more_row {
+    uintptr_t item[32], action[8];
+    unsigned char icon[MORE_ICON * MORE_ICON * 4];   /* white OEM-style line icon */
+    int icon_ok;
+};
+static struct {
+    void *menu_class;
+    void (*add)(void *, void *);
+    void (*refresh)(void *);
+    void (*set_count)(void *, int);
+    struct more_row stock, uninstall;
+} more;
+
+static void back_to_stock(void *context)
+{
+    if (context != &more.stock || stock_ui_flying() || stock_ui_analog()) return;
+    /* The session supervisor handles normal shutdown and restores the DJI UI.
+     * The boot preference lives separately and stays armed across this stop. */
+    int fd = open(TG_PATH_RUN "/" TG_FILE_STOP_REQ,
+                  O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+    if (fd >= 0) close(fd);
+    else TG_LOG(H, TG_WARN, "Could not request a return to the stock UI");
+}
+
+#ifndef RK_N3
+static void request_uninstall(void *context)
+{
+    if (context == &more.uninstall) analog_confirm_uninstall();
+}
+#endif
+
+static void more_add_row(void *self, const uintptr_t *model, struct more_row *row,
+                         const char *title, const char *detail, void (*select)(void *))
+{
+    void *label = g_new_str(title);
+    if (!label) return;
+    void *subtitle = detail ? g_new_str(detail) : NULL;
+    memcpy(row->item, model, sizeof row->item);
+    memcpy(row->action, (void *)model[4], sizeof row->action);
+    row->action[4] = (uintptr_t)row;
+    row->action[5] = (uintptr_t)select;
+    row->action[6] = (uintptr_t)subtitle;
+    row->item[4] = (uintptr_t)row->action;
+    row->item[16] = (uintptr_t)label;
+    row->item[17] = (uintptr_t)subtitle;
+    /* Without its own icon the row keeps the stock template's. */
+    void *icon = row->icon_ok ? make_bitmap(row->icon, MORE_ICON, MORE_ICON) : NULL;
+    if (icon) row->item[5] = (uintptr_t)icon;
+    more.add(self, row->item);
+}
+
+EXPORT void MxBindableAbstractMenu_Reload(void *self)
+{
+    REAL(void, "MxBindableAbstractMenu_Reload", void *);
+    if (!real) return;
+    real(self);
+    if (!self || !more.menu_class || *(void **)self != more.menu_class ||
+        !more.add || !more.refresh || !more.set_count || !g_new_str ||
+        stock_ui_analog() || stock_ui_flying()) return;
+
+    void *data = ((void **)self)[73];
+    if (!data) return;
+    void **methods = *(void ***)data;
+    if (!methods || !methods[11] || !methods[12]) return;
+    int (*count)(void *) = (int (*)(void *))methods[11];
+    uintptr_t *(*item)(void *, int) = (uintptr_t *(*)(void *, int))methods[12];
+    int n = count(data);
+    if (n <= 0) return;
+    uintptr_t *model = item(data, n - 1);
+    if (!model || !model[4]) return;
+#ifdef RK_N3
+    more_add_row(self, model, &more.stock, "Back to stock till next reboot",
+                 "To uninstall Raven, use the web flasher", back_to_stock);
+#else
+    more_add_row(self, model, &more.stock, "Back to stock till next reboot", NULL, back_to_stock);
+    more_add_row(self, model, &more.uninstall, "Uninstall Raven", NULL, request_uninstall);
+#endif
+    more.set_count(self, 0);
+    more.refresh(self);
+}
+#endif
+
+int stock_ui_start(const tg_host *host)
 {
     H = host;
     int ok = 1;
@@ -448,8 +550,19 @@ void stock_ui_start(const tg_host *host)
     if (U.load_str && U.rec_literals) *(void **)&U.rec_flicker = dlsym(RTLD_DEFAULT, "DuOSDRecordIndicators_flickerTopRec");
     for (int i = 0; i < NHIDE; i++) g_hide[i] = dlsym(RTLD_DEFAULT, HIDE[i]);
     const tg_display_api *d = host->service_get(TG_SERVICE_DISPLAY, 2);
-    if (!ok || !d) { TG_LOG(H, TG_WARN, "stock UI hooks disabled: missing %s", d ? "symbols" : "core.display"); return; }
+    if (!ok || !d) { TG_LOG(H, TG_WARN, "stock UI hooks disabled: missing %s", d ? "symbols" : "core.display"); return -1; }
     g_toast_class = U.toast;
     icon_load();
+#ifdef RAVEN_STANDALONE
+    *(void **)&more.add = dlsym(RTLD_DEFAULT, "MxBindableAbstractMenu_AddItemFromData");
+    *(void **)&more.refresh = dlsym(RTLD_DEFAULT, "MxBindableAbstractMenu_Postreload");
+    *(void **)&more.set_count = dlsym(RTLD_DEFAULT, "CoreVerticalList_OnSetNoOfItems");
+    more.menu_class = dlsym(RTLD_DEFAULT, "__vmt_DuThemedControlsMoreMenu");
+    more.stock.icon_ok = nc01_load("more_stock.rgba", more.stock.icon, MORE_ICON, MORE_ICON);
+#ifndef RK_N3
+    more.uninstall.icon_ok = nc01_load("more_uninstall.rgba", more.uninstall.icon, MORE_ICON, MORE_ICON);
+#endif
+#endif
     g_display = d;
+    return A.motors && g_auto_object ? 0 : -1;
 }

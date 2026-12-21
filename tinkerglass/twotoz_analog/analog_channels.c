@@ -14,6 +14,9 @@
 #endif
 
 #include "analog_conf.h"
+#ifdef RAVEN_TG_MOD
+#include "tg_guard.h"
+#endif
 #include "tg_ui.h"
 #include "ui/raven_ui.h"
 
@@ -53,7 +56,7 @@ static int is_flying_armed(void)
     return access(p, F_OK) == 0;
 }
 
-static int launch_analog_view(int scan_only)
+static int launch_analog_view(int scan_only, int freq)
 {
     char exe[512];
 #ifdef RK_N3
@@ -83,7 +86,10 @@ static int launch_analog_view(int scan_only)
             dup2(nul, 2);
             if (nul > 2) close(nul);
         }
-        execl(exe, "analog_view", "--video0", scan_only ? "--scan-only" : (char *)NULL, (char *)NULL);
+        char mhz[16];
+        snprintf(mhz, sizeof mhz, "%d", freq);
+        execl(exe, "analog_view", "--video0", scan_only ? "--scan-only" : "--freq",
+              scan_only ? (char *)NULL : mhz, (char *)NULL);
         _exit(127);
     }
     if (pid > 0) waitpid(pid, NULL, 0);
@@ -137,7 +143,7 @@ static int ch_before_scan(struct view_menu *vm)
     (void)vm;
     if (view_is_running()) return 0;
     if (is_flying_armed()) return -1;
-    if (launch_analog_view(1) < 0) return -1;
+    if (launch_analog_view(1, 0) < 0) return -1;
     g_started_for_scan = 1;
     return wait_daemon_ready(g_ui) == 0 ? 0 : -1;
 }
@@ -169,8 +175,79 @@ static enum vm_key ch_key(int k)
     }
 }
 
+#if defined(RAVEN_STANDALONE) && !defined(RK_N3)
+#define RAVEN_TGD TG_PATH_CURRENT "/" TG_FILE_TGD
+
+/* A RAM trial can be mounted over an existing installation. Never let a
+ * temporary session remove the copy underneath it. */
+static int installed_on_vendor(void)
+{
+    struct stat vendor, app;
+    return stat(TG_PATH_VENDOR_MOUNT, &vendor) == 0 &&
+           stat(RAVEN_TGD, &app) == 0 && S_ISREG(app.st_mode) &&
+           app.st_dev == vendor.st_dev && access(RAVEN_TGD, X_OK) == 0;
+}
+
+#include "raven_uninstall.h"
+
+static void uninstall_dialog(tg_ui *ui)
+{
+    if (!installed_on_vendor()) {
+        raven_draw_message(ui, "Uninstall Raven", "No permanent install detected. Check the web flasher.");
+    } else {
+        if (!confirm_uninstall(ui)) return;
+        raven_draw_message(ui, "Uninstall Raven", "Removing Raven...");
+        if (tg_ui_present(ui) != 0 || !installed_on_vendor() ||
+            is_flying_armed() || view_is_running()) return;
+        pid_t pid = fork();
+        if (pid == 0) {
+            execl(RAVEN_TGD, "tgd", "uninstall", (char *)NULL);
+            _exit(127);
+        }
+        /* tgd stops the UI session before removal. Let it close this app
+         * immediately, but report a failed preflight if we're still here. */
+        while (pid > 0) {
+            int status;
+            pid_t done = waitpid(pid, &status, WNOHANG);
+            if (done == pid) {
+                if (WIFEXITED(status) && WEXITSTATUS(status) == 0) return;
+                break;
+            }
+            if (done < 0 && errno != EINTR) break;
+            if (tg_ui_key(ui, 100) == TG_UI_EXIT) return;
+        }
+        raven_draw_message(ui, "Uninstall Raven", "Removal failed. Use Remove RAVEN in the web flasher.");
+    }
+    if (tg_ui_present(ui) == 0) tg_ui_key(ui, 6000);
+}
+#endif
+
 int main(int argc, char **argv)
 {
+#if defined(RAVEN_STANDALONE) && !defined(RK_N3)
+    if (argc == 2 && !strcmp(argv[1], "--confirm-uninstall")) {
+        tg_ui *popup = tg_ui_open_popup("twotoz_analog");
+        if (!popup) return 1;
+        uninstall_dialog(popup);
+        tg_ui_close(popup);
+        return 0;
+    }
+#endif
+#ifdef RAVEN_TG_MOD
+    char why[200], text[320];
+    const char *blocked = raven_launch_block(why, sizeof why);
+    if (blocked) {
+        raven_block_text(text, sizeof text, blocked, why);
+        fprintf(stderr, "Raven Analog unavailable: %s\n", text);
+        tg_ui *popup = tg_ui_open_popup("twotoz_analog");
+        if (popup) {
+            tg_ui_message(popup, "Raven Analog unavailable", text);
+            if (tg_ui_present(popup) == 0) tg_ui_key(popup, 5000);
+            tg_ui_close(popup);
+        }
+        return 1;
+    }
+#endif
     int entry_search = argc > 1 &&
                        (!strcmp(argv[1], "--entry-search") || !strcmp(argv[1], "--scan"));
     int status_only = argc > 1 && !strcmp(argv[1], "--status");
@@ -256,7 +333,7 @@ int main(int argc, char **argv)
     if (vm.want_exit) {
         ch_request_stop();                 /* Exit to digital: analog_view stops and restores stock */
     } else if (g_tuned && !view_is_running()) {
-        if (!is_flying_armed()) (void)launch_analog_view(0);
+        if (!is_flying_armed()) (void)launch_analog_view(0, vm.requested_freq);
     } else if (g_started_for_scan && !g_tuned) {
         ch_request_stop();                 /* only scanned: leave the goggles as they were */
     }

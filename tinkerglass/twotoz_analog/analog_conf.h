@@ -6,6 +6,10 @@
 #ifndef RK_ANALOG_CONF_H
 #define RK_ANALOG_CONF_H
 
+#if defined(RAVEN_TG_MOD) && (defined(RAVEN_STANDALONE) || defined(RK_N3))
+#error "TinkerGlass is a separate G3 build target"
+#endif
+
 #include <errno.h>
 #include <fcntl.h>
 #include <stdint.h>
@@ -41,7 +45,9 @@
  * /data/raven/run) uses it; without one the historical /dev/raven-analog is kept. On the N3
  * /dev is a read-only devtmpfs, so the run root is the path that works there. */
 #ifndef RK_ANALOG_IPC
-#if defined(RK_N3) && defined(TG_PATH_RUN)
+#if defined(RAVEN_TG_MOD)
+#define RK_ANALOG_IPC TG_PATH_RUN "/twotoz_analog/receiver"
+#elif defined(RK_N3) && defined(TG_PATH_RUN)
 #define RK_ANALOG_IPC TG_PATH_RUN "/raven-analog"
 #else
 #define RK_ANALOG_IPC "/dev/raven-analog"
@@ -124,7 +130,7 @@ typedef struct {
     int band;       /* 0..6 ('A' = 0 default) */
     int channel;    /* 0..7 (0 default: A1 = 5865) */
     int freq;       /* MHz */
-    int locked;     /* 1 once a user has picked/tuned a channel */
+    int locked;     /* 1 once the receiver confirms video on this channel */
     int rf_assist;  /* always 1: search hold + slow DC estimate (the "RF mode" choice is gone) */
     int std;        /* 0 auto, 1 ntsc, 2 pal */
     int scan_all;   /* 0 common (A/B/E/F/R), 1 all (A..H) */
@@ -347,7 +353,7 @@ static inline void rk_conf_parse(rk_conf_t *c, const char *text)
     c->topbar = 1;
     c->picture = 0;
     c->rf_bw = 1;
-    c->low_latency = rk_latency_normalize(RK_LAT_JIT);
+    c->low_latency = rk_latency_normalize(RK_LAT_PHASELOCK);   /* G3: Low Latency by default */
     if (!text) return;
 
     const char *b = rk_kv_find(text, "band");
@@ -388,7 +394,7 @@ static inline void rk_conf_parse(rk_conf_t *c, const char *text)
     const char *rbw = rk_kv_find(text, "rf_bw");
     /* Legacy Auto settings use the manual 20 MHz default. */
     if (rbw && !strncmp(rbw, "10", 2)) c->rf_bw = 0;
-    int ll = rk_kv_int(text, "low_latency", RK_LAT_JIT);
+    int ll = rk_kv_int(text, "low_latency", RK_LAT_PHASELOCK);
     c->low_latency = rk_latency_normalize(ll);
 }
 
@@ -430,6 +436,22 @@ static inline int rk_conf_save(const rk_conf_t *c)
     if (lfd >= 0) close(lfd);
 #endif
     return rc;
+}
+
+/* Only a locked, consistent receiver report may replace the startup channel. */
+static inline int rk_remember_channel(rk_conf_t *c, int band, int ch, int freq, int locked)
+{
+    if (!locked || band < 0 || band >= RK_NUM_BANDS || ch < 0 || ch >= 8 ||
+        freq < 5470 || freq > 5969 || RK_BAND_FREQ[band][ch] != freq) return 0;
+    if (c->locked && c->freq == freq && c->band == band && c->channel == ch) return 0;
+    rk_conf_t next = *c;
+    next.band = band;
+    next.channel = ch;
+    next.freq = freq;
+    next.locked = 1;
+    if (rk_conf_save(&next) < 0) return -1;
+    *c = next;
+    return 1;
 }
 
 static inline int rk_fixed2_parse(const char *p)

@@ -101,7 +101,7 @@ int main(void)
 
     rk_conf_t conf;
     rk_conf_parse(&conf, "");
-    assert(conf.low_latency == RK_LAT_JIT);
+    assert(conf.low_latency == RK_LAT_PHASELOCK);
     rk_conf_parse(&conf, "low_latency=0\nrf_bw=20\n");
     assert(conf.low_latency == RK_LAT_JIT && conf.rf_bw == 1);
     rk_conf_parse(&conf, "low_latency=1\n");

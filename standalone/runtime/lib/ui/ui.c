@@ -641,7 +641,7 @@ int tg_ui_key_or_fd(tg_ui *ui, int timeout_ms, int wake_fd) {
                     if (KEYMAP[k].key == TG_UI_BACK) {
                         if (ev.value == 1) ui->back_down_ms = tgc_mono_ms();
                         else if (ev.value == 0 && ui->back_down_ms) { ui->back_down_ms = 0; return TG_UI_BACK; }
-                    } else if (ev.value == 1 || ev.value == 2) {
+                    } else if (ev.value == 1 || (ev.value == 2 && KEYMAP[k].key != TG_UI_OK)) {
                         return KEYMAP[k].key;               /* 2 = auto-repeat: scrolling */
                     }
                 }

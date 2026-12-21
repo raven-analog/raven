@@ -248,6 +248,11 @@ static int v0_lease_take(void)
             if (access(V0.ack_path, F_OK) == 0) { V0.lease = fd; return 0; }
             usleep(20000);
         }
+#ifdef RAVEN_TG_MOD
+        unlink(V0.lease_path);
+        close(fd);
+        return v0_fail("core.display lease timeout", ETIMEDOUT);
+#else
         /* No core.display here (N3 RAM trial). Try to hide the GUI ourselves; if the plane is
          * owned by DJI's UI that fails, and the video still presents when the UI is not drawing
          * over it (the flasher stops the stock UI for the trial). Never abort on the lease. */
@@ -255,6 +260,7 @@ static int v0_lease_take(void)
         unlink(V0.lease_path);
         close(fd);
         return 0;
+#endif
     }
     return v0_fail("open GUI lease", EAGAIN);
 }
@@ -864,6 +870,14 @@ static void v0_scale_nv12_span_cached(const uint8_t *base_y, const uint8_t *base
 }
 
 static struct v0_bilinear_map v0_bilinear_filter_g;
+
+/* G3: bilinear at 10 MHz too, as at 20 MHz. It takes under half the cubic scaler's work (ARM-emulated).
+ * The N3 only runs at 10 MHz and keeps the cubic scaler it was tuned with. */
+#ifdef RK_N3
+#define V0_BILINEAR_ALWAYS 0
+#else
+#define V0_BILINEAR_ALWAYS 1
+#endif
 
 static void v0_scale_nv12_span_bilinear_cached(const uint8_t *base_y, const uint8_t *base_uv,
                                         unsigned height, unsigned avail_first, unsigned avail_end,

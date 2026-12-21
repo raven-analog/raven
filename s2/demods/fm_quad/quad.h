@@ -12,6 +12,7 @@ enum { QUAD_BLOCK = 1024, QUAD_LUT_BITS = 6 };
 struct quad_state {
     uint32_t previous;
     uint32_t weights[4];
+    uint32_t noise[4];     /* each chain's averaged noise power; 0 = no estimate yet */
 };
 
 /* IQ8X4 (Phase D, g3_1600 only): four chains of native signed 8-bit I/Q, one 8-byte record

@@ -7,6 +7,9 @@
 
 #include "tg.h"
 
+#if defined(RAVEN_STANDALONE) && !defined(RK_N3)
+void analog_confirm_uninstall(void);
+#endif
 int analog_entry_start(const tg_host *host, const char *run_dir);
 
 #endif

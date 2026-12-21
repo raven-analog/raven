@@ -1,18 +1,31 @@
 # Raven standalone runtime
 
 Raven on DJI Goggles 3 (fw 01.00.1600) **without tinkerglass**: the receiver with its own small
-runtime, installed by the web flasher (`raven-analog/raven-webflasher`). The only thing added to
-DJI's menus is **ANALOG** in Select Aircraft; the Raven UI (5D in the analog view) does the rest.
+runtime, installed by the web flasher (`raven-analog/raven-webflasher`). Select **ANALOG** in
+Select Aircraft. Press the 5D button for the Raven menu.
 
 Evidence level: `source-code verified` and `host-tested` (the package builds with the NDK, the
 index and launch table are checked in `host/tests/test_standalone.py`). **Not yet verified on
 actual Raven hardware.**
 
+## Session controls
+
+Raven remembers the last channel with video lock and saves receiver and display preferences.
+In analog, choose **Exit digital**, select **Exit digital** again and press OK to confirm.
+Cancel or Back returns to the analog menu.
+
+In the digital UI, **More > Back to stock till next reboot** ends the current Raven session.
+Automatic startup resumes at the next boot if previously enabled.
+
+On an installed G3, **More > Uninstall Raven** asks for confirmation with Cancel selected.
+Back or a 30-second timeout cancels. Removal uses the existing `tgd uninstall` command and
+keeps channels and settings. A RAM trial cannot remove the underlying installation.
+Use the web flasher on N3 or if the G3 preflight refuses removal.
+
 ## Supported setups
 
-For users Raven supports fully stock goggles (this runtime) for now; adding Raven to an installed
-tinkerglass from the flasher is coming later (developers can already try Raven on tinkerglass with
-`docs/TRY-ON-TINKERGLASS.md`). The flasher refuses to install when it
+The standalone flasher is for stock goggles. TinkerGlass users can build the separate
+[Raven Analog mod](../tinkerglass/README.md). The flasher refuses to install when it
 finds tinkerglass, a running natartos, a library preloaded into `dji_glasses` that isn't Raven's, a
 program running from writable storage, or a saved boot command that isn't Raven's; `tgd arm` itself
 never overwrites a foreign boot command.
@@ -31,7 +44,7 @@ installed: `tgd boot` sees the changed build and starts the stock UI instead of 
 | `tgd` | `device/runtime/tgd` | install (`commit`, `--ram`), `finalize`, `rollback`, `uninstall`, `leave-ram`, `start`/`stop`, `status`, `log`, boot start (`arm`/`disarm`, the boot gates, BACK bypass, attempt ladder), kill switch (`safe`). Gone: hub and control-link processes, USB mode, `config`, `power`, battery |
 | loader | `device/runtime/loader` | unchanged |
 | `core.display` | `device/core/display` | unchanged (the GUI lease VIDEO0 needs, popups, key filter) |
-| `core.menu` | `device/core/menu` | **launch-only**: starts the mod's apps on `run/menu/launch.req`; nothing in DJI's More menu |
+| `core.menu` | `device/core/menu` | **launch-only**: starts the mod's apps on `run/menu/launch.req`; the analog module provides the native More action |
 | `core.background` | `mods/background` | **one picture**: serves RAVEN's home screen background (`core/assets/raven_background.jpg`) in place of DJI's `background_disconnect.jpg` by interposing `open`/`openat`/`stat` in `dji_glasses`; `/system` untouched, DJI's picture when the file is missing. No presets, settings, upload or live reload |
 | `splash/` (`bin/raven-splash`) | new | **start screen**: while `tgd` swaps the stock UI for RAVEN's (8-10 s with nothing drawn), shows "Starting RAVEN" on DJI's VIDEO0 plane beneath the UI. Started before the stock UI stops, gone shortly after `core.display` writes `run/display/ui_ready` (new) or after 40 s; skipped when VIDEO0 is busy. Picture from `tools/gen_splash.py` |
 | `core.sounds` | `mods/sounds` | **one set**: the button clicks (move, select, back) and the connected chime play tinkerglass' **Bubble** set at 50 % through DJI's own `BuzzerManager::playBack`, by interposing `buzzer_play`; warnings, recording and all other sounds stay stock. No choice, volume or preview |

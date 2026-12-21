@@ -142,9 +142,12 @@ void raven_draw_grid(tg_ui *ui, const raven_model *m, int cur_band, int cur_ch);
 void raven_draw_scan(tg_ui *ui, const raven_model *m, int sel);
 void raven_draw_toast(tg_ui *ui, const raven_model *m);   /* "R4 · 5769 MHz" after a channel change */
 void raven_draw_novideo(tg_ui *ui, const raven_model *m);
-void raven_draw_leave(tg_ui *ui);                          /* "Leave analog?" confirm */
+void raven_draw_leave(tg_ui *ui, int confirm);                          /* "Leave analog?" confirm */
 /* A status or error card in the RAVEN look (logo, title, one line), on a cleared canvas: what
  * the view and the channel list show while starting, stopping or after a failure. */
 void raven_draw_message(tg_ui *ui, const char *title, const char *text);
+#if defined(RAVEN_STANDALONE) && !defined(RK_N3)
+void raven_draw_uninstall(tg_ui *ui, int selected);   /* "Uninstall Raven?" (More menu) */
+#endif
 
 #endif

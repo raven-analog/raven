@@ -51,7 +51,7 @@ static uint32_t root(uint32_t value)
     }
 }
 
-enum { QUAD_POINTS = 32 };
+enum { QUAD_POINTS = 32, QUAD_ROUNDS = 2 };
 
 static uint32_t quad_weights_probes(struct quad_state *state, uint32_t probes[QUAD_POINTS][4],
                                     uint32_t peak_input);
@@ -108,7 +108,7 @@ uint32_t quad8_weights(struct quad_state *state, const uint32_t *rec,
         }
         if (!any) dead |= 1u << a;
     }
-    if (stride_words == 4 && !dead && (uint32_t)quad8_bias_q8 <= 255u) {
+    if ((stride_words == 2 || stride_words == 4) && !dead && (uint32_t)quad8_bias_q8 <= 255u) {
         uint32_t peak_pair = 0;
         for (unsigned k = 0; k < POINTS; ++k) {
             uint32_t lo = sample[k * step], hi = sample[k * step + 1];
@@ -134,6 +134,56 @@ uint32_t quad8_weights(struct quad_state *state, const uint32_t *rec,
 }
 
 
+/* Three antenna pairs in one pass over the probes (all six at once spill registers).
+ * cov[b][a] = sum of conj(b) * a, and cov[a][b] its conjugate. */
+static __attribute__((always_inline)) inline void
+correlate3(uint32_t cov[4][4], uint32_t probes[QUAD_POINTS][4], unsigned a0, unsigned b0,
+           unsigned a1, unsigned b1, unsigned a2, unsigned b2)
+{
+    int32_t r0 = 0, i0 = 0, r1 = 0, i1 = 0, r2 = 0, i2 = 0;
+    for (unsigned k = 0; k < QUAD_POINTS; ++k) {
+        const uint32_t *p = probes[k];
+        r0 += dot(p[b0], p[a0]);
+        i0 += cross(p[b0], p[a0]);
+        r1 += dot(p[b1], p[a1]);
+        i1 += cross(p[b1], p[a1]);
+        r2 += dot(p[b2], p[a2]);
+        i2 += cross(p[b2], p[a2]);
+    }
+    r0 >>= 12; i0 >>= 12; r1 >>= 12; i1 >>= 12; r2 >>= 12; i2 >>= 12;
+    cov[b0][a0] = pack(r0, i0); cov[a0][b0] = pack(r0, -i0);
+    cov[b1][a1] = pack(r1, i1); cov[a1][b1] = pack(r1, -i1);
+    cov[b2][a2] = pack(r2, i2); cov[a2][b2] = pack(r2, -i2);
+}
+
+/* Bring four complex values below 2^bits together, keeping their ratios. Inlined and unrolled: it
+ * runs six times a block, and as a call under -Os it cost about 3% of a CP job (ARM-emulated). */
+static __attribute__((always_inline)) inline void fit(int32_t re[4], int32_t im[4], unsigned bits)
+{
+    uint32_t magnitude = 0;
+#pragma clang loop unroll(full)
+    for (unsigned a = 0; a < 4; ++a)
+        magnitude |= abs32(re[a]) | abs32(im[a]);
+    unsigned shrink = 32u - bits - (unsigned)__builtin_clz(magnitude | (1u << (bits - 1u)));
+#pragma clang loop unroll(full)
+    for (unsigned a = 0; a < 4; ++a) {
+        re[a] >>= shrink;
+        im[a] >>= shrink;
+    }
+}
+
+/* Weigh by inverse noise (gain <= 2^15) and leave the result below 2^11. */
+static __attribute__((always_inline)) inline void noise_scale(int32_t re[4], int32_t im[4], const uint32_t gain[4])
+{
+    fit(re, im, 15);
+#pragma clang loop unroll(full)
+    for (unsigned a = 0; a < 4; ++a) {
+        re[a] *= (int32_t)gain[a];
+        im[a] *= (int32_t)gain[a];
+    }
+    fit(re, im, 11);
+}
+
 static uint32_t quad_weights_probes(struct quad_state *state, uint32_t probes[QUAD_POINTS][4],
                                     uint32_t peak_input)
 {
@@ -141,10 +191,12 @@ static uint32_t quad_weights_probes(struct quad_state *state, uint32_t probes[QU
     // Normalize sparsely sampled input before estimating envelope statistics.
     // Large and small ADC readings use the same fixed-point precision.
     unsigned gain_shift = (unsigned)__builtin_clz(peak_input | 1u) - 1;
-    uint32_t power[4] = {0};
-    uint32_t fourth[4] = {0};
-    for (unsigned k = 0; k < POINTS; ++k) {
-        for (unsigned a = 0; a < 4; ++a) {
+    uint32_t power[4];
+    uint32_t fourth[4];
+    /* antenna outer, probe inner: the two sums stay in registers (the same sums, mod 2^32) */
+    for (unsigned a = 0; a < 4; ++a) {
+        uint32_t pw = 0, fo = 0;
+        for (unsigned k = 0; k < POINTS; ++k) {
             uint32_t word = probes[k][a];
             /* peak_input is at most 0x7fff, so gain_shift >= 16.
              * The left shift discards Q before I is sign-extended. */
@@ -160,21 +212,55 @@ static uint32_t quad_weights_probes(struct quad_state *state, uint32_t probes[QU
 #endif
             probes[k][a] = reduced;
             uint32_t envelope = (uint32_t)dot(reduced, reduced) >> 9;
-            power[a] += envelope;
-            fourth[a] += envelope * envelope;
+            pw += envelope;
+            fo += envelope * envelope;
+        }
+        power[a] = pw;
+        fourth[a] = fo;
+    }
+
+    unsigned level_shift = 2 * (gain_shift - 16u);
+    uint32_t signal[4], reciprocal[4];
+    uint32_t fresh[4], total[4];   /* noise and power on the input's scale, as `level` */
+    uint32_t common = 65536;
+    for (unsigned a = 0; a < 4; ++a) {
+        uint32_t m2 = power[a] / POINTS;
+        uint32_t m4 = fourth[a] / POINTS;
+        uint32_t discriminant = 2 * m2 * m2;
+        uint32_t tone = discriminant > m4 ? root(discriminant - m4) : 0;
+        if (tone > m2)
+            tone = m2;
+        fresh[a] = ((m2 - tone) << 19) >> level_shift;
+        total[a] = (m2 << 19) >> level_shift;
+        /* A chain cannot hold more noise than power: the gain went down, for all four alike. */
+        uint32_t old = state->noise[a];
+        if (total[a] && old > total[a]) {
+            unsigned up = (unsigned)__builtin_clz(old);
+            uint32_t ratio = (total[a] << up) / ((old << up) >> 16);
+            if (ratio < common)
+                common = ratio;
         }
     }
 
     unsigned ref = 0;
     uint32_t best = 0;
-    uint32_t signal[4], reciprocal[4];
     for (unsigned a = 0; a < 4; ++a) {
         uint32_t m2 = power[a] / POINTS;
-        uint32_t m4 = fourth[a] / POINTS;
-        uint32_t discriminant = 2 * m2 * m2;
-        signal[a] = discriminant > m4 ? root(discriminant - m4) : 0;
-        if (signal[a] > m2)
-            signal[a] = m2;
+        signal[a] = 0;
+        if (total[a]) {
+            /* 32 probes give a poor noise estimate, so average it over about four blocks
+             * (0.27 ms). The noise itself is kept, not the SNR, so a chain that fades or is
+             * blocked loses its weight in the same block. */
+            uint32_t mean = fresh[a];
+            if (state->noise[a]) {
+                uint32_t old = (uint32_t)(((uint64_t)state->noise[a] * common) >> 16);
+                if (old > total[a])
+                    old = total[a];
+                mean = old - (old >> 2) + (mean >> 2);
+            }
+            state->noise[a] = mean ? mean : 1u;   /* 0 = no estimate yet */
+            signal[a] = m2 - ((mean << level_shift) >> 19);
+        }
         // A 1/32 power floor bounds the effect of envelope-estimation noise.
         uint32_t noise = m2 - signal[a] + (m2 >> 5) + 1;
         reciprocal[a] = 32768 / noise;
@@ -189,7 +275,6 @@ static uint32_t quad_weights_probes(struct quad_state *state, uint32_t probes[QU
         for (unsigned a = 1; a < 4; ++a)
             if (power[a] > power[level_ref])
                 level_ref = a;
-    unsigned level_shift = 2 * (gain_shift - 16u);
     uint32_t level = ((power[level_ref] / POINTS) << 19) >> level_shift;
 
     if (!best) {
@@ -197,50 +282,45 @@ static uint32_t quad_weights_probes(struct quad_state *state, uint32_t probes[QU
         return level;
     }
 
-    /* Reference lane correlation is overwritten below with signal[ref] and 0;
-     * accumulate only the three non-reference lanes with no inner-loop branch. */
-    static const uint8_t others[4][3] = {
-        {1, 2, 3}, {0, 2, 3}, {0, 1, 3}, {0, 1, 2},
-    };
-    const unsigned a0 = others[ref][0], a1 = others[ref][1], a2 = others[ref][2];
-    int32_t r0 = 0, i0 = 0, r1 = 0, i1 = 0, r2 = 0, i2 = 0;
-    for (unsigned k = 0; k < POINTS; ++k) {
-        uint32_t anchor = probes[k][ref];
-        uint32_t p0 = probes[k][a0];
-        uint32_t p1 = probes[k][a1];
-        uint32_t p2 = probes[k][a2];
-        r0 += dot(p0, anchor);
-        i0 += cross(p0, anchor);
-        r1 += dot(p1, anchor);
-        i1 += cross(p1, anchor);
-        r2 += dot(p2, anchor);
-        i2 += cross(p2, anchor);
+    /* No single antenna is the phase reference: every pair is correlated, and the weights are the
+     * main direction of that 4x4 matrix. The best chain's row is only the starting point; each
+     * round then correlates all chains with the combined signal of the round before.
+     * cov[b][a] = sum of conj(b) * a, the diagonal the signal power without its noise.
+     * |sum| <= 32 * 2 * 1024^2 = 2^26, so >> 12 leaves at most 2^14. */
+    uint32_t cov[4][4];
+    uint32_t gain[4];
+    for (unsigned a = 0; a < 4; ++a) {
+        uint32_t reliability = signal[a] * reciprocal[a];
+        gain[a] = reliability < 8192 ? (reciprocal[a] * reliability) >> 13 : reciprocal[a];
+        cov[a][a] = pack((int32_t)(signal[a] << 2), 0);   /* POINTS(32) << 9 >> 12 */
     }
+    correlate3(cov, probes, 0, 1, 0, 2, 0, 3);
+    correlate3(cov, probes, 1, 2, 1, 3, 2, 3);
 
     int32_t re[4];
     int32_t im[4];
-    re[a0] = r0; im[a0] = i0;
-    re[a1] = r1; im[a1] = i1;
-    re[a2] = r2; im[a2] = i2;
-
-    // Scale correlation by inverse noise and downweight near-zero envelope SNR.
-    // Products stay signed-32: correlations are reduced to at most 16384 first.
-    re[ref] = (int32_t)(signal[ref] << 14); /* POINTS(32) << 9 */
-    im[ref] = 0;
-    uint32_t magnitude = 0;
+    uint32_t joint[4];
     for (unsigned a = 0; a < 4; ++a) {
-        uint32_t reliability = signal[a] * reciprocal[a];
-        uint32_t gain = reliability < 8192 ? (reciprocal[a] * reliability) >> 13 : reciprocal[a];
-        re[a] = (re[a] >> 11) * (int32_t)gain;
-        im[a] = (im[a] >> 11) * (int32_t)gain;
-        magnitude |= abs32(re[a]) | abs32(im[a]);
+        re[a] = i_part(cov[a][ref]);
+        im[a] = q_part(cov[a][ref]);
     }
-    unsigned shrink = 21u - (unsigned)__builtin_clz(magnitude | 2048u);
+    noise_scale(re, im, gain);
+    for (unsigned round = 0; round < QUAD_ROUNDS; ++round) {
+        for (unsigned a = 0; a < 4; ++a)
+            joint[a] = pack(re[a], im[a]);
+        for (unsigned a = 0; a < 4; ++a) {
+            /* four terms of at most 2 * 2^14 * 2^11 */
+            re[a] = im[a] = 0;
+            for (unsigned b = 0; b < 4; ++b) {
+                re[a] += dot(cov[b][a], joint[b]);
+                im[a] += cross(cov[b][a], joint[b]);
+            }
+        }
+        noise_scale(re, im, gain);
+    }
     int32_t align_i = 0;
     int32_t align_q = 0;
     for (unsigned a = 0; a < 4; ++a) {
-        re[a] >>= shrink;
-        im[a] >>= shrink;
         uint32_t candidate = pack(re[a], im[a]);
         align_i += dot(candidate, state->weights[a]);
         align_q += cross(candidate, state->weights[a]);

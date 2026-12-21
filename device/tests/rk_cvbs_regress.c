@@ -277,7 +277,7 @@ int main(int argc, char **argv)
     unsigned ngaps = 0;
     int acc = 1;
     int pq = 0, pql = -1;   /* picture: 0 sharp (the goldens), 1 auto, 2 rescue; pql pins the level */
-    int setup_mode = -1, clickw = -1, lift = -1, core = -1, colhi = -1, collo = -1, chroma = -1;
+    int setup_mode = -1, clickw = -1, lift = -1, core = -1, colhi = -1, collo = -1, chroma = -1, narrow = 0;
     uint32_t lead = 0;   /* a known gap of N samples after the first block: a long-running stream */
     for (int i = 1; i < argc; i++) {
         char *a = argv[i];
@@ -312,6 +312,7 @@ int main(int argc, char **argv)
         else if (!strncmp(a, "colhi=", 6)) colhi = atoi(a + 6);
         else if (!strncmp(a, "collo=", 6)) collo = atoi(a + 6);
         else if (!strncmp(a, "chroma=", 7)) chroma = atoi(a + 7);
+        else if (!strncmp(a, "narrow=", 7)) narrow = atoi(a + 7);
         else if (!strncmp(a, "edges=", 6)) {
             g_edges = fopen(a + 6, "wb");  /* hash identical LF bytes on Windows and Linux */
             if (!g_edges) { perror(a + 6); return 1; }
@@ -376,6 +377,7 @@ int main(int argc, char **argv)
         if (colhi >= 0) rk_cvbs_set_pq_col_hi((float)colhi / 10.0f);
         if (collo >= 0) rk_cvbs_set_pq_col_lo((float)collo / 10.0f);
         if (chroma >= 0) rk_cvbs_set_chroma_pct((unsigned)chroma);
+        rk_cvbs_set_narrow(narrow);
         if (!strcmp(std, "pal")) g_d.force_std = g_d.detected_std = CVBS_STD_PAL;
         else if (!strcmp(std, "ntsc")) g_d.force_std = g_d.detected_std = CVBS_STD_NTSC;
         if (g_d.detected_std == CVBS_STD_PAL) g_d.nom_line_samples = 983.04f;

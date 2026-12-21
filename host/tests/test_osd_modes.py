@@ -49,15 +49,16 @@ def test_osd_mode_config_persistence_and_legacy_fallback(tmp_path):
 int main(void) {
     rk_conf_t c;
 
-    /* Default is Auto (1); legacy Beam/Genlock settings migrate to JIT. */
+    /* Default OSD is Auto (1) and display is PhaseLock (Low Latency); legacy Beam/Genlock settings migrate to JIT. */
     rk_conf_parse(&c, "");
     assert(c.topbar == 1);
-    assert(c.low_latency == RK_LAT_JIT);
+    assert(c.low_latency == RK_LAT_PHASELOCK);
     assert(strcmp(rk_osd_mode_name(c.topbar), "auto") == 0);
     rk_conf_parse(&c, "low_latency=0\n"); assert(c.low_latency == RK_LAT_JIT);
     rk_conf_parse(&c, "low_latency=1\n"); assert(c.low_latency == RK_LAT_JIT);
     rk_conf_parse(&c, "low_latency=2\n"); assert(c.low_latency == RK_LAT_JIT);
     rk_conf_parse(&c, "low_latency=3\n"); assert(c.low_latency == RK_LAT_JIT);
+    rk_conf_parse(&c, "low_latency=4\n"); assert(c.low_latency == RK_LAT_PHASELOCK);
 
     /* Explicit osd_mode values */
     rk_conf_parse(&c, "osd_mode=classic\n"); assert(c.topbar == 2);
@@ -82,6 +83,22 @@ int main(void) {
     rk_data_dir_path(conf_path, sizeof conf_path, "analog.conf");
     rk_conf_parse(&c, NULL); assert(c.rf_bw == 1);
     rk_conf_parse(&c, "rf_bw=auto\n"); assert(c.rf_bw == 1);
+    remove(conf_path);
+    c.low_latency = RK_LAT_PHASELOCK;
+    c.aspect = 2;
+    c.picture = 1;
+    c.std = 2;
+    c.scan_all = 1;
+    c.rf_bw = 0;
+    assert(rk_remember_channel(&c, 4, 4, RK_BAND_FREQ[4][4], 1) == 1);
+    assert(rk_remember_channel(&c, 0, 0, RK_BAND_FREQ[0][0], 0) == 0);
+    assert(rk_remember_channel(&c, 0, 0, 5000, 1) == 0);
+    assert(rk_remember_channel(&c, 4, 4, RK_BAND_FREQ[4][4], 1) == 0);
+    rk_conf_t saved;
+    assert(rk_conf_load(&saved) == 0);
+    assert(saved.locked && saved.band == 4 && saved.channel == 4 && saved.freq == RK_BAND_FREQ[4][4]);
+    assert(saved.low_latency == RK_LAT_PHASELOCK && saved.aspect == 2 && saved.picture == 1);
+    assert(saved.std == 2 && saved.scan_all == 1 && saved.rf_bw == 0);
     int modes[4] = { 2, 3, 1, 0 };
     for (int i = 0; i < 4; i++) {
         remove(conf_path); /* Windows rename() does not overwrite existing files */

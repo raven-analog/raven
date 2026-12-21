@@ -4,6 +4,9 @@
 #endif
 
 #include "analog_conf.h"
+#ifdef RAVEN_TG_MOD
+#include "tg_guard.h"
+#endif
 #include "rk_canvas.h"
 #include "tg_ui.h"
 #include "sparrow_load.h"
@@ -791,6 +794,7 @@ static void make_colour_bars(void)
 #define VIEW_FPS_OVERLAY draw_fps
 #endif
 
+#ifndef RAVEN_TG_MOD
 static int present_video(tg_ui *ui, const struct fps_counter *fps)
 {
     unsigned height = native_frame ? native_frame->hdr.h : HEIGHT;
@@ -806,6 +810,8 @@ static int present_video(tg_ui *ui, const struct fps_counter *fps)
     if (fps) draw_fps(fps, nv12, nv12 + luma_size, WIDTH, 1u, height);
     return tg_ui_present_video(ui, nv12, WIDTH, height, WIDTH, 16, 9);
 }
+
+#endif
 
 static uint32_t canvas_sequence(void)
 {
@@ -1021,7 +1027,16 @@ static int run_video0_loop(struct menu_start *start, int lock_fd)
         show_view_failure(v0_error);
         return 1;
     }
-    write_view_status("starting", "Starting Twotoz-Analog...");
+#ifdef RAVEN_TG_MOD
+    /* Acquire core.display before changing radio state. A busy display
+     * belongs to the current app until it releases the lease. */
+    if (v0_lease_take() != 0) {
+        write_view_status("error", v0_error);
+        close(lock_fd);
+        return 1;
+    }
+#endif
+    write_view_status("starting", "Starting Raven Analog...");
 #ifndef RK_NO_RAVEN_MENU
     static struct view_menu vm;
     {
@@ -1236,6 +1251,7 @@ static int run_video0_loop(struct menu_start *start, int lock_fd)
             if (fixed_height && beam.state_mu_init) {
                 pthread_mutex_lock(&beam.state_mu);
                 v0_width = aspect.width;
+                v0_bilinear_map_init(&v0_bilinear_filter_g, v0_width);   /* never while the worker scales */
                 v0_pq_level = rk_canvas_pq_level(native_frame->hdr.reserved[RK_CANVAS_PQ]);
                 if (!beam.front) v0_vshift = rk_canvas_pq_vshift(native_frame->hdr.reserved[RK_CANVAS_PQ]);
                 pthread_mutex_unlock(&beam.state_mu);
@@ -1282,7 +1298,10 @@ static int run_video0_loop(struct menu_start *start, int lock_fd)
                     v0_beam_update(&beam, &shared_canvas->beam, cur_h);
                 }
                 uint32_t shown_count = __atomic_load_n(&shared_canvas->beam.shown, __ATOMIC_RELAXED);
-                fps.output += shown_count - beam_shown;
+                /* The shared counter keeps running across mode switches and viewer restarts:
+                 * a stale baseline is a resync, not a burst of shown fields. */
+                uint32_t shown_delta = shown_count - beam_shown;
+                if (shown_delta <= 64u) fps.output += shown_delta;
                 beam_shown = shown_count;
             }
         }
@@ -1348,6 +1367,11 @@ static int run_video0_loop(struct menu_start *start, int lock_fd)
                 worker_owns_field = (beam.front != NULL) ||
                     ((use_beam == 1 || beam.pacer.fallback_whole) && beam.tracing && beam.genlock_pushed_us &&
                      v0_now_us() - beam.genlock_pushed_us < 25000u);
+                /* PhaseLock already pushed exactly this field while acquiring. The first present
+                 * stays here: it takes the lease and reports the picture. */
+                if (!worker_owns_field && viewing_reported && native_frame)
+                    worker_owns_field = v0_beam_field_shown(&beam, &shared_canvas->beam,
+                        (uint32_t)(native_frame - shared_canvas->frames) + 1u);
                 if (!worker_owns_field && use_beam == 2 && beam.seed && rk_beam_clock_matches(&beam.clock, height)) {
                     seed_ret_before = v0_returned_count();
                     beam_target = &seeded_front;
@@ -1400,7 +1424,7 @@ static int run_video0_loop(struct menu_start *start, int lock_fd)
                                            native_frame ? &native_frame->pixels : NULL,
                                            native_frame ? native_frame->hdr.h : HEIGHT, aspect.crop, VIEW_FPS_OVERLAY, &fps,
                                            rx_us && field != last_field, beam_target,
-                                           native_frame && rk_canvas_bw20(native_frame->hdr.reserved[RK_CANVAS_PQ]));
+                                           V0_BILINEAR_ALWAYS || (native_frame && rk_canvas_bw20(native_frame->hdr.reserved[RK_CANVAS_PQ])));
             if (present == 0 && native_frame && shared_canvas) {
                 /* Release the whole-field reader pin immediately after scaling/copying pixels. */
                 native_frame = NULL;
@@ -1475,6 +1499,7 @@ static int run_video0_loop(struct menu_start *start, int lock_fd)
                 } else {
                     if (beam.state_mu_init) pthread_mutex_lock(&beam.state_mu);
                     uint64_t pushed_us = v0_now_us();
+                    if (beam.front) v0_retire_beam_front(beam.front);   /* the worker armed one meanwhile */
                     beam.front = seeded_front;
                     beam.handover = V0_BEAM_ARMING;
                     beam.arming_started_us = pushed_us;
@@ -1594,6 +1619,9 @@ static int run_video0_loop(struct menu_start *start, int lock_fd)
 
 int main(int argc, char **argv)
 {
+#ifdef RAVEN_TG_MOD
+    if (!raven_can_launch()) return 1;
+#endif
     int prefer_video0 = 1;
     int do_stop = 0;
     int scan_only = 0;
@@ -1657,6 +1685,11 @@ int main(int argc, char **argv)
     (void)stop_requested(); /* clear any stale stop.req from an earlier stopped session */
 
     struct menu_start start = { .scan_only = scan_only, .start_frequency = start_frequency };
+#ifdef RAVEN_TG_MOD
+    /* The optional fullscreen renderer belongs to the standalone UI library. */
+    if (!prefer_video0) { close(lock_fd); return 1; }
+    return run_video0_loop(&start, lock_fd);
+#else
     if (prefer_video0)
         return run_video0_loop(&start, lock_fd);
 
@@ -1764,4 +1797,5 @@ int main(int argc, char **argv)
     close_shared_canvas();
     close(lock_fd);
     return rc < 0 ? 1 : 0;
+#endif
 }

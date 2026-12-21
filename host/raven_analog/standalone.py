@@ -540,6 +540,8 @@ def build(out: Path, channel: str | None = None, log=print, *, profile=STANDALON
     # is g3_1600) and package the two receiver images for the target profile instead.
     manifest["assets"] = [a for a in manifest.get("assets", []) if not a.endswith(".bin")]
     manifest["assets"] += [f"assets/{name}" for name in image_names(profile)]
+    # White line icons for the More menu rows; the TinkerGlass mod has no such rows.
+    manifest["assets"] += ["assets/more_stock.rgba", "assets/more_uninstall.rgba"]
     manifest["firmware"] = metadata["firmware"]
     work = out / f"standalone-build-{profile}"
     shutil.rmtree(work, ignore_errors=True)
@@ -581,11 +583,13 @@ def build(out: Path, channel: str | None = None, log=print, *, profile=STANDALON
     # The N3 receiver bins put their IPC on the writable /data/raven/run root (analog_conf.h);
     # without -DRK_N3 they fall back to /dev/raven-analog, which is a read-only devtmpfs on the N3.
     b.compile("lib", preload_path(MOD), _glob(mod_dir, pre["src"]),
-              cflags=[*pre.get("cflags", []), *model_cflags, *[x for i in pre.get("include", []) for x in ("-I", mod_dir / i)]],
+              cflags=["-DRAVEN_STANDALONE", *pre.get("cflags", []), *model_cflags, *[x for i in pre.get("include", []) for x in ("-I", mod_dir / i)]],
               libs=["dl", *pre.get("libs", [])])
     for name, unit in manifest["build"]["bins"].items():
         srcs = _glob(mod_dir, unit["src"])
         cflags = [*unit.get("cflags", []), *model_cflags, *[x for i in unit.get("include", []) for x in ("-I", mod_dir / i)]]
+        if name == "analog_channels" and metadata["model"] == "G3":
+            cflags.append("-DRAVEN_STANDALONE")
         libs = list(unit.get("libs", []))
         if "ui" in unit.get("use", []):
             srcs += [ui / "ui.c", ui / "draw.c", common / "tgc.c"]

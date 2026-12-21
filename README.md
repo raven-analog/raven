@@ -42,9 +42,10 @@ in Chrome or Edge, connect, and **Try in RAM** (gone after a reboot) or **Instal
 power-on). Raven brings its own small runtime ([`standalone/`](standalone/README.md)): no mod loader
 needed, and the only thing it adds to DJI's menus is **ANALOG** in *Select Aircraft*.
 
-- **Supported for now: fully stock DJI Goggles 3 on firmware 01.00.1600.** tinkerglass is not
-  supported yet: adding Raven to tinkerglass from the flasher is coming later. The flasher detects
-  tinkerglass and other mods, mod loaders or modified firmware and installs nothing next to them.
+- Use the web flasher on stock goggles. It refuses to install alongside another mod loader.
+- Already running TinkerGlass on Goggles 3 firmware 01.00.1600? Use the separate
+  [Raven Analog mod build](tinkerglass/README.md) (alpha, host-tested). **Install only one
+  analog mod at a time.** Deselect Analog FPV before selecting Raven Analog.
 - **Don't upgrade or downgrade the DJI firmware** while Raven is on the goggles: Raven only works on
   01.00.1600, and after a firmware change it no longer starts (the goggles start stock).
 - **Remove:** flasher → connect → **Remove RAVEN**, then restart the goggles once. For one flight
