@@ -3311,6 +3311,40 @@ static void rk_fs_event(fm_cvbs_demod_t *d, int32_t thr)
     }
 }
 
+/* The quiet stretch of a locked line: up to n groups with no pulse running and the locked
+ * threshold, the levels past their warm-up. rk_fs_filter's arithmetic, without what cannot change
+ * here. Stops after the first group under thr; returns the groups taken, *prev: sl before the
+ * last one. */
+static inline uint32_t rk_fs_quiet(const int16_t *means, uint32_t n, int32_t a4, int32_t thr, int32_t *slp,
+                                   int32_t *slevp, int32_t *wlevp, float *line_pos, int32_t *prev)
+{
+    int32_t sl = *slp, slev = *slevp, wlev = *wlevp, was = sl;
+    float pos = *line_pos;
+    /* in registers: the compiler would build them again for every group */
+    int32_t c_up = 2013, c_down = 1924460, w_up = 984155, w_down = 1342, lim = 367002;
+    __asm__("" : "+r"(c_up), "+r"(c_down), "+r"(w_up), "+r"(w_down), "+r"(lim));
+    uint32_t i = 0;
+    while (i < n) {
+        was = sl;
+        sl += ((means[i++] - sl) * a4 + 16384) >> 15;
+        const int32_t vs20 = sl * 256;
+        int32_t ds = vs20 - slev, dw = vs20 - wlev;
+        const int32_t kd = ds < 0 ? c_down : c_up, kw = dw > 0 ? w_up : w_down;
+        if (ds < -lim) ds = -lim;
+        if (dw > lim) dw = lim;
+        slev += (int32_t)(((int64_t)ds * kd) >> 24);
+        wlev += (int32_t)(((int64_t)dw * kw) >> 24);
+        if (sl < thr) break;               /* rk_fs_event moves the line position for this one */
+        pos += 4.0f;
+    }
+    *slp = sl;
+    *slevp = slev;
+    *wlevp = wlev;
+    *line_pos = pos;
+    *prev = was;
+    return i;
+}
+
 /* ng precomputed 4-sample Q12 group means. The common group (no pulse running, above the
  * threshold, the flywheel not due) only filters and counts; anything else goes through rk_fs_event. */
 static void rk_fs_groups(fm_cvbs_demod_t *d, const int16_t *means, uint32_t ng)
@@ -3323,16 +3357,39 @@ static void rk_fs_groups(fm_cvbs_demod_t *d, const int16_t *means, uint32_t ng)
     uint32_t gi = g_fs.groups;
     uint64_t vp = g_st.vp_samp;
     int quiet = g_fs.run == 0;
-    for (uint32_t i = 0; i < ng; i++) {
-        const int32_t x = means[i];
-        g_fs.ring[gi++ & (RK_FS_RING - 1u)] = (int16_t)x;
+    /* The tile's means go into the ring up front: rk_fs_mean reads groups before g_fs.groups, within
+     * a line or two, and a tile overwrites only what is RK_FS_RING - RK_FS_TILE_GROUPS back. */
+    for (uint32_t i = 0; i < ng;) {
+        const uint32_t at = (gi + i) & (RK_FS_RING - 1u);
+        const uint32_t k = ng - i < RK_FS_RING - at ? ng - i : RK_FS_RING - at;
+        __builtin_memcpy(&g_fs.ring[at], means + i, k * sizeof(int16_t));
+        i += k;
+    }
+    for (uint32_t i = 0; i < ng;) {
+        int32_t prev, thr;
+        if (quiet && thr_lock != INT32_MIN && g_fs.init >= 32 && line_pos < fly) {
+            /* groups that surely stay short of the flywheel (one spare for the float's rounding) */
+            const uint32_t room = (uint32_t)((fly - line_pos) * 0.25f), left = ng - i;
+            if (room > 1u) {
+                const uint32_t n = rk_fs_quiet(means + i, room - 1u < left ? room - 1u : left, a4, thr_lock,
+                                               &sl, &slev, &wlev, &line_pos, &prev);
+                i += n;
+                gi += n;
+                vp += 4u * n;
+                if (sl >= thr_lock) continue;
+                thr = thr_lock;
+                goto event;
+            }
+        }
+        gi++;
         vp += 4u;
-        const int32_t prev = sl;
-        const int32_t thr = rk_fs_filter(x, &sl, &slev, &wlev, a4, thr_lock);
+        prev = sl;
+        thr = rk_fs_filter(means[i++], &sl, &slev, &wlev, a4, thr_lock);
         if (quiet && sl >= thr && line_pos < fly) {
             line_pos += 4.0f;
             continue;
         }
+    event:
         g_fs.sl = sl;
         g_fs.prev_sl = prev;
         g_fs.slev = slev;
