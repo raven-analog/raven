@@ -1486,6 +1486,62 @@ static void rk_pq_chroma(int16_t *ucol, int16_t *vcol, int level)
     }
 }
 
+#if RK_NEON
+/* 8 x 8 transpose of 16-bit lanes */
+static inline void rk_transpose8(int16x8_t v[8])
+{
+    const int16x8_t a0 = vtrn1q_s16(v[0], v[1]), a1 = vtrn2q_s16(v[0], v[1]);
+    const int16x8_t a2 = vtrn1q_s16(v[2], v[3]), a3 = vtrn2q_s16(v[2], v[3]);
+    const int16x8_t a4 = vtrn1q_s16(v[4], v[5]), a5 = vtrn2q_s16(v[4], v[5]);
+    const int16x8_t a6 = vtrn1q_s16(v[6], v[7]), a7 = vtrn2q_s16(v[6], v[7]);
+#define RK_TRN32(op, a, b) op(vreinterpretq_s32_s16(a), vreinterpretq_s32_s16(b))
+    const int32x4_t b0 = RK_TRN32(vtrn1q_s32, a0, a2), b2 = RK_TRN32(vtrn2q_s32, a0, a2);
+    const int32x4_t b1 = RK_TRN32(vtrn1q_s32, a1, a3), b3 = RK_TRN32(vtrn2q_s32, a1, a3);
+    const int32x4_t b4 = RK_TRN32(vtrn1q_s32, a4, a6), b6 = RK_TRN32(vtrn2q_s32, a4, a6);
+    const int32x4_t b5 = RK_TRN32(vtrn1q_s32, a5, a7), b7 = RK_TRN32(vtrn2q_s32, a5, a7);
+#undef RK_TRN32
+#define RK_TRN64(op, a, b) vreinterpretq_s16_s64(op(vreinterpretq_s64_s32(a), vreinterpretq_s64_s32(b)))
+    v[0] = RK_TRN64(vtrn1q_s64, b0, b4); v[4] = RK_TRN64(vtrn2q_s64, b0, b4);
+    v[1] = RK_TRN64(vtrn1q_s64, b1, b5); v[5] = RK_TRN64(vtrn2q_s64, b1, b5);
+    v[2] = RK_TRN64(vtrn1q_s64, b2, b6); v[6] = RK_TRN64(vtrn2q_s64, b2, b6);
+    v[3] = RK_TRN64(vtrn1q_s64, b3, b7); v[7] = RK_TRN64(vtrn2q_s64, b3, b7);
+#undef RK_TRN64
+}
+
+/* rk_pq_chroma on eight columns (four lines' u and v) at once: the filter is serial along a line,
+ * so the lines are the lanes. Same integers: with h = (x - f) >> 1 (SHSUB, cannot overflow),
+ * (x - f + 2^(sh-1)) >> sh == (h + 2^(sh-2)) >> (sh - 1), a rounding shift (SRSRA).
+ * tmp: CVBS_OUT_W x 8. The same column twice is fine (both write the same values). */
+#define RK_CHROMA8(SH) do { \
+    for (int x = 0; x < CVBS_OUT_W; x += 8) { \
+        int16x8_t v[8]; \
+        for (int k = 0; k < 8; k++) v[k] = vld1q_s16(col[k] + x); \
+        rk_transpose8(v); \
+        for (int k = 0; k < 8; k++) { \
+            f = vrsraq_n_s16(f, vhsubq_s16(v[k], f), (SH) - 1); \
+            vst1q_s16(tmp + 8 * (x + k), f); \
+        } \
+    } \
+    for (int x = CVBS_OUT_W - 8; x >= 0; x -= 8) { \
+        int16x8_t v[8]; \
+        for (int k = 7; k >= 0; k--) { \
+            f = vrsraq_n_s16(f, vhsubq_s16(vld1q_s16(tmp + 8 * (x + k)), f), (SH) - 1); \
+            v[k] = f; \
+        } \
+        rk_transpose8(v); \
+        for (int k = 0; k < 8; k++) vst1q_s16(col[k] + x, v[k]); \
+    } \
+} while (0)
+_Static_assert(CVBS_OUT_W % 8 == 0, "rk_pq_chroma8 works on blocks of 8 pixels");
+static void rk_pq_chroma8(int16_t *const col[8], int16_t *tmp, int level)
+{
+    int16x8_t f = vdupq_n_s16(0);
+    if (level >= RK_PQ_ONE / 2) RK_CHROMA8(3);
+    else RK_CHROMA8(2);
+}
+#undef RK_CHROMA8
+#endif
+
 /* Picture: chroma noise is new on every line, so after the horizontal filter it still shows as
  * coloured stripes. Blend each line's chroma with the row above it in the same field (already
  * decoded: a recursive filter downwards, nothing waits). A row
@@ -1682,8 +1738,13 @@ static void rk_pq_luma_detail(int16_t *ycol, const int16_t *ccol, const int16_t 
  * vertical filters, the matrix and the row. */
 /* The front's working memory (one per worker, cache-line aligned; the back never reads it). */
 struct rk_front_scratch {
-    int16_t lbuf[RK_FX_WARM + 2048 + 2], xbuf[RK_FX_WARM + 2048 + 2];
-    uint8_t bbuf[RK_FX_WARM + 2048];
+    union {
+        struct {
+            int16_t lbuf[RK_FX_WARM + 2048 + 2], xbuf[RK_FX_WARM + 2048 + 2];
+            uint8_t bbuf[RK_FX_WARM + 2048];
+        };
+        int16_t chroma[CVBS_OUT_W * 8];             /* rk_front_chroma, after the fronts */
+    };
 } __attribute__((aligned(64)));
 
 /* What the front leaves for the back (one per line of a worker's batch).
@@ -1701,6 +1762,7 @@ struct rk_front {
     int cn;
     int level;                                      /* the picture level the line is decoded at */
     int chroma;                                     /* cp / cq hold the chroma */
+    int lpf;                                        /* the picture low-pass is still to run on cp / cq */
 } __attribute__((aligned(64)));
 
 #define RK_DECODE_WORKERS_MAX 4
@@ -1762,6 +1824,33 @@ static void rk_fx_rotate(const int16_t *cp, const int16_t *cq, int32_t bc2, int3
     }
 }
 
+/* The fronts' last step in the picture modes, for up to RK_DECODE_BATCH lines at once: the chroma
+ * low-pass along each line (rk_front.lpf). */
+static void rk_front_chroma(struct rk_front *const *f, unsigned n, struct rk_front_scratch *s)
+{
+    (void)s;
+    for (unsigned i = 0; i < n; i++) {
+        if (!f[i]->lpf) continue;
+#if RK_NEON
+        const int strong = f[i]->level >= RK_PQ_ONE / 2;
+        int16_t *col[8];
+        unsigned c = 0;
+        for (unsigned k = i; k < n && c < 8; k++) {
+            if (!f[k]->lpf || (f[k]->level >= RK_PQ_ONE / 2) != strong) continue;
+            col[c++] = f[k]->cp;
+            col[c++] = f[k]->cq;
+            if (k != i) f[k]->lpf = 0;
+        }
+        if (c > 2) {
+            for (unsigned k = c; k < 8; k++) col[k] = col[k - 2];
+            rk_pq_chroma8(col, s->chroma, f[i]->level);
+        } else
+#endif
+            rk_pq_chroma(f[i]->cp, f[i]->cq, f[i]->level);
+        f[i]->lpf = 0;
+    }
+}
+
 /* ycol = ya - blank, saturated (the comb's luma, as rk_fx_comb gave it before the split) */
 static void rk_fx_unblank(const int16_t *ya, int32_t blank, int16_t *ycol)
 {
@@ -1790,6 +1879,7 @@ static void rk_line_front(const struct rk_line_rec *r, struct rk_front *f, struc
     unsigned pq_clicks = 0;
     f->level = level;
     f->chroma = 0;
+    f->lpf = 0;
     f->cn = 0;
     f->noise = -1.0f;
     f->clicks = 0;
@@ -1995,7 +2085,7 @@ static void rk_line_front(const struct rk_line_rec *r, struct rk_front *f, struc
     if (do_chroma) {
         int16_t *cp = f->cp, *cq = f->cq;
         if (pq_on) {
-            rk_pq_chroma(cp, cq, level);
+            f->lpf = 1;   /* rk_front_chroma: with the batch's other lines */
         } else {
             /* the float path's 1-pole chroma LPF (0.70 / 0.30) */
             int32_t pf = 0, qf = 0;
@@ -2287,6 +2377,7 @@ static void rk_lq_decode(uint32_t n, struct rk_front *f, int on_sync_thread)
     }
     uint64_t t = rk_tick();
     rk_line_front(rec, f, &g_scratch[0], rk_pq_level_for(field));
+    rk_front_chroma(&f, 1, &g_scratch[0]);
     uint64_t front = rk_tick() - t;
     if (g_lq.mode == 2) {
         for (;;) {
@@ -2495,6 +2586,7 @@ static void rk_line_begin_at(fm_cvbs_demod_t *d, int line_len)
         uint64_t t = rk_tick();
         rk_pq_field(r->v.frames_completed);
         rk_line_front(r, &g_front[0][0], &g_scratch[0], rk_pq_level_for(r->v.frames_completed));
+        rk_front_chroma(&(struct rk_front *){ &g_front[0][0] }, 1, &g_scratch[0]);
         rk_line_finish(d, r, 1, &g_front[0][0], t);
         return;
     }
@@ -2636,6 +2728,26 @@ static void rk_lq_work(uint64_t front_us, uint64_t back_us, uint32_t lines)
     __atomic_store_n(&g_lq.line_ns, v ? v : 1u, __ATOMIC_RELAXED);
 }
 
+/* What is left of the fronts of the batch so far: the chroma low-pass over all its lines. */
+static void rk_lq_batch_chroma(struct rk_lq_batch *b, struct rk_front *fr, int me)
+{
+    struct rk_front *f[RK_DECODE_BATCH];
+    unsigned nf = 0;
+    uint32_t at[RK_DECODE_BATCH];
+    for (uint32_t i = 0; i < b->done; i++) {
+        const uint32_t n = b->start + i;
+        if (g_lq.rec[n % RK_LQ_N].marker || b->skipped[i] || !fr[n - b->base].lpf) continue;
+        at[nf] = i;
+        f[nf++] = &fr[n - b->base];
+    }
+    if (!nf) return;
+    const uint64_t t = rk_tick();
+    rk_front_chroma(f, nf, &g_scratch[me]);
+    const uint64_t spent = rk_tick() - t;
+    for (unsigned k = 0; k < nf; k++) b->front_ticks[at[k]] += spent / nf;
+    rk_worker_add(me, spent);
+}
+
 /* The backs of the batch so far, in line order: wait once for the turn of its first line, then
  * run them all and wake the sleepers on r once. */
 static void rk_lq_batch_backs(struct rk_lq_batch *b, struct rk_front *fr, int me)
@@ -2711,6 +2823,7 @@ static void rk_lq_decode_batch(uint32_t c, uint32_t k, int me)
             if (auto_level && !(have_field && level_field == field) &&
                 !(__atomic_load_n(&g_lq.bseen, __ATOMIC_RELAXED) &&
                   (int32_t)(__atomic_load_n(&g_lq.bfield, __ATOMIC_RELAXED) - field) >= 0)) {
+                rk_lq_batch_chroma(&b, fr, me);
                 if (g_now_us) b.front_us += g_now_us() - b.t;
                 rk_lq_batch_backs(&b, fr, me);   /* now r == n: no other back runs */
                 for (;;) {
@@ -2739,6 +2852,7 @@ static void rk_lq_decode_batch(uint32_t c, uint32_t k, int me)
         }
         b.done++;
     }
+    rk_lq_batch_chroma(&b, fr, me);
     if (g_now_us) b.front_us += g_now_us() - b.t;
     rk_lq_batch_backs(&b, fr, me);
     if (g_now_us) rk_lq_work(b.front_us, b.back_us, b.lines);
