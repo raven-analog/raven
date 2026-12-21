@@ -29,16 +29,14 @@ quad_iq16_phase:
     smusdx r6, r4, r5
     smuad r10, r12, r4
     smuad r7, r4, r5
-    eor.w r8, r9, r9, asr #31
-    eor.w r3, r6, r6, asr #31
-    eor.w r11, r10, r10, asr #31
+    eor.w r8, r9, r9, lsl #1
+    eor.w r3, r6, r6, lsl #1
+    eor.w r11, r10, r10, lsl #1
     orr.w r8, r8, r11
-    eor.w r11, r7, r7, asr #31
+    eor.w r11, r7, r7, lsl #1
     orr.w r3, r3, r11
     clz r8, r8
     clz r3, r3
-    sub.w r8, r8, #1
-    sub.w r3, r3, #1
     lsl.w r9, r9, r8
     lsl.w r10, r10, r8
     lsl.w r6, r6, r3

@@ -1,13 +1,12 @@
 .macro phase cur, prev, store=1
     smusdx r9, \prev, \cur
     smuad r10, \prev, \cur
-    eor.w r8, r9, r9, asr #31
-    eor.w r11, r10, r10, asr #31
+    eor.w r8, r9, r9, lsl #1
+    eor.w r11, r10, r10, lsl #1
     orr.w r8, r8, r11
-    // CLZ of zero is 32 on ARM. Shift 31 preserves axes and diagonals
-    // for the only remaining coordinates, 0 and -1.
+    // x ^ (x << 1) is set first where the sign bits end, so its CLZ is the redundant sign bits
+    // themselves. For 0 that is 32: LSL by 32 leaves the 0; -1 has 31.
     clz r8, r8
-    sub.w r8, r8, #1
     lsl.w r9, r9, r8
     lsl.w r10, r10, r8
     lsr.w r9, r9, #26
