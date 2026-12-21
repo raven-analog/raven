@@ -329,11 +329,9 @@ static int is_flying_armed(void) { return armed; }
 static int view_is_running(void) { return running; }
 #include "raven_uninstall.h"
 
-void tg_ui_list(tg_ui *ui, const char *title, const char *prompt, const tg_ui_item *items,
-                int n, int row, const char *hint) {
-    (void)ui; (void)title; (void)hint;
-    assert(!strcmp(prompt, "Are you sure you want to uninstall Raven?"));
-    assert(n == 2 && !strcmp(items[0].label, "Cancel"));
+void raven_draw_uninstall(tg_ui *ui, int row) {
+    (void)ui;
+    assert(row == 0 || row == 1);
     if (!step) assert(row == 0);
     selected = row;
 }
