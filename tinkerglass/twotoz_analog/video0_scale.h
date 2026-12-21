@@ -472,6 +472,9 @@ struct v0_bilinear_rows {
     unsigned width, height, uv;
     uint32_t gen;
     const uint8_t *src_base;
+    /* one byte per panel row, or NULL: the side bars of that row already stand in dst. Only for a
+     * caller that is dst's one writer and clears them for a new dst or width. */
+    uint8_t *bars;
 };
 
 static inline void v0_bilinear_rows_reset(struct v0_bilinear_rows *rc)
@@ -480,6 +483,16 @@ static inline void v0_bilinear_rows_reset(struct v0_bilinear_rows *rc)
     rc->tag[0] = rc->tag[1] = ~0u;
     rc->gen = 0u;
     rc->src_base = NULL;
+    rc->bars = NULL;
+}
+
+/* The bars left and right of a row narrower than the panel; `bars`: see v0_bilinear_rows. */
+static inline void v0_side_bars(uint8_t *row, unsigned pad, unsigned uv, uint8_t *bars, unsigned y)
+{
+    if (!pad || (bars && bars[y])) return;
+    memset(row, uv ? 128 : 16, pad);
+    memset(row + 1920u - pad, uv ? 128 : 16, pad);
+    if (bars) bars[y] = 1u;
 }
 
 static inline void v0_bilinear_horizontal(const struct v0_bilinear_map *map,
@@ -508,33 +521,50 @@ static inline void v0_bilinear_horizontal(const struct v0_bilinear_map *map,
 #endif
 }
 
-static inline void v0_bilinear_vertical(const uint16_t *a, const uint16_t *b,
-                                        unsigned width, unsigned w1, uint8_t *out)
+/* The panel rows between one pair of source rows a, b (Q2, up to 1020), cnt of them, at quarter
+ * phases w1[k]: out = (a*(4-w1) + b*w1 + 8) >> 4. With h = (a + b) >> 1 that is
+ * exactly (a+2)>>2, (a+h+4)>>3, (h+2)>>2, (b+h+4)>>3 for phases 0..3 (nested floors), so the
+ * rows share the loads and h, and no row multiplies. VIDEO0 is uncached: each row is written in
+ * whole 64-byte lines before the next row's store, so the writes still merge. */
+#define V0_BILINEAR_GROUP 6u
+#ifdef __aarch64__
+#define V0_BILINEAR_BLOCK(n) do {                                                               \
+        uint16x8_t p[2*(n)], q[2*(n)], h[2*(n)];                                                \
+        for (unsigned i = 0; i < 2u*(n); ++i) {                                                 \
+            p[i] = vld1q_u16(a + x + 8u*i);                                                     \
+            q[i] = vld1q_u16(b + x + 8u*i);                                                     \
+            h[i] = vhaddq_u16(p[i], q[i]);                                                      \
+        }                                                                                       \
+        for (unsigned k = 0; k < cnt; ++k) {                                                    \
+            uint8_t *o = outs[k] + x;                                                           \
+            switch (w1[k]) {                                                                    \
+            case 0:  for (unsigned i = 0; i < (n); ++i) vst1q_u8(o + 16u*i, vrshrn_high_n_u16(  \
+                         vrshrn_n_u16(p[2*i], 2), p[2*i+1], 2)); break;                         \
+            case 1:  for (unsigned i = 0; i < (n); ++i) vst1q_u8(o + 16u*i, vrshrn_high_n_u16(  \
+                         vrshrn_n_u16(vaddq_u16(p[2*i], h[2*i]), 3), vaddq_u16(p[2*i+1], h[2*i+1]), 3)); break; \
+            case 2:  for (unsigned i = 0; i < (n); ++i) vst1q_u8(o + 16u*i, vrshrn_high_n_u16(  \
+                         vrshrn_n_u16(h[2*i], 2), h[2*i+1], 2)); break;                         \
+            default: for (unsigned i = 0; i < (n); ++i) vst1q_u8(o + 16u*i, vrshrn_high_n_u16(  \
+                         vrshrn_n_u16(vaddq_u16(q[2*i], h[2*i]), 3), vaddq_u16(q[2*i+1], h[2*i+1]), 3)); break; \
+            }                                                                                   \
+        }                                                                                       \
+        x += 16u*(n);                                                                           \
+    } while (0)
+#endif
+
+static inline void v0_bilinear_vertical(const uint16_t *a, const uint16_t *b, unsigned width,
+                                        const unsigned *w1, uint8_t *const *outs, unsigned cnt)
 {
-    const unsigned w0 = 4u - w1;
     unsigned x = 0;
-    /* At integer coordinates or a clamped boundary the Q2 row is final.
-     * Avoid a second source load and two multiplies per output pixel. */
-    if (!w1 || a == b) {
 #ifdef __aarch64__
-        for (; x + 16u <= width; x += 16u) {
-            uint8x8_t lo = vrshrn_n_u16(vld1q_u16(a + x), 2);
-            vst1q_u8(out + x, vrshrn_high_n_u16(lo, vld1q_u16(a + x + 8u), 2));
-        }
+    /* up to a 64-byte line of the output first (the rows' stride is a multiple of 64) */
+    while (x + 16u <= width && (((uintptr_t)outs[0] + x) & 63u)) V0_BILINEAR_BLOCK(1);
+    while (x + 64u <= width) V0_BILINEAR_BLOCK(4);
+    while (x + 16u <= width) V0_BILINEAR_BLOCK(1);
 #endif
-        for (; x < width; ++x) out[x] = (uint8_t)((a[x] + 2u) >> 2);
-        return;
-    }
-#ifdef __aarch64__
-    for (; x + 16u <= width; x += 16u) {
-        uint16x8_t lo = vmlaq_n_u16(vmulq_n_u16(vld1q_u16(a+x), (uint16_t)w0),
-                                  vld1q_u16(b+x), (uint16_t)w1);
-        uint16x8_t hi = vmlaq_n_u16(vmulq_n_u16(vld1q_u16(a+x+8u), (uint16_t)w0),
-                                  vld1q_u16(b+x+8u), (uint16_t)w1);
-        vst1q_u8(out+x, vrshrn_high_n_u16(vrshrn_n_u16(lo, 4), hi, 4));
-    }
-#endif
-    for (; x < width; ++x) out[x] = (uint8_t)((a[x] * w0 + b[x] * w1 + 8u) >> 4);
+    for (unsigned k = 0; k < cnt; ++k)
+        for (unsigned i = x; i < width; ++i)
+            outs[k][i] = (uint8_t)((a[i] * (4u - w1[k]) + b[i] * w1[k] + 8u) >> 4);
 }
 
 static inline const uint16_t *v0_bilinear_get_row(struct v0_bilinear_rows *rows,
@@ -583,6 +613,8 @@ static inline void v0_resample_bilinear_with_cache(unsigned out_width, const uin
         local_rows.tag[0] = local_rows.tag[1] = ~0u;
     }
 
+    uint8_t *const bars = rc ? rc->bars : NULL;
+    const int fast = map && map->width == out_width && map->neon_valid;
     for (unsigned y = top; y < bottom; y++) {
         int q = (int)(((2u * y + 1u) * height * 2u + panel / 2u) / panel) - 2 - shift;
         if (q < (int)avail_first * 4) q = (int)avail_first * 4;
@@ -595,15 +627,30 @@ static inline void v0_resample_bilinear_with_cache(unsigned out_width, const uin
         int need_blend = active && active(ctx, y, uv);
         uint8_t scratch[1920];
         uint8_t *out = need_blend ? (scratch + pad) : (dst + (size_t)y * stride + pad);
-        if (pad) {
-            uint8_t *row_full = need_blend ? scratch : (dst + (size_t)y * stride);
-            memset(row_full, uv ? 128 : 16, pad);
-            memset(row_full + 1920u - pad, uv ? 128 : 16, pad);
-        }
-        if (map && map->width == out_width && map->neon_valid) {
+        if (need_blend) {
+            v0_side_bars(scratch, pad, uv, NULL, y);
+            if (bars) bars[y] = 0u;     /* the layer may cover them */
+        } else v0_side_bars(dst + (size_t)y * stride, pad, uv, bars, y);
+        if (fast) {
+            /* with it, the next panel rows between the same two source rows */
+            unsigned phase[V0_BILINEAR_GROUP] = { w1 }, cnt = 1u, between = w1;
+            uint8_t *outs[V0_BILINEAR_GROUP] = { out };
+            while (!need_blend && cnt < V0_BILINEAR_GROUP && y + 1u < bottom) {
+                const unsigned y2 = y + 1u;
+                int q2 = (int)(((2u * y2 + 1u) * height * 2u + panel / 2u) / panel) - 2 - shift;
+                if (q2 < (int)avail_first * 4) q2 = (int)avail_first * 4;
+                if (q2 > (int)(max_row - 1u) * 4) q2 = (int)(max_row - 1u) * 4;
+                if ((unsigned)q2 / 4u != r0 || (active && active(ctx, y2, uv))) break;
+                uint8_t *row_full = dst + (size_t)y2 * stride;
+                v0_side_bars(row_full, pad, uv, bars, y2);
+                phase[cnt] = (unsigned)q2 & 3u;
+                between |= phase[cnt];
+                outs[cnt++] = row_full + pad;
+                y = y2;
+            }
             const uint16_t *a = v0_bilinear_get_row(rows, map, src_base, r0, uv);
-            const uint16_t *b = w1 ? v0_bilinear_get_row(rows, map, src_base, r1, uv) : a;
-            v0_bilinear_vertical(a, b, out_width, w1, out);
+            const uint16_t *b = between ? v0_bilinear_get_row(rows, map, src_base, r1, uv) : a;
+            v0_bilinear_vertical(a, b, out_width, phase, outs, cnt);
         } else if (uv) {
             unsigned cw = out_width / 2u;
             for (unsigned cx = 0; cx < cw; cx++) {

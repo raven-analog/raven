@@ -1255,3 +1255,70 @@ int main(void)
     out = _compile_and_run(tmp_path, "fastlock_freshness_test", code)
     assert "OK" in out
 
+
+BANDS_C = r'''#include <assert.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include "video0_scale.h"
+/* PhaseLock's band renders, with the horizontal cache, shared rows and standing side bars, leave the
+ * same panel as a plain whole-row render of every band: any band order, layers coming and going. */
+static uint8_t src[2][288 * 640], got[2][1080 * 1920], want[2][1080 * 1920], bars[2][1080], layer[1080];
+static int act(void *c, unsigned y, unsigned uv) { (void)c; return layer[y << uv]; }
+static void blend(void *c, unsigned y, unsigned uv, uint8_t *r)
+{ (void)c; for (unsigned x = 0; x < 1920; x += 3) r[x] = (uint8_t)(r[x] / 2 + y + uv); }
+static unsigned rnd(void) { static unsigned s = 7; s = s * 1664525u + 1013904223u; return s >> 8; }
+static unsigned start(unsigned r, unsigned h, unsigned p) { return (r * p + h - 1) / h; }
+int main(void)
+{
+    static struct v0_bilinear_map map;
+    static struct v0_bilinear_rows cache[2];
+    unsigned gen = 0;
+    for (unsigned cfg = 0; cfg < 6; ++cfg) {
+        const unsigned W = cfg & 1 ? 1920 : 1440, H = cfg & 2 ? 288 : 240;
+        v0_bilinear_map_init(&map, W);
+        assert(map.neon_valid);
+        memset(got, 99, sizeof got); memset(want, 99, sizeof want);
+        for (unsigned p = 0; p < 2; ++p) { v0_bilinear_rows_reset(&cache[p]); memset(bars[p], 0, 1080); cache[p].bars = bars[p]; }
+        for (unsigned field = 0; field < 4; ++field) {
+            ++gen;
+            v0_vshift = (int)(rnd() % 7u) - 3;
+            for (unsigned p = 0; p < 2; ++p)
+                for (unsigned i = 0; i < sizeof src[p]; ++i) src[p][i] = field == 1 ? (rnd() & 1 ? 255 : 0) : (uint8_t)rnd();
+            if (field) for (unsigned y = 0; y < 1080; y += 40) memset(layer + y, rnd() % 4u == 0, 40);
+            else memset(layer, 0, sizeof layer);
+            for (unsigned n = 0; n < H; ++n) {
+                unsigned r = field & 1 ? n * 2 % H : rnd() % (H / 2) * 2, first = rnd() & 1 ? r : 0;
+                for (unsigned uv = 0; uv < 2; ++uv) {
+                    unsigned h = H >> uv, t = start(r >> uv, h, 1080 >> uv), b = start((r + 2) >> uv, h, 1080 >> uv);
+                    if (first) v0_bilinear_rows_reset(&cache[uv]), cache[uv].bars = bars[uv];
+                    v0_resample_bilinear_with_cache(W, src[uv], h, first >> uv, (r + 2) >> uv, t, b, uv, got[uv], 1920, 0, act, blend, &map, &cache[uv], gen);
+                    for (unsigned y = t; y < b; ++y)      /* one row at a time: nothing shared */
+                        v0_resample_bilinear(W, src[uv], h, (r + 2) >> uv, y, y + 1, uv, want[uv], 1920, 0, act, blend);
+                    if (first) for (unsigned y = t; y < b; ++y)
+                        v0_resample_bilinear_cached(W, src[uv], h, first >> uv, (r + 2) >> uv, y, y + 1, uv, want[uv], 1920, 0, act, blend, 0);
+                }
+            }
+            assert(!memcmp(got, want, sizeof got));
+        }
+    }
+    puts("bars ok");
+    return 0;
+}
+'''
+
+
+def test_bilinear_bands_shared_rows_and_side_bars_match_plain_rows(tmp_path):
+    assert "bars ok" in _compile_and_run(tmp_path, "bars", BANDS_C)
+
+
+def test_bilinear_bands_on_arm(tmp_path):
+    qemu = shutil.which("qemu-aarch64")
+    if not qemu:
+        pytest.skip("needs qemu-aarch64")
+    src, exe = tmp_path / "bars.c", tmp_path / "bars_arm"
+    src.write_text(BANDS_C, encoding="utf-8")
+    subprocess.run([sys.executable, "-m", "ziglang", "cc", "-target", "aarch64-linux-musl", "-static", "-O2",
+                    "-UNDEBUG", "-Wno-unused-function", f"-I{ROOT / 'tinkerglass' / 'twotoz_analog'}",
+                    str(src), "-o", str(exe)], check=True)
+    res = subprocess.run([qemu, str(exe)], check=True, capture_output=True, text=True)
+    assert "bars ok" in res.stdout
