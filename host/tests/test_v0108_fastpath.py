@@ -247,7 +247,7 @@ static void *consumer_main(void *arg)
             assert(px->uv[i] == gen_byte(sgen ^ 0x5au, i));
         }
         __atomic_store_n(&ring->reader_slot, 0u, __ATOMIC_SEQ_CST);
-        g_verified_reads++;
+        __atomic_fetch_add(&g_verified_reads, 1u, __ATOMIC_RELAXED);
     }
     return 0;
 }
@@ -268,7 +268,9 @@ int main(void)
     assert(pthread_create(&th, NULL, consumer_main, NULL) == 0);
 #endif
 
-    for (uint32_t iter = 1u; iter <= 15000u; iter++) {
+    /* on a loaded machine the consumer may not run in the first 15000: go on until it has read one */
+    for (uint32_t iter = 1u; iter <= 15000u ||
+         (!__atomic_load_n(&g_verified_reads, __ATOMIC_RELAXED) && iter <= 20000000u); iter++) {
         unsigned slot = rk_canvas_reserve(&g_shared, g_reserved);
         if (!slot) {
             /* All slots busy: yield briefly and retry */
