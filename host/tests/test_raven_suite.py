@@ -81,7 +81,8 @@ uint64_t quad8_fm_ring(struct quad_state *state, const uint32_t *ring, unsigned 
 
 
 class QuadState(ctypes.Structure):
-    _fields_ = [("previous", ctypes.c_uint32), ("weights", ctypes.c_uint32 * 4)]
+    _fields_ = [("previous", ctypes.c_uint32), ("weights", ctypes.c_uint32 * 4),
+                ("noise", ctypes.c_uint32 * 4)]
 
 
 @pytest.fixture(scope="module")
