@@ -1093,6 +1093,67 @@ static void rk_fx_yuv(const int16_t *ycol, const int32_t *ucol, const int32_t *v
     }
 }
 
+/* p, q (chroma on the free-running subcarrier) onto the burst: u = p bc2 + q bs2,
+ * v = +-(p bs2 - q bc2), Q12 (vneg: PAL's V the right way up).
+ * |u|, |v| <= 45000 without a clamp: (p, q) is a low-passed chroma of at most 18200 (the FIR's
+ * L1 norm times pi) at some phase, and (bc2, bs2) is at most 2.45 long. */
+static inline int32_t rk_fx_rot_u(int32_t p, int32_t q, int32_t bc2, int32_t bs2)
+{
+    return (p * bc2 + q * bs2 + 2048) >> 12;
+}
+static inline int32_t rk_fx_rot_v(int32_t p, int32_t q, int32_t bc2, int32_t bs2, int vneg)
+{
+    const int32_t v = (p * bs2 - q * bc2 + 2048) >> 12;
+    return vneg ? -v : v;
+}
+#if RK_NEON
+struct rk_uv8 { int32x4_t ul, uh, vl, vh; };
+/* vneg is a constant at each use, so NTSC and half of PAL's lines do not pay for the sign */
+static inline __attribute__((always_inline)) struct rk_uv8 rk_fx_rot8(const int16_t *cp, const int16_t *cq,
+                                                                      int16_t bc2, int16_t bs2, const int vneg)
+{
+    const int16x8_t p = vld1q_s16(cp), q = vld1q_s16(cq);
+    struct rk_uv8 o;
+    o.ul = vrshrq_n_s32(vmlal_n_s16(vmull_n_s16(vget_low_s16(p), bc2), vget_low_s16(q), bs2), 12);
+    o.uh = vrshrq_n_s32(vmlal_high_n_s16(vmull_high_n_s16(p, bc2), q, bs2), 12);
+    o.vl = vrshrq_n_s32(vmlsl_n_s16(vmull_n_s16(vget_low_s16(p), bs2), vget_low_s16(q), bc2), 12);
+    o.vh = vrshrq_n_s32(vmlsl_high_n_s16(vmull_high_n_s16(p, bs2), q, bc2), 12);
+    if (vneg) { o.vl = vnegq_s32(o.vl); o.vh = vnegq_s32(o.vh); }
+    return o;
+}
+#endif
+/* u, v from the low-passed int16_t p, q: the burst rotation (bc2, bs2: Q12 x the gain), within +-65535
+ * (|p|, |q| < 2^15 and |bc2|, |bs2| < 2^14, so each sum stays in 32 bits); vneg: V negated */
+static void rk_fx_rotate(const int16_t *cp, const int16_t *cq, int32_t bc2, int32_t bs2, int vneg,
+                         int32_t *ucol, int32_t *vcol)
+{
+    int x = 0;
+    const int32_t vs = vneg ? -1 : 1;
+#if RK_NEON
+    const int32x4_t hi = vdupq_n_s32(65535), lo = vdupq_n_s32(-65535);
+    for (; x + 8 <= CVBS_OUT_W; x += 8) {
+        int16x8_t p8 = vld1q_s16(cp + x), q8 = vld1q_s16(cq + x);
+        /* Burst unit-vector coefficients are bounded by 2.45*4096; keep
+         * the same 32-bit accumulator and round, without widening the inputs first. */
+        int32x4_t ul = vrshrq_n_s32(vmlal_n_s16(vmull_n_s16(vget_low_s16(p8), (int16_t)bc2), vget_low_s16(q8), (int16_t)bs2), 12);
+        int32x4_t uh = vrshrq_n_s32(vmlal_high_n_s16(vmull_high_n_s16(p8, (int16_t)bc2), q8, (int16_t)bs2), 12);
+        int32x4_t vl = vrshrq_n_s32(vmlsl_n_s16(vmull_n_s16(vget_low_s16(p8), (int16_t)bs2), vget_low_s16(q8), (int16_t)bc2), 12);
+        int32x4_t vh = vrshrq_n_s32(vmlsl_high_n_s16(vmull_high_n_s16(p8, (int16_t)bs2), q8, (int16_t)bc2), 12);
+        if (vneg) { vl = vnegq_s32(vl); vh = vnegq_s32(vh); }
+        vst1q_s32(ucol + x,     vminq_s32(hi, vmaxq_s32(lo, ul)));
+        vst1q_s32(ucol + x + 4, vminq_s32(hi, vmaxq_s32(lo, uh)));
+        vst1q_s32(vcol + x,     vminq_s32(hi, vmaxq_s32(lo, vl)));
+        vst1q_s32(vcol + x + 4, vminq_s32(hi, vmaxq_s32(lo, vh)));
+    }
+#endif
+    for (; x < CVBS_OUT_W; x++) {
+        int32_t u = ((int32_t)cp[x] * bc2 + (int32_t)cq[x] * bs2 + 2048) >> 12;
+        int32_t v = vs * (((int32_t)cp[x] * bs2 - (int32_t)cq[x] * bc2 + 2048) >> 12);
+        ucol[x] = u > 65535 ? 65535 : u < -65535 ? -65535 : u;
+        vcol[x] = v > 65535 ? 65535 : v < -65535 ? -65535 : v;
+    }
+}
+
 #if RK_NEON
 /* rk_fx_level for the NV12 rows. SRSHL rounds as "+ half, >> shift" does; narrowing with
  * saturation before the offset and the clamp is exact, as every limit lies within a byte, and
@@ -1200,32 +1261,20 @@ static void rk_fx_yuv_nv12(const int16_t *ycol, const int32_t *ucol, const int32
 
 /* Fused burst chroma rotation + BT.709 matrix + NV12 4:2:0 subsampling: skips the 5.12 KiB/line
  * ucol/vcol int32 intermediate buffers when no stateful chroma PQ filter sits between them.
- * Bit-exact against rk_fx_rotate() followed by rk_fx_yuv_nv12(). */
-static void rk_fx_rot_yuv_nv12(const int16_t *ycol, const int16_t *cp, const int16_t *cq,
-                               int32_t bc2, int32_t bs2, int vneg,
+ * Bit-exact against rk_fx_rot_u / _v followed by rk_fx_yuv_nv12(). */
+static inline __attribute__((always_inline)) void rk_fx_rot_yuv_nv12(const int16_t *ycol, const int16_t *cp, const int16_t *cq,
+                               int32_t bc2, int32_t bs2, const int vneg,
                                const struct rk_fx_mat *m, struct rk_nv12_out *o)
 {
     int x = 0;
-    const int32_t vs = vneg ? -1 : 1;
 #if RK_NEON
-    const int32x4_t hi65 = vdupq_n_s32(65535), lo65 = vdupq_n_s32(-65535);
     const struct rk_fx_lev lv = rk_fx_lev_of(m);
     for (; x + 16 <= CVBS_OUT_W; x += 16) {
         uint8x8_t yl[2], cbl[2], crl[2];
         for (int g = 0; g < 2; g++) {
             const int xg = x + g * 8;
-            int16x8_t p8 = vld1q_s16(cp + xg), q8 = vld1q_s16(cq + xg);
-            /* Burst unit-vector coefficients are bounded by 2.45*4096; keep
-             * the same 32-bit accumulator and round, without widening the inputs first. */
-            int32x4_t ul = vrshrq_n_s32(vmlal_n_s16(vmull_n_s16(vget_low_s16(p8), (int16_t)bc2), vget_low_s16(q8), (int16_t)bs2), 12);
-            int32x4_t uh = vrshrq_n_s32(vmlal_high_n_s16(vmull_high_n_s16(p8, (int16_t)bc2), q8, (int16_t)bs2), 12);
-            int32x4_t vl = vrshrq_n_s32(vmlsl_n_s16(vmull_n_s16(vget_low_s16(p8), (int16_t)bs2), vget_low_s16(q8), (int16_t)bc2), 12);
-            int32x4_t vh = vrshrq_n_s32(vmlsl_high_n_s16(vmull_high_n_s16(p8, (int16_t)bs2), q8, (int16_t)bc2), 12);
-            if (vneg) { vl = vnegq_s32(vl); vh = vnegq_s32(vh); }
-            ul = vminq_s32(hi65, vmaxq_s32(lo65, ul));
-            uh = vminq_s32(hi65, vmaxq_s32(lo65, uh));
-            vl = vminq_s32(hi65, vmaxq_s32(lo65, vl));
-            vh = vminq_s32(hi65, vmaxq_s32(lo65, vh));
+            const struct rk_uv8 c = rk_fx_rot8(cp + xg, cq + xg, (int16_t)bc2, (int16_t)bs2, vneg);
+            const int32x4_t ul = c.ul, uh = c.uh, vl = c.vl, vh = c.vh;
 
             int16x8_t yy = vld1q_s16(ycol + xg);
             int32x4_t al = vmlaq_n_s32(vmlaq_n_s32(vmull_n_s16(vget_low_s16(yy), (int16_t)m->ky), ul, m->ku), vl, m->kv);
@@ -1254,14 +1303,9 @@ static void rk_fx_rot_yuv_nv12(const int16_t *ycol, const int16_t *cp, const int
     }
 #endif
     for (; x + 2 <= CVBS_OUT_W; x += 2) {
-        int32_t u0 = ((int32_t)cp[x]     * bc2 + (int32_t)cq[x]     * bs2 + 2048) >> 12;
-        int32_t v0 = vs * (((int32_t)cp[x]     * bs2 - (int32_t)cq[x]     * bc2 + 2048) >> 12);
-        int32_t u1 = ((int32_t)cp[x + 1] * bc2 + (int32_t)cq[x + 1] * bs2 + 2048) >> 12;
-        int32_t v1 = vs * (((int32_t)cp[x + 1] * bs2 - (int32_t)cq[x + 1] * bc2 + 2048) >> 12);
-        if (u0 > 65535) u0 = 65535; else if (u0 < -65535) u0 = -65535;
-        if (v0 > 65535) v0 = 65535; else if (v0 < -65535) v0 = -65535;
-        if (u1 > 65535) u1 = 65535; else if (u1 < -65535) u1 = -65535;
-        if (v1 > 65535) v1 = 65535; else if (v1 < -65535) v1 = -65535;
+        const int32_t u0 = rk_fx_rot_u(cp[x], cq[x], bc2, bs2), v0 = rk_fx_rot_v(cp[x], cq[x], bc2, bs2, vneg);
+        const int32_t u1 = rk_fx_rot_u(cp[x + 1], cq[x + 1], bc2, bs2);
+        const int32_t v1 = rk_fx_rot_v(cp[x + 1], cq[x + 1], bc2, bs2, vneg);
         o->y[x]     = (uint8_t)rk_fx_level(m->ky * (int32_t)ycol[x]     + m->ku * u0 + m->kv * v0, m, 16, 16, 235);
         o->y[x + 1] = (uint8_t)rk_fx_level(m->ky * (int32_t)ycol[x + 1] + m->ku * u1 + m->kv * v1, m, 16, 16, 235);
         uint32_t cb0 = rk_fx_level(m->bu * u0 + m->bv * v0, m, 128, 16, 240);
@@ -1551,8 +1595,55 @@ static struct {
     uint64_t valid;
 } g_pq_vc = { .row = -9 };
 
-/* The result is g_pq_vc.u / .v itself: the next line's "row above" and this line's chroma. */
-static void rk_pq_chroma_vertical(const int32_t *ucol, const int32_t *vcol, const struct rk_line_rec *r, int level, float inv)
+/* The chroma of a line, rotated onto its burst (rk_fx_rot8) and filtered down the field. The
+ * result is g_pq_vc.u / .v itself: this line's chroma and the next line's "row above". */
+static inline __attribute__((always_inline)) void rk_pq_chroma_rows(const int16_t *cp, const int16_t *cq, int32_t bc2,
+                                                                    int32_t bs2, const int vneg, const int mix,
+                                                                    int32_t limit, int32_t keep)
+{
+    int x = 0;
+#if RK_NEON
+    const int32x4_t vlim = vdupq_n_s32(limit);
+#define RK_ROW4(U, V, X) do { \
+        int32x4_t du = vsubq_s32(vld1q_s32(g_pq_vc.u + (X)), (U)), dv = vsubq_s32(vld1q_s32(g_pq_vc.v + (X)), (V)); \
+        if (mix == 1) { \
+            const int32x4_t m = vreinterpretq_s32_u32(vcltq_s32(vaddq_s32(vabsq_s32(du), vabsq_s32(dv)), vlim)); \
+            (U) = vaddq_s32((U), vandq_s32(m, vrshrq_n_s32(du, 2))); \
+            (V) = vaddq_s32((V), vandq_s32(m, vrshrq_n_s32(dv, 2))); \
+        } else { \
+            (U) = vrsraq_n_s32((U), vmulq_n_s32(du, keep), 14); \
+            (V) = vrsraq_n_s32((V), vmulq_n_s32(dv, keep), 14); \
+        } \
+    } while (0)
+    for (; x + 8 <= CVBS_OUT_W; x += 8) {
+        struct rk_uv8 o = rk_fx_rot8(cp + x, cq + x, (int16_t)bc2, (int16_t)bs2, vneg);
+        if (mix) {
+            RK_ROW4(o.ul, o.vl, x);
+            RK_ROW4(o.uh, o.vh, x + 4);
+        }
+        vst1q_s32(g_pq_vc.u + x, o.ul); vst1q_s32(g_pq_vc.u + x + 4, o.uh);
+        vst1q_s32(g_pq_vc.v + x, o.vl); vst1q_s32(g_pq_vc.v + x + 4, o.vh);
+    }
+#undef RK_ROW4
+#endif
+    for (; x < CVBS_OUT_W; x++) {
+        int32_t u = rk_fx_rot_u(cp[x], cq[x], bc2, bs2), v = rk_fx_rot_v(cp[x], cq[x], bc2, bs2, vneg);
+        const int32_t du = g_pq_vc.u[x] - u, dv = g_pq_vc.v[x] - v;
+        if (mix == 1) {
+            const int similar = __builtin_abs(du) + __builtin_abs(dv) < limit;
+            u += similar ? (du + 2) >> 2 : 0;
+            v += similar ? (dv + 2) >> 2 : 0;
+        } else if (mix == 2) {
+            u += (du * keep + 8192) >> 14;
+            v += (dv * keep + 8192) >> 14;
+        }
+        g_pq_vc.u[x] = u;
+        g_pq_vc.v[x] = v;
+    }
+}
+
+static void rk_pq_chroma_vertical(const int16_t *cp, const int16_t *cq, int32_t bc2, int32_t bs2, int vneg,
+                                  const struct rk_line_rec *r, int level, float inv)
 {
     const struct rk_cvbs_line *v = &r->v;
     const int follows = (int)v->row == g_pq_vc.row + 1 && v->frames_completed == g_pq_vc.field &&
@@ -1560,53 +1651,18 @@ static void rk_pq_chroma_vertical(const int32_t *ucol, const int32_t *vcol, cons
     if (follows && level < RK_PQ_ONE / 2) {
         /* Even clean composite has alternating false colour on fine luma
          * detail. Mix a quarter of the preceding line only for similar hues. */
-        const int limit = rk_fx_round(0.10f * 4096.0f / inv);
-        int x = 0;
-#if RK_NEON
-        const int32x4_t vlim = vdupq_n_s32(limit);
-        for (; x + 4 <= CVBS_OUT_W; x += 4) {
-            int32x4_t u = vld1q_s32(ucol + x), vv = vld1q_s32(vcol + x);
-            int32x4_t pu = vld1q_s32(g_pq_vc.u + x), pv = vld1q_s32(g_pq_vc.v + x);
-            int32x4_t du = vsubq_s32(pu, u), dv = vsubq_s32(pv, vv);
-            int32x4_t m = vreinterpretq_s32_u32(vcltq_s32(vaddq_s32(vabsq_s32(du), vabsq_s32(dv)), vlim));
-            u  = vaddq_s32(u,  vandq_s32(m, vrshrq_n_s32(du, 2)));
-            vv = vaddq_s32(vv, vandq_s32(m, vrshrq_n_s32(dv, 2)));
-            vst1q_s32(g_pq_vc.u + x, u);
-            vst1q_s32(g_pq_vc.v + x, vv);
-        }
-#endif
-        for (; x < CVBS_OUT_W; x++) {
-            int du = g_pq_vc.u[x] - ucol[x], dv = g_pq_vc.v[x] - vcol[x];
-            int similar = __builtin_abs(du) + __builtin_abs(dv) < limit;
-            int32_t nu = ucol[x] + (similar ? (du + 2) >> 2 : 0);
-            int32_t nv = vcol[x] + (similar ? (dv + 2) >> 2 : 0);
-            g_pq_vc.u[x] = nu;
-            g_pq_vc.v[x] = nv;
-        }
+        const int32_t limit = rk_fx_round(0.10f * 4096.0f / inv);
+        if (vneg) rk_pq_chroma_rows(cp, cq, bc2, bs2, 1, 1, limit, 0);
+        else rk_pq_chroma_rows(cp, cq, bc2, bs2, 0, 1, limit, 0);
     } else if (follows) {
         /* Q14, up to 0.65; |u|, |v| <= 65535, so the product stays in 32 bits */
         const int32_t keep = (int32_t)level * 10650 / RK_PQ_ONE;
-        int x = 0;
-#if RK_NEON
-        for (; x + 4 <= CVBS_OUT_W; x += 4) {
-            int32x4_t u = vld1q_s32(ucol + x), vv = vld1q_s32(vcol + x);
-            int32x4_t pu = vld1q_s32(g_pq_vc.u + x), pv = vld1q_s32(g_pq_vc.v + x);
-            int32x4_t du = vsubq_s32(pu, u), dv = vsubq_s32(pv, vv);
-            u  = vaddq_s32(u,  vrshrq_n_s32(vmulq_n_s32(du, keep), 14));
-            vv = vaddq_s32(vv, vrshrq_n_s32(vmulq_n_s32(dv, keep), 14));
-            vst1q_s32(g_pq_vc.u + x, u);
-            vst1q_s32(g_pq_vc.v + x, vv);
-        }
-#endif
-        for (; x < CVBS_OUT_W; x++) {
-            int32_t nu = ucol[x] + (((g_pq_vc.u[x] - ucol[x]) * keep + 8192) >> 14);
-            int32_t nv = vcol[x] + (((g_pq_vc.v[x] - vcol[x]) * keep + 8192) >> 14);
-            g_pq_vc.u[x] = nu;
-            g_pq_vc.v[x] = nv;
-        }
+        if (vneg) rk_pq_chroma_rows(cp, cq, bc2, bs2, 1, 2, 0, keep);
+        else rk_pq_chroma_rows(cp, cq, bc2, bs2, 0, 2, 0, keep);
+    } else if (vneg) {
+        rk_pq_chroma_rows(cp, cq, bc2, bs2, 1, 0, 0, 0);
     } else {
-        __builtin_memcpy(g_pq_vc.u, ucol, sizeof g_pq_vc.u);
-        __builtin_memcpy(g_pq_vc.v, vcol, sizeof g_pq_vc.v);
+        rk_pq_chroma_rows(cp, cq, bc2, bs2, 0, 0, 0, 0);
     }
     g_pq_vc.row = (int)v->row;
     g_pq_vc.field = v->frames_completed;
@@ -1675,9 +1731,9 @@ static void rk_pq_vertical_y(uint8_t *y, const struct rk_line_rec *r, int level)
  * u, v come from u = ccol r_u (r_u = g cos, Q12), low-passed: (A g / 2) cos phi, so the colour
  * is 2 (u r_u + v r_v) / g^2 with g^2 4096^2 = bc2^2 + bs2^2. vneg: v is the right way up for
  * PAL, this line's carrier wants it back. */
-static void rk_pq_luma_detail(int16_t *ycol, const int16_t *ccol, const int16_t *cc, const int16_t *cs,
+static inline __attribute__((always_inline)) void rk_pq_luma_detail_v(int16_t *ycol, const int16_t *ccol, const int16_t *cc, const int16_t *cs,
                               int short_x, int16_t short_c, int16_t short_s,
-                              int16_t bc2, int16_t bs2, const int32_t *ucol, const int32_t *vcol, int vneg,
+                              int16_t bc2, int16_t bs2, const int32_t *ucol, const int32_t *vcol, const int vneg,
                               int level)
 {
     /* FM noise rises with frequency and the notch took the most of it: the detail comes back
@@ -1699,10 +1755,16 @@ static void rk_pq_luma_detail(int16_t *ycol, const int16_t *ccol, const int16_t 
         const int16x8_t nv = vcombine_s16(vrshrn_n_s32(vmlsl_n_s16(vmull_n_s16(vget_low_s16(c), sn), vget_low_s16(s), bn), 14),
                                           vrshrn_n_s32(vmlsl_high_n_s16(vmull_high_n_s16(c, sn), s, bn), 14));
         const int16x8_t u = vcombine_s16(vrshrn_n_s32(vld1q_s32(ucol + x), 2), vrshrn_n_s32(vld1q_s32(ucol + x + 4), 2));
-        int16x8_t v = vcombine_s16(vrshrn_n_s32(vld1q_s32(vcol + x), 2), vrshrn_n_s32(vld1q_s32(vcol + x + 4), 2));
-        if (vneg) v = vnegq_s16(v);
-        const int16x8_t col = vcombine_s16(vqrshrn_n_s32(vmlal_s16(vmull_s16(vget_low_s16(u), vget_low_s16(nu)), vget_low_s16(v), vget_low_s16(nv)), 9),
-                                           vqrshrn_n_s32(vmlal_high_s16(vmull_high_s16(u, nu), v, nv), 9));
+        const int16x8_t v = vcombine_s16(vrshrn_n_s32(vld1q_s32(vcol + x), 2), vrshrn_n_s32(vld1q_s32(vcol + x + 4), 2));
+        int32x4_t cl = vmull_s16(vget_low_s16(u), vget_low_s16(nu)), ch = vmull_high_s16(u, nu);
+        if (vneg) {
+            cl = vmlsl_s16(cl, vget_low_s16(v), vget_low_s16(nv));
+            ch = vmlsl_high_s16(ch, v, nv);
+        } else {
+            cl = vmlal_s16(cl, vget_low_s16(v), vget_low_s16(nv));
+            ch = vmlal_high_s16(ch, v, nv);
+        }
+        const int16x8_t col = vcombine_s16(vqrshrn_n_s32(cl, 9), vqrshrn_n_s32(ch, 9));
         const int16x8_t k = vld1q_s16(ccol + x), y = vld1q_s16(ycol + x);
         int32x4_t dl, dh;                  /* (k - col) * keep, rounded, / 256 */
         if (keep == RK_PQ_ONE) {
@@ -1726,6 +1788,15 @@ static void rk_pq_luma_detail(int16_t *ycol, const int16_t *ccol, const int16_t 
         const int32_t y = ycol[x] + (((ccol[x] - col) * keep + 128) >> 8);
         ycol[x] = (int16_t)(y > 32767 ? 32767 : y < -32768 ? -32768 : y);
     }
+}
+
+static void rk_pq_luma_detail(int16_t *ycol, const int16_t *ccol, const int16_t *cc, const int16_t *cs,
+                              int short_x, int16_t short_c, int16_t short_s,
+                              int16_t bc2, int16_t bs2, const int32_t *ucol, const int32_t *vcol, int vneg,
+                              int level)
+{
+    if (vneg) rk_pq_luma_detail_v(ycol, ccol, cc, cs, short_x, short_c, short_s, bc2, bs2, ucol, vcol, 1, level);
+    else rk_pq_luma_detail_v(ycol, ccol, cc, cs, short_x, short_c, short_s, bc2, bs2, ucol, vcol, 0, level);
 }
 
 /* docs/NEON-AUDIT.md, "Two decode workers": a line is decoded in two halves.
@@ -1794,38 +1865,6 @@ int rk_cvbs_worker_take(uint64_t out[RK_CVBS_WORKERS_MAX])
         last[i] = total;
     }
     return n;
-}
-
-/* u, v from the low-passed int16_t p, q: the burst rotation (bc2, bs2: Q12 x the gain), within +-65535
- * (|p|, |q| < 2^15 and |bc2|, |bs2| < 2^14, so each sum stays in 32 bits); vneg: V negated */
-static void rk_fx_rotate(const int16_t *cp, const int16_t *cq, int32_t bc2, int32_t bs2, int vneg,
-                         int32_t *ucol, int32_t *vcol)
-{
-    int x = 0;
-    const int32_t vs = vneg ? -1 : 1;
-#if RK_NEON
-    const int32x4_t hi = vdupq_n_s32(65535), lo = vdupq_n_s32(-65535);
-    for (; x + 8 <= CVBS_OUT_W; x += 8) {
-        int16x8_t p8 = vld1q_s16(cp + x), q8 = vld1q_s16(cq + x);
-        /* Burst unit-vector coefficients are bounded by 2.45*4096; keep
-         * the same 32-bit accumulator and round, without widening the inputs first. */
-        int32x4_t ul = vrshrq_n_s32(vmlal_n_s16(vmull_n_s16(vget_low_s16(p8), (int16_t)bc2), vget_low_s16(q8), (int16_t)bs2), 12);
-        int32x4_t uh = vrshrq_n_s32(vmlal_high_n_s16(vmull_high_n_s16(p8, (int16_t)bc2), q8, (int16_t)bs2), 12);
-        int32x4_t vl = vrshrq_n_s32(vmlsl_n_s16(vmull_n_s16(vget_low_s16(p8), (int16_t)bs2), vget_low_s16(q8), (int16_t)bc2), 12);
-        int32x4_t vh = vrshrq_n_s32(vmlsl_high_n_s16(vmull_high_n_s16(p8, (int16_t)bs2), q8, (int16_t)bc2), 12);
-        if (vneg) { vl = vnegq_s32(vl); vh = vnegq_s32(vh); }
-        vst1q_s32(ucol + x,     vminq_s32(hi, vmaxq_s32(lo, ul)));
-        vst1q_s32(ucol + x + 4, vminq_s32(hi, vmaxq_s32(lo, uh)));
-        vst1q_s32(vcol + x,     vminq_s32(hi, vmaxq_s32(lo, vl)));
-        vst1q_s32(vcol + x + 4, vminq_s32(hi, vmaxq_s32(lo, vh)));
-    }
-#endif
-    for (; x < CVBS_OUT_W; x++) {
-        int32_t u = ((int32_t)cp[x] * bc2 + (int32_t)cq[x] * bs2 + 2048) >> 12;
-        int32_t v = vs * (((int32_t)cp[x] * bs2 - (int32_t)cq[x] * bc2 + 2048) >> 12);
-        ucol[x] = u > 65535 ? 65535 : u < -65535 ? -65535 : u;
-        vcol[x] = v > 65535 ? 65535 : v < -65535 ? -65535 : v;
-    }
 }
 
 /* The fronts' last step in the picture modes, for up to RK_DECODE_BATCH lines at once: the chroma
@@ -2235,19 +2274,21 @@ static void rk_line_back(fm_cvbs_demod_t *d, const struct rk_line_rec *r, struct
             fused_rot = 1;
         } else {
             /* PAL: V the right way up (the vertical filters mix rows) */
-            rk_fx_rotate(f->cp, f->cq, bc2, bs2, pal_vneg, urot, vrot);
             if (pq_on) {
-                rk_pq_chroma_vertical(urot, vrot, r, pq_level, inv);
+                rk_pq_chroma_vertical(f->cp, f->cq, bc2, bs2, pal_vneg, r, pq_level, inv);
                 ucol = g_pq_vc.u;
                 vcol = g_pq_vc.v;
                 rk_pq_luma_detail(ycol, f->ccol, TX.c, TX.s, (int)f->short_x, f->short_c, f->short_s,
                                   (int16_t)bc2, (int16_t)bs2, ucol, vcol, pal_vneg, pq_level);
+            } else {
+                rk_fx_rotate(f->cp, f->cq, bc2, bs2, pal_vneg, urot, vrot);
             }
         }
     }
     if (pq_level) rk_pq_luma(ycol, pq_level);
     if (nv12) {
-        if (fused_rot) rk_fx_rot_yuv_nv12(ycol, f->cp, f->cq, bc2_saved, bs2_saved, pal_vneg, &m, &o);
+        if (fused_rot && pal_vneg) rk_fx_rot_yuv_nv12(ycol, f->cp, f->cq, bc2_saved, bs2_saved, 1, &m, &o);
+        else if (fused_rot) rk_fx_rot_yuv_nv12(ycol, f->cp, f->cq, bc2_saved, bs2_saved, 0, &m, &o);
         else rk_fx_yuv_nv12(ycol, use_chroma ? ucol : 0, use_chroma ? vcol : 0, &m, &o);
         if (pq_on && use_chroma && g_pq_core > 0 && pq_level > 0) {
             const int thr = (g_pq_core * pq_level + RK_PQ_ONE / 2) / RK_PQ_ONE;

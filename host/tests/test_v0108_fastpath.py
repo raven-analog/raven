@@ -741,29 +741,59 @@ int main(void)
 
     /* Test rk_pq_chroma_vertical() bit-exactness on both clean and noisy branches */
     int32_t u_ref[CVBS_OUT_W], v_ref[CVBS_OUT_W], pu_ref[CVBS_OUT_W], pv_ref[CVBS_OUT_W];
-    int32_t u_new[CVBS_OUT_W], v_new[CVBS_OUT_W];
+    int16_t p_new[CVBS_OUT_W], q_new[CVBS_OUT_W];
     int levels[2] = { 64, 200 };
-    for (int li = 0; li < 2; li++) {
+    for (int li = 0; li < 4; li++) {
+        const int vneg = li >> 1;
         for (int i = 0; i < CVBS_OUT_W; i++) {
             rng = rng * 1664525u + 1013904223u;
             pu_ref[i] = g_pq_vc.u[i] = (int32_t)(rng % 90000u) - 45000;
             rng = rng * 1664525u + 1013904223u;
             pv_ref[i] = g_pq_vc.v[i] = (int32_t)(rng % 90000u) - 45000;
             rng = rng * 1664525u + 1013904223u;
-            u_ref[i] = u_new[i] = (int32_t)(rng % 90000u) - 45000;
+            p_new[i] = (int16_t)((int32_t)(rng % 25000u) - 12500);
             rng = rng * 1664525u + 1013904223u;
-            v_ref[i] = v_new[i] = (int32_t)(rng % 90000u) - 45000;
+            q_new[i] = (int16_t)((int32_t)(rng % 25000u) - 12500);
         }
+        rk_fx_rotate(p_new, q_new, bc2, bs2, vneg, u_ref, v_ref);
         g_pq_vc.row = 10; g_pq_vc.field = 5; g_pq_vc.valid = 1;
         struct rk_line_rec r;
         memset(&r, 0, sizeof r);
         r.v.row = 11; r.v.frames_completed = 5; r.valid = 1;
-        ref_pq_chroma_vertical(u_ref, v_ref, pu_ref, pv_ref, levels[li], 1.25f);
-        rk_pq_chroma_vertical(u_new, v_new, &r, levels[li], 1.25f);
-        assert(memcmp(u_ref, u_new, sizeof u_ref) == 0);
-        assert(memcmp(v_ref, v_new, sizeof v_ref) == 0);
+        ref_pq_chroma_vertical(u_ref, v_ref, pu_ref, pv_ref, levels[li & 1], 1.25f);
+        rk_pq_chroma_vertical(p_new, q_new, bc2, bs2, vneg, &r, levels[li & 1], 1.25f);
+        /* the kept row is the output */
         assert(memcmp(pu_ref, g_pq_vc.u, sizeof pu_ref) == 0);
         assert(memcmp(pv_ref, g_pq_vc.v, sizeof pv_ref) == 0);
+    }
+
+    /* rk_front_chroma() over a batch == rk_pq_chroma() a line at a time */
+    {
+        static struct rk_front fr[RK_DECODE_BATCH], ref[RK_DECODE_BATCH];
+        static struct rk_front_scratch scratch;
+        for (int trial = 0; trial < 64; trial++) {
+            struct rk_front *list[RK_DECODE_BATCH];
+            const unsigned lines = 1u + (unsigned)trial % RK_DECODE_BATCH;
+            for (unsigned l = 0; l < lines; l++) {
+                for (int i = 0; i < CVBS_OUT_W; i++) {
+                    rng = rng * 1664525u + 1013904223u;
+                    const int extreme = trial & 4;
+                    fr[l].cp[i] = extreme ? (rng >> 31 ? 32767 : -32768) : (int16_t)(rng >> 16);
+                    fr[l].cq[i] = extreme ? (rng >> 30 & 1 ? 32767 : -32768) : (int16_t)(rng >> 8);
+                }
+                fr[l].level = (trial >> 3) + (int)l & 1 ? 200 : 40;
+                fr[l].lpf = !(trial & 32 && l == 1);
+                ref[l] = fr[l];
+                if (fr[l].lpf) rk_pq_chroma(ref[l].cp, ref[l].cq, ref[l].level);
+                list[l] = &fr[l];
+            }
+            rk_front_chroma(list, lines, &scratch);
+            for (unsigned l = 0; l < lines; l++) {
+                assert(!fr[l].lpf);
+                assert(memcmp(fr[l].cp, ref[l].cp, sizeof ref[l].cp) == 0);
+                assert(memcmp(fr[l].cq, ref[l].cq, sizeof ref[l].cq) == 0);
+            }
+        }
     }
 
     /* Test rk_pq_luma_detail() bounded prefix/suffix vs full copied stc/sts table on short lines */
