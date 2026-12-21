@@ -108,7 +108,7 @@ uint32_t quad8_weights(struct quad_state *state, const uint32_t *rec,
         }
         if (!any) dead |= 1u << a;
     }
-    if (stride_words == 4 && !dead && (uint32_t)quad8_bias_q8 <= 255u) {
+    if ((stride_words == 2 || stride_words == 4) && !dead && (uint32_t)quad8_bias_q8 <= 255u) {
         uint32_t peak_pair = 0;
         for (unsigned k = 0; k < POINTS; ++k) {
             uint32_t lo = sample[k * step], hi = sample[k * step + 1];
@@ -156,13 +156,16 @@ correlate3(uint32_t cov[4][4], uint32_t probes[QUAD_POINTS][4], unsigned a0, uns
     cov[b2][a2] = pack(r2, i2); cov[a2][b2] = pack(r2, -i2);
 }
 
-/* Bring four complex values below 2^bits together, keeping their ratios. */
-static void fit(int32_t re[4], int32_t im[4], unsigned bits)
+/* Bring four complex values below 2^bits together, keeping their ratios. Inlined and unrolled: it
+ * runs six times a block, and as a call under -Os it cost about 3% of a CP job (ARM-emulated). */
+static __attribute__((always_inline)) inline void fit(int32_t re[4], int32_t im[4], unsigned bits)
 {
     uint32_t magnitude = 0;
+#pragma clang loop unroll(full)
     for (unsigned a = 0; a < 4; ++a)
         magnitude |= abs32(re[a]) | abs32(im[a]);
     unsigned shrink = 32u - bits - (unsigned)__builtin_clz(magnitude | (1u << (bits - 1u)));
+#pragma clang loop unroll(full)
     for (unsigned a = 0; a < 4; ++a) {
         re[a] >>= shrink;
         im[a] >>= shrink;
@@ -170,9 +173,10 @@ static void fit(int32_t re[4], int32_t im[4], unsigned bits)
 }
 
 /* Weigh by inverse noise (gain <= 2^15) and leave the result below 2^11. */
-static void noise_scale(int32_t re[4], int32_t im[4], const uint32_t gain[4])
+static __attribute__((always_inline)) inline void noise_scale(int32_t re[4], int32_t im[4], const uint32_t gain[4])
 {
     fit(re, im, 15);
+#pragma clang loop unroll(full)
     for (unsigned a = 0; a < 4; ++a) {
         re[a] *= (int32_t)gain[a];
         im[a] *= (int32_t)gain[a];
@@ -187,10 +191,12 @@ static uint32_t quad_weights_probes(struct quad_state *state, uint32_t probes[QU
     // Normalize sparsely sampled input before estimating envelope statistics.
     // Large and small ADC readings use the same fixed-point precision.
     unsigned gain_shift = (unsigned)__builtin_clz(peak_input | 1u) - 1;
-    uint32_t power[4] = {0};
-    uint32_t fourth[4] = {0};
-    for (unsigned k = 0; k < POINTS; ++k) {
-        for (unsigned a = 0; a < 4; ++a) {
+    uint32_t power[4];
+    uint32_t fourth[4];
+    /* antenna outer, probe inner: the two sums stay in registers (the same sums, mod 2^32) */
+    for (unsigned a = 0; a < 4; ++a) {
+        uint32_t pw = 0, fo = 0;
+        for (unsigned k = 0; k < POINTS; ++k) {
             uint32_t word = probes[k][a];
             /* peak_input is at most 0x7fff, so gain_shift >= 16.
              * The left shift discards Q before I is sign-extended. */
@@ -206,9 +212,11 @@ static uint32_t quad_weights_probes(struct quad_state *state, uint32_t probes[QU
 #endif
             probes[k][a] = reduced;
             uint32_t envelope = (uint32_t)dot(reduced, reduced) >> 9;
-            power[a] += envelope;
-            fourth[a] += envelope * envelope;
+            pw += envelope;
+            fo += envelope * envelope;
         }
+        power[a] = pw;
+        fourth[a] = fo;
     }
 
     unsigned level_shift = 2 * (gain_shift - 16u);
