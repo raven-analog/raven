@@ -2,7 +2,8 @@
 
 Analog mod, made by the same developers as C5VRX
 
-**Install only one analog mod at a time.** Deselect Analog FPV and stop standalone Raven first.
+One analog mod at a time is recommended; another one installed does no harm, because Raven Analog
+has its own name and menu entries. Stop standalone Raven first.
 Goggles 3 on firmware 01.00.1600 only. This alpha build is host-tested. Operation on goggles
 still needs verification. The digital link is unavailable while analog reception is active.
 
@@ -12,10 +13,8 @@ console for band search and channels. Manage the mod through TinkerGlass.
 
 The mod shares Raven's G3 receiver and UI sources. TinkerGlass supplies the loader, menu
 and display services. The package excludes the standalone background, sounds, boot files,
-uninstaller and runtime. It uses mod-specific data and run directories. The planner rejects
-`analog` alongside Raven. Startup also checks for an active standalone session, other mod IDs
-containing `analog` and forks with a matching receiver executable. A third-party mod with an
-unrelated name and different executables may be undetectable.
+uninstaller and runtime. It uses mod-specific data and run directories. Other analog mods can be
+installed alongside it. Startup only refuses while a standalone Raven session runs.
 
 ## Build the external mod
 

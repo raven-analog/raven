@@ -12,7 +12,7 @@ import zipfile
 from .standalone import REPO, build_version, image_names, prepare_mod, validate_viewer
 
 PROFILE = "g3_1600"
-WARNING = "Install only one analog mod at a time."
+WARNING = "One analog mod at a time is recommended; another one installed does no harm."
 
 
 def mod_version() -> str:
@@ -32,11 +32,11 @@ def manifest(source: str, version: str | None = None) -> dict:
         schema=3, sdk="^1.1.0", platforms={"zv902": "1.0.1600"},
         name="Raven Analog", version=mod_version(), maturity="alpha",
         summary="Analog mod, made by the same developers as C5VRX",
-        description=f"{WARNING} Deselect Analog FPV and stop standalone Raven first. "
+        description=f"{WARNING} Stop standalone Raven first. "
                     "Select Raven Analog in Select Aircraft to use the 5.8 GHz receiver. "
                     f"Raven {version} for Goggles 3 firmware 01.00.1600 only.",
         requires={"core.menu": "^1.1.0", "core.display": "^1.1.0"},
-        conflicts={"analog": "*"}, default=False,
+        default=False,
         links={"source": "https://github.com/raven-analog/tinkerglass-mod-raven",
                "issues": "https://github.com/raven-analog/raven/issues"},
     )

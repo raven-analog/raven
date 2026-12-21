@@ -21,9 +21,10 @@ assert.equal(meta.manifest.name, "Raven Analog");
 assert.equal(meta.manifest.default, false);
 assert.deepEqual(meta.manifest.platforms, { zv902: "1.0.1600" });
 assert.ok(select([raven, "aircraft_list", "sounds", "background"]).mods.some(m => m.manifest.id === raven));
-assert.throws(() => select([raven, "analog"]), /conflicts with analog/);
-assert.throws(() => select(["analog", raven]), /conflicts with analog/);
+for (const wanted of [[raven, "analog"], ["analog", raven]])
+  assert.ok(select(wanted).mods.some(m => m.manifest.id === raven));
 assert.throws(() => select([raven], "01.00.0900"), /not compatible/);
 assert.throws(() => select([raven], "01.00.1700"), /not compatible/);
 console.log("TinkerGlass accepted Raven on G3 1600 with Aircraft List, Sounds and Background.");
-console.log("Analog FPV in both selection orders and other firmware versions rejected.");
+console.log("TinkerGlass accepted Raven next to Analog FPV in both selection orders.");
+console.log("Other firmware versions rejected.");
