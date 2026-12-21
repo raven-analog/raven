@@ -323,16 +323,36 @@ def test_compare_dumps_sees_rounding_and_missing_rows():
     assert nr.compare_dumps(a, dump([(0, 0, px)]))["rows_only_one_side"] == 1
 
 
-def _bar_colour(exe, tmp_path, pal, burst_scale, acc=1, pq=0):
+def _through_rf(bb, mhz, offset_hz):
+    """FM at 4 x FS, through the channel filter of a 10 or 20 MHz receiver (flat to 90 % of its
+    half width) and down to FS as the hook does it: 10 MHz direct, 20 MHz as the mean of sample
+    pairs. A model of the RF path, not a recording."""
+    k = 4
+    n = len(bb) // 65536 * 65536                # a fast FFT length
+    spec = np.fft.rfft(bb[:n])
+    up = np.fft.irfft(np.concatenate((spec, np.zeros(n * k // 2 + 1 - len(spec)))), n * k) * k
+    hz = (up - 0.5) * nr.DEV_CODES / 127.0 * nr.FS / 2 + offset_hz
+    iq = np.fft.fft(np.exp(2j * np.pi * np.cumsum(hz) / (nr.FS * k)))
+    f = np.abs(np.fft.fftfreq(n * k, 1 / (nr.FS * k)))
+    edge = mhz * 0.45e6
+    iq = np.fft.ifft(iq * np.clip((edge * 1.08 - f) / (edge * 0.08), 0.0, 1.0))
+    iq = iq[::4] if mhz == 10 else (iq[::4] + iq[2::4]) / 2
+    d = np.angle(iq[1:] * np.conj(iq[:-1])) * 127.0 / np.pi
+    return np.clip(np.round(d), -127, 127).astype(np.int8)
+
+
+def _bar_colour(exe, tmp_path, pal, burst_scale, acc=1, pq=0, rf=None, narrow=0):
     """Colour strength of the 75 % bars as a share of their correct Cb/Cr, and the largest hue
-    error (degrees), with the burst and the chroma both at burst_scale x nominal."""
+    error (degrees), with the burst and the chroma both at burst_scale x nominal. rf: (MHz,
+    carrier offset in Hz) sends them through _through_rf first."""
     import math
     from raven_analog.fmrec import read_dump
     src = tmp_path / "bars.fm8"
-    src.write_bytes(nr.to_fm_s8(nr.composite(pal, 8, burst_ire=20.0, cscale=burst_scale)).tobytes())
+    bb = nr.composite(pal, 8, burst_ire=20.0, cscale=burst_scale)
+    src.write_bytes((_through_rf(bb, *rf) if rf else nr.to_fm_s8(bb)).tobytes())
     dump = tmp_path / "bars.dump"
     subprocess.run([str(exe), f"in={src}", "color=1", "std=" + ("pal" if pal else "ntsc"), f"acc={acc}",
-                    f"pq={pq}", f"dump={dump}"], check=True, capture_output=True)
+                    f"pq={pq}", f"narrow={narrow}", f"dump={dump}"], check=True, capture_output=True)
     d = read_dump(dump.read_bytes())
     px = np.array([d[sorted(d)[5]][r] for r in range(30, 60)])
     share, hue = [], []
@@ -371,6 +391,19 @@ def test_colour_pal_bars_have_their_hue_and_level(tmp_path):
         share, hue = _bar_colour(exe, tmp_path, True, scale)
         assert lo <= share <= hi, (scale, share)
         assert hue < 10.0, (scale, hue)
+
+
+def test_colour_at_10_mhz_stays_near_20_mhz(tmp_path):
+    """The 10 MHz channel filter cuts one FM sideband of the burst and ACC took that for a weak
+    burst: colour came out up to 1.4x of the level at 20 MHz. narrow=1 limits that correction."""
+    exe = nr.build_host(tmp_path)
+    for pal, before in ((False, 1.35), (True, 1.10)):
+        wide, _ = _bar_colour(exe, tmp_path, pal, 1.0, pq=1, rf=(20, -5e5))
+        old, _ = _bar_colour(exe, tmp_path, pal, 1.0, pq=1, rf=(10, -5e5))
+        new, _ = _bar_colour(exe, tmp_path, pal, 1.0, pq=1, rf=(10, -5e5), narrow=1)
+        assert old > before * wide, (pal, old, wide)
+        assert 0.8 * wide < new < 1.25 * wide, (pal, new, wide)
+        assert new < 0.95 * old, (pal, new, old)
 
 
 def test_colour_noise_stays_grey(tmp_path):

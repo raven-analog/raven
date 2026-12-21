@@ -124,8 +124,12 @@ static ssize_t mock_write(int fd, const void *buf, size_t n) { (void)fd; (void)b
 #define V0_T_VSYNC_END 8
 #define V0_T_V 9
 typedef struct v0_buf { uint8_t *y, *uv; unsigned stride; } v0_buf_t;
-struct v0_row_cache { int valid; };
-static void v0_row_cache_reset(struct v0_row_cache *c) { if (c) c->valid = 0; }
+struct v0_bilinear_rows { int valid; };
+struct v0_bilinear_map { unsigned width; };
+static struct v0_bilinear_map v0_bilinear_filter_g;
+static unsigned v0_width = 1920;
+static void v0_bilinear_map_init(struct v0_bilinear_map *m, unsigned w) { m->width = w; }
+static void v0_bilinear_rows_reset(struct v0_bilinear_rows *c) { if (c) c->valid = 0; }
 static int v0_vshift;
 static uint64_t g_now_us = 1000000u;
 static uint32_t g_scale_calls = 0;
@@ -173,11 +177,12 @@ static void v0_retire_beam_front(v0_buf_t *b) { (void)b; }
 
 #include "rk_canvas.h"
 
-static void v0_scale_nv12_span_cached(const uint8_t *sy, const uint8_t *suv, unsigned h, unsigned end,
+static void v0_scale_nv12_span_bilinear_cached(const uint8_t *sy, const uint8_t *suv, unsigned h,
+                                      unsigned first, unsigned end,
                                       unsigned fy, unsigned ry, unsigned fuv, unsigned ruv,
                                       uint8_t *dy, uint8_t *duv, unsigned stride,
-                                      struct v0_row_cache *cache, uint32_t field) {
-    (void)sy;(void)suv;(void)h;(void)end;(void)fy;(void)ry;(void)fuv;(void)ruv;
+                                      struct v0_bilinear_rows *cache, uint32_t field) {
+    (void)first;(void)sy;(void)suv;(void)h;(void)end;(void)fy;(void)ry;(void)fuv;(void)ruv;
     (void)dy;(void)duv;(void)stride;(void)cache;(void)field;
     g_scale_calls++;
 }
@@ -462,9 +467,42 @@ int main(void) {
             push_stripe(&hring, f, r, r + 8, 240, 1, 1);
             v0_beam_update(&hbeam, &hring, 240);
         }
-        assert(hbeam.seed == (f == 5));
+        /* The staged field itself is shown, once; the last one becomes the front. */
+        assert(!hbeam.seed && g_stage_pushes == f - 2 && hring.shown == f - 1);
+        assert(v0_beam_field_shown(&hbeam, &hring, 1) && !v0_beam_field_shown(&hbeam, &hring, 2));
+        assert(!!hbeam.front == (f == 5));
+        assert(hbeam.handover == (f == 5 ? V0_BEAM_ARMING : V0_BEAM_WHOLE));
     }
     assert(hbeam.pacer.window_count == 8 && !hring.panel_syncs);
+    /* The slot went back to the decoder: its next field is not the shown one. */
+    hring.slot_gen[0]++;
+    assert(!v0_beam_field_shown(&hbeam, &hring, 1));
+    hring.slot_gen[0]--;
+    /* In phase no VSync falls between that push and the next field's first stripe. Racing still
+     * starts on that very field, ahead of the VSync that latches the front. */
+    g_mock_front_active = 0;
+    race_edge += T;
+    g_msg_r = g_msg_w = 0;
+    push_clock_msg(race_edge, T);
+    for (unsigned r = 0; r < 240; r += 8) {
+        g_now_us = race_edge + T - 1800u + r * 63556u / 1000u;
+        push_stripe(&hring, 6, r, r + 8, 240, 1, 1);
+        v0_beam_update(&hbeam, &hring, 240);
+        assert(hbeam.handover == V0_BEAM_RACING);
+    }
+    assert(g_stage_pushes == 3 && hring.shown == 5);
+    /* A push too close to that VSync to be latched by it still waits. */
+    hbeam.handover = V0_BEAM_ARMING;
+    race_edge += T;
+    hbeam.arming_started_us = hbeam.arming_push_us = race_edge + T - 500u;
+    g_msg_r = g_msg_w = 0;
+    push_clock_msg(race_edge, T);
+    g_now_us = race_edge + T - 1800u;
+    push_stripe(&hring, 7, 0, 8, 240, 1, 1);
+    v0_beam_update(&hbeam, &hring, 240);
+    assert(hbeam.handover == V0_BEAM_ARMING);
+    v0_beam_release_front(&hbeam);
+    g_mock_front_active = 1;
     hbeam.fixed_height = 0;
     /* Stalled Arming (>250ms from arming_started_us, even with fresh stage pushes advancing
      * arming_push_us) must still trigger the watchdog and release back to Whole-field cleanly. */
