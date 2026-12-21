@@ -23,6 +23,16 @@
 #else
 #define RK_NEON 0
 #endif
+/* The NDK's clang keeps short fixed loops rolled where newer ones unroll them. */
+#ifdef __clang__
+#define RK_UNROLL_ALL _Pragma("clang loop unroll(full)")
+#define RK_UNROLL2 _Pragma("clang loop unroll_count(2)")
+#define RK_UNROLL4 _Pragma("clang loop unroll_count(4)")
+#else
+#define RK_UNROLL_ALL
+#define RK_UNROLL2
+#define RK_UNROLL4
+#endif
 #include "rk_decode_math.h"
 
 /* RAVEN STREAM: the continuous FM_S8 stream (rk_cvbs_feed). */
@@ -1187,6 +1197,7 @@ static void rk_fx_yuv_nv12(const int16_t *ycol, const int32_t *ucol, const int32
     const uint8x8_t m128 = vdup_n_u8(128);
     for (; x + 16 <= CVBS_OUT_W; x += 16) {
         uint8x8_t yl[2], cbl[2], crl[2];
+        RK_UNROLL_ALL
         for (int g = 0; g < 2; g++) {
             const int xg = x + g * 8;
             int16x8_t yy = vld1q_s16(ycol + xg);
@@ -1271,6 +1282,7 @@ static inline __attribute__((always_inline)) void rk_fx_rot_yuv_nv12(const int16
     const struct rk_fx_lev lv = rk_fx_lev_of(m);
     for (; x + 16 <= CVBS_OUT_W; x += 16) {
         uint8x8_t yl[2], cbl[2], crl[2];
+        RK_UNROLL_ALL
         for (int g = 0; g < 2; g++) {
             const int xg = x + g * 8;
             const struct rk_uv8 c = rk_fx_rot8(cp + xg, cq + xg, (int16_t)bc2, (int16_t)bs2, vneg);
@@ -1615,6 +1627,7 @@ static inline __attribute__((always_inline)) void rk_pq_chroma_rows(const int16_
             (V) = vrsraq_n_s32((V), vmulq_n_s32(dv, keep), 14); \
         } \
     } while (0)
+    RK_UNROLL2
     for (; x + 8 <= CVBS_OUT_W; x += 8) {
         struct rk_uv8 o = rk_fx_rot8(cp + x, cq + x, (int16_t)bc2, (int16_t)bs2, vneg);
         if (mix) {
@@ -1748,6 +1761,7 @@ static inline __attribute__((always_inline)) void rk_pq_luma_detail_v(int16_t *y
     const int lim = short_x < CVBS_OUT_W ? short_x : CVBS_OUT_W;
     int x = 0;
 #if RK_NEON
+    RK_UNROLL2
     for (; x + 8 <= lim; x += 8) {
         const int16x8_t c = vld1q_s16(cc + x), s = vld1q_s16(cs + x);
         const int16x8_t nu = vcombine_s16(vrshrn_n_s32(vmlal_n_s16(vmull_n_s16(vget_low_s16(c), bn), vget_low_s16(s), sn), 14),
@@ -1900,6 +1914,7 @@ static void rk_fx_unblank(const int16_t *ya, int32_t blank, int16_t *ycol)
     int x = 0;
 #if RK_NEON
     const int16x8_t vb = vdupq_n_s16((int16_t)blank);
+    RK_UNROLL4
     for (; x + 8 <= CVBS_OUT_W; x += 8) vst1q_s16(ycol + x, vqsubq_s16(vld1q_s16(ya + x), vb));
 #endif
     for (; x < CVBS_OUT_W; x++) {

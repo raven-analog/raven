@@ -78,6 +78,8 @@
           "receiver/s2"
         ],
         "cflags": [
+          "-mcpu=cortex-a53",
+          "-fno-math-errno",
           "-ffreestanding",
           "-fno-builtin",
           "-fno-stack-protector",
