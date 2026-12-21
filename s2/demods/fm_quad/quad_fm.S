@@ -14,6 +14,7 @@
 // lanes[4]. The kernel starts the two first MACs of a sample from it (bias << 6, r12 for Re and
 // r2 for Im): (sum + b * 64) >> 6 = (sum >> 6) + b exactly, and |sum >> 6| <= 2^14 with |b| < 2^7,
 // so it is the same as adding it after with QADD16 (which never saturates there), one instruction less.
+// Exact for any |b| <= 16383; quad8_lanes makes at most |b| <= 128.
 .macro sample8 cur, avg=0
     .if \avg
     // 20 MHz: the byte-wise mean of the two 8-byte records of a 16-byte step (as quad8_copy)

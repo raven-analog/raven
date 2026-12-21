@@ -57,7 +57,10 @@ int main(void){
       if(trial%10==0) for(int k=0;k<N*(avg?2:1);k++) rec[k*2]=0u;
     }
     quad8_lanes(w,lanes);
-    if(trial%4==3 || (trial>=120 && trial%4==2)) lanes[4]=(uint32_t)(uint16_t)rnd(32767)|((uint32_t)(uint16_t)rnd(32767)<<16);
+    /* A random bias correction. quad8_lanes makes at most +-128 per half; the kernel folds it into
+     * the MACs (bias << 6), exact while |sum >> 6| + |b| stays in 16 bits; these weights are not
+     * normalised (sum |w| up to 16384), so a margin: 16x the real range. */
+    if(trial%4==3 || (trial>=120 && trial%4==2)) lanes[4]=(uint32_t)(uint16_t)rnd(2048)|((uint32_t)(uint16_t)rnd(2048)<<16);
     /* Include every short 20 MHz remainder, checking the first
      * untouched output word as well as the final previous sample. */
     if (avg && trial < 33) {
