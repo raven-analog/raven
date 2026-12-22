@@ -250,8 +250,10 @@ def test_reference_build_is_really_scalar_and_neon_build_is_not(tmp_path):
     neon_obj, ref_obj = _a53_object(tmp_path, "neon", []), _a53_object(tmp_path, "ref", nr.REF)
     simd = {f["name"]: f["simd"] for f in nr.audit(neon_obj)}
     # the FM_S8 -> Q12 conversion with its declick (rk_fx_q12, inlined into the sync stage in
-    # rk_cvbs_feed) and the pixel stage (rk_line_decode_fx, inlined into rk_line_finish)
-    assert simd["rk_cvbs_feed"] > 0 and simd["rk_line_finish"] > 0
+    # rk_cvbs_feed) and the pixel stages: a line's front, and its back (rk_line_back over
+    # rk_line_finish, which the compiler may inline into it)
+    assert simd["rk_cvbs_feed"] > 0 and simd["rk_line_front"] > 0
+    assert simd.get("rk_line_finish", 0) + simd.get("rk_line_back", 0) > 0
     # the fused click check: 16-wide |code|, compare, any-click test
     assert {"abs", "cmhs", "umaxv"} <= nr.mnemonics(neon_obj, "rk_cvbs_feed")
     assert not {"abs", "cmhs", "umaxv"} & nr.mnemonics(ref_obj, "rk_cvbs_feed")
