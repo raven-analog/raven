@@ -54,6 +54,10 @@
 #define RK_BEAM_LONG_WINDOWS       600u
 #define RK_BEAM_FALLBACK_RETRY_US  5000000u
 
+/* PhaseLock: a fade that hides the start of a field does not change the camera's clock. Keep its
+ * measured rate this many fields (~0.5 s) before asking for new evidence. */
+#define RK_BEAM_HOLD_FIELDS        30u
+
 /* Skew & camera rate estimator limits */
 #define RK_BEAM_MAX_SKEW_PPM_X100  20000   /* +/- 200.00 ppm crystal bound */
 #define RK_BEAM_MAX_WARM_PPM_X100  2500u   /* <= 25.00 ppm thermal warm-up */
@@ -69,6 +73,18 @@ struct rk_beam_stripe {
     uint64_t ready_us;
 };
 
+/* Why a raced front was given up: each costs whole fields (one refresh later) until the next. */
+enum {
+    RK_BEAM_LOST_PHASE = 0,   /* the stripes no longer lead the scan by a safe margin */
+    RK_BEAM_LOST_SIGNAL,      /* no camera rate, no picture, or another standard */
+    RK_BEAM_LOST_CLOCK,       /* no recent VSync edge */
+    RK_BEAM_LOST_COVERED,     /* a later buffer went on screen over the front */
+    RK_BEAM_LOST_STALL,       /* never confirmed on screen, or no stripes for 2 s */
+    RK_BEAM_LOST_N
+};
+#define RK_BEAM_AGE_BINS    128u
+#define RK_BEAM_AGE_BIN_US  250u   /* 0..32 ms */
+
 /* One decoder producer and one VIDEO0 consumer. A full ring drops incoming
  * work. Descriptors remain immutable until the consumer advances read. */
 struct rk_beam_ring {
@@ -82,7 +98,32 @@ struct rk_beam_ring {
     int32_t  skew_ppm_x100;
     uint32_t first_ready_us; /* low MONOTONIC bits, occupies former AArch64 padding */
     struct rk_beam_stripe stripe[RK_BEAM_SLOTS];
+    uint32_t lost[RK_BEAM_LOST_N];         /* viewer: fronts given up, by reason */
+    uint32_t age_hist[RK_BEAM_AGE_BINS];   /* viewer: decoded row -> its predicted scanout; the status takes them */
 };
+
+/* n stripes that the panel shows age_us after they were decoded. Predicted, not optical. */
+static inline void rk_beam_age_add(struct rk_beam_ring *ring, uint64_t shown_us, uint64_t ready_us, uint32_t n)
+{
+    if (!ring || !ready_us || shown_us < ready_us) return;
+    uint64_t bin = (shown_us - ready_us) / RK_BEAM_AGE_BIN_US;
+    __atomic_fetch_add(&ring->age_hist[bin < RK_BEAM_AGE_BINS ? bin : RK_BEAM_AGE_BINS - 1u], n, __ATOMIC_RELAXED);
+}
+
+static inline uint32_t rk_beam_lost_total(const struct rk_beam_ring *ring)
+{
+    uint32_t n = 0u;
+    for (unsigned i = 0; i < RK_BEAM_LOST_N; i++) n += __atomic_load_n(&ring->lost[i], __ATOMIC_RELAXED);
+    return n;
+}
+
+/* At row 0 of each field: 1 when the rate evidence is too old to keep. */
+static inline int rk_beam_rate_expired(uint32_t *unlocked_fields, int locked)
+{
+    if (locked) *unlocked_fields = 0u;
+    else if (*unlocked_fields <= RK_BEAM_HOLD_FIELDS) ++*unlocked_fields;
+    return *unlocked_fields > RK_BEAM_HOLD_FIELDS;
+}
 
 static inline double rk_beam_absd(double x)
 {
@@ -502,6 +543,7 @@ struct rk_beam_pacer {
     uint8_t  init_window;         /* 0 = RK_BEAM_WINDOW_FIELDS; >0 = FastLock startup window */
     /* Optional media0_pll fractional clock-tracking state */
     int      acquisition_dir; /* signed pull, zero near the target */
+    int      race_far;        /* PhaseLock: large leads are raced too (rk_safe_max_lead) */
     int      pll_locked;
     double   pll_fit_ppm;         /* base static rate residual for current (h, v) vs camera */
     double   pll_trim_ppm;        /* target clock speed offset (+ = faster panel) */
@@ -603,7 +645,8 @@ static inline int32_t rk_beam_pacer_observe_row(struct rk_beam_pacer *p,
     /* Map onto signed lead around scanout relative to `aim` (tinkerglass pace_off):
      * > 0.6*T beyond `aim` means we just missed scanout (< 0), without wrapping +11 ms early. */
     int32_t x = (int32_t)w - aim;
-    int32_t lead = (x > (T * 6) / 10) ? ((int32_t)w - T) : (int32_t)w;
+    int missed = p->race_far ? (int32_t)w > T - (int32_t)RK_BEAM_AFTER_US - 500 : x > (T * 6) / 10;
+    int32_t lead = missed ? ((int32_t)w - T) : (int32_t)w;
     if (!p->cur_has_obs || lead < p->cur_min_lead) {
         p->cur_min_lead = lead;
         p->cur_has_obs = 1;
@@ -620,6 +663,19 @@ static inline void rk_beam_pacer_note_late_field(struct rk_beam_pacer *p, int32_
         p->cur_min_lead = late_lead_us;
         p->cur_has_obs = 1;
     }
+}
+
+/* PhaseLock only: the largest lead that is raced. Any lead works between the previous scan of a
+ * row and the next, and a large one still beats a whole field by up to a refresh; the pull then
+ * shortens it while racing. A stripe must start RK_BEAM_AFTER_US after that scan passed its rows
+ * (~0.6 ms), and one USB block spreads the leads of a field over ~1.1 ms. When the camera's clock
+ * takes most of the trim, getting down from there would take minutes: then under half a period, so
+ * that the short way is down. A front already racing gets some hysteresis. */
+static inline int32_t rk_safe_max_lead(const struct rk_beam_pacer *p, int32_t period)
+{
+    int32_t most = RK_BEAM_PLL_MOST_PPM - p->pll_fit_ppm >= 40.0
+        ? period - (int32_t)RK_BEAM_AFTER_US - 2000 : period / 2 + p->aim_lead_us - 600;
+    return p->phase_aligned ? most + 350 : most;
 }
 
 /* PhaseLock only: unwrap the last twelve field minima around the newest
@@ -648,7 +704,9 @@ static inline int rk_safe_window(struct rk_beam_pacer *p, int32_t period)
     p->window_count = 8;
     p->last_third_lead = sorted[2];
     p->last_mid_lead = sorted[6];
-    if (p->window_lates) {
+    /* One or two late fields in twelve are hiccups: they cost their own rows, not a larger margin
+     * for every field after them. The third-lowest lead says when it is more than that. */
+    if (p->window_lates && p->phase_aligned && sorted[2] < (int32_t)RK_BEAM_ACTIVE_LEAD_US) {
         rk_beam_pacer_set_aim(p, p->aim_lead_us + RK_BEAM_ADAPT_UP_STEP);
         p->clean_windows = 0;
     } else if (++p->clean_windows >= 45u) {
@@ -658,8 +716,10 @@ static inline int rk_safe_window(struct rk_beam_pacer *p, int32_t period)
     }
     p->window_lates = 0;
     int32_t lo = p->phase_aligned ? RK_BEAM_ACTIVE_LEAD_US : RK_BEAM_INIT_OK_MIN_US;
-    int32_t hi = p->phase_aligned ? RK_BEAM_PLL_RESYNC_MAX_US : RK_BEAM_INIT_OK_MAX_US;
-    p->phase_aligned = sorted[2] >= lo && sorted[2] <= hi;
+    int32_t hi = rk_safe_max_lead(p, period);
+    /* A cluster of late fields is no lost phase while the middle of the window is in place. */
+    p->phase_aligned = (sorted[2] >= lo && sorted[2] <= hi) ||
+                       (p->phase_aligned && sorted[6] >= lo && sorted[6] <= hi);
     return 1;
 }
 
@@ -668,11 +728,12 @@ static inline int rk_safe_window(struct rk_beam_pacer *p, int32_t period)
 static inline double rk_safe_predict(struct rk_beam_pacer *p, int32_t period, double actual)
 {
     double e = (double)p->last_third_lead - p->aim_lead_us;
-    if (e > period * 0.5) e -= period;
+    /* While racing the way down from a large lead stays clear of the scan; the way up does not. */
+    if (!p->phase_aligned && e > period * 0.5) e -= period;
     if (e < -period * 0.5) e += period;
     /* At half a period both directions are equivalent. Keep an existing
      * pull through modest timestamp jitter instead of reversing every update. */
-    if (rk_beam_absd(e) > period * 0.5 - 200.0) {
+    if (!p->phase_aligned && rk_beam_absd(e) > period * 0.5 - 200.0) {
         if (p->pll_trim_ppm > 0 && e < 0) e += period;
         else if (p->pll_trim_ppm < 0 && e > 0) e -= period;
     }
@@ -686,7 +747,7 @@ static inline double rk_safe_predict(struct rk_beam_pacer *p, int32_t period, do
     if (p->phase_aligned || forward <= 900 || reverse <= 900) {
         p->acquisition_dir = 0;
     } else {
-        double ahead = forward - (RK_BEAM_INIT_OK_MAX_US - p->aim_lead_us);
+        double ahead = forward - (rk_safe_max_lead(p, period) - p->aim_lead_us);
         double back = reverse - (p->aim_lead_us - RK_BEAM_INIT_OK_MIN_US);
         /* Cross products also cover zero headroom. Allow a second
          * for slew and estimation uncertainty before changing route. */

@@ -922,6 +922,7 @@ static u32 g_beam_source_frame;
 static int g_beam_growing;
 static struct rk_beam_skew g_beam_skew;
 static struct rk_beam_rate g_beam_rate;
+static u32 g_beam_unlocked_fields;
 
 static void beam_break_field(void)
 {
@@ -954,9 +955,10 @@ static void beam_offer_row(const struct rk_cvbs_line *l, unsigned slot_idx,
 {
     int locked = l->hsync_locked && ldi(&g_stream_synced);
     int enabled = ld_acq(&g_shared_canvas->beam.enabled) != 0u;
-    /* Invalidate stale rate evidence on loss or a change of standard.
+    /* Invalidate stale rate evidence on a lasting loss or a change of standard. Ten missed lines at
+     * the start of a field are a fade: dropping the rate there cost PhaseLock its front for ~0.5 s.
      * The camera estimator runs independently of the display stripe ring. */
-    if (g_beam_enabled && row == 0u && (!locked ||
+    if (g_beam_enabled && row == 0u && (rk_beam_rate_expired(&g_beam_unlocked_fields, locked) ||
         (g_beam_rate.have_origins && g_beam_rate.is_pal != (height == 288u)))) {
         rk_beam_rate_reset(&g_beam_rate);
         __atomic_store_n(&g_shared_canvas->beam.first_ready_us, 0u, __ATOMIC_RELEASE);
@@ -2218,6 +2220,7 @@ static void reset_video(void)
 {
     beam_break_field();
     rk_beam_rate_reset(&g_beam_rate);
+    g_beam_unlocked_fields = 0u;
     if (g_beam_enabled && g_shared_canvas) {
         __atomic_store_n(&g_shared_canvas->beam.field_ns, 0u, __ATOMIC_RELAXED);
         __atomic_add_fetch(&g_shared_canvas->beam.reset, 1u, __ATOMIC_RELEASE);
@@ -2894,7 +2897,7 @@ static void render_canvas(int preview_only)
 static void write_bench_status(void)
 {
     /* A sparse CSV row has at most seven 32-bit numbers. Keep the buffer off the stack. */
-    static char buf[3072u + RK_BENCH_LATENCY_BINS * 22u + RK_BENCH_AGC_CODES * 4u * 80u];
+    static char buf[3328u + RK_BENCH_LATENCY_BINS * 22u + RK_BENCH_AGC_CODES * 4u * 80u];
     char *p = buf;
     p = p_str(p, "schema=1\nstarted_ms="); p = p_u64(p, S.t_start);
     p = p_str(p, "\nmonotonic_ms="); p = p_u64(p, now_ms());
@@ -2911,6 +2914,11 @@ static void write_bench_status(void)
         p = p_str(p, "\nbeam_fields="); p = p_u64(p, ld_acq(&g_shared_canvas->beam.shown));
         p = p_str(p, "\nbeam_misses="); p = p_u64(p, ld_acq(&g_shared_canvas->beam.misses));
         p = p_str(p, "\nbeam_late_stripes="); p = p_u64(p, ld_acq(&g_shared_canvas->beam.late_stripes));
+        p = p_str(p, "\nbeam_lost_phase="); p = p_u64(p, ld_acq(&g_shared_canvas->beam.lost[RK_BEAM_LOST_PHASE]));
+        p = p_str(p, "\nbeam_lost_signal="); p = p_u64(p, ld_acq(&g_shared_canvas->beam.lost[RK_BEAM_LOST_SIGNAL]));
+        p = p_str(p, "\nbeam_lost_clock="); p = p_u64(p, ld_acq(&g_shared_canvas->beam.lost[RK_BEAM_LOST_CLOCK]));
+        p = p_str(p, "\nbeam_lost_covered="); p = p_u64(p, ld_acq(&g_shared_canvas->beam.lost[RK_BEAM_LOST_COVERED]));
+        p = p_str(p, "\nbeam_lost_stall="); p = p_u64(p, ld_acq(&g_shared_canvas->beam.lost[RK_BEAM_LOST_STALL]));
         p = p_str(p, "\nbeam_panel_syncs="); p = p_u64(p, ld_acq(&g_shared_canvas->beam.panel_syncs));
         p = p_str(p, "\nbeam_panel_hz_milli="); p = p_u64(p, ld_acq(&g_shared_canvas->beam.panel_hz_milli));
         p = p_str(p, "\nbeam_lead_us=");
@@ -3072,7 +3080,7 @@ static void write_status(void)
     static u32 last_blocks, last_fields, last_drops, last_resync, last_rx_away, last_gap_overrun;
     static u32 last_gap_away, last_gap_other, last_shed, last_req_err, last_skipped;
     /* Each scan entry can use five frequency digits, a signed 16-bit level and separators. */
-    char buf[4352 + MAX_SCAN * sizeof("65535:-32768,")], *p = buf;
+    char buf[4608 + MAX_SCAN * sizeof("65535:-32768,")], *p = buf;
     p = p_str(p, "mode="); p = p_str(p, S.mode == MODE_ANALOG ? "analog" : (S.mode == MODE_SCANNING ? "scanning" : "digital"));
     p = p_str(p, "\ndemod=");
     p = p_str(p, ldi(&g_quad_failed) ? "unavailable" : "quadversity");
@@ -3211,6 +3219,21 @@ static void write_status(void)
             p = p_str(p, "\nbeam_misses="); p = p_u64(p, __atomic_load_n(&g_shared_canvas->beam.misses, __ATOMIC_RELAXED));
             p = p_str(p, "\nbeam_late="); p = p_u64(p, __atomic_load_n(&g_shared_canvas->beam.late_stripes, __ATOMIC_RELAXED));
             p = p_str(p, "\nbeam_syncs="); p = p_u64(p, __atomic_load_n(&g_shared_canvas->beam.panel_syncs, __ATOMIC_RELAXED));
+            /* PhaseLock: fronts given up since the start, by reason (each is ~3 whole fields, a
+             * refresh later), and this second's age of the rows at their predicted scanout */
+            {
+                u32 ah[RK_BEAM_AGE_BINS];
+                const u32 *lost = g_shared_canvas->beam.lost;
+                p = p_str(p, "\nbeam_lost_phase="); p = p_u64(p, __atomic_load_n(&lost[RK_BEAM_LOST_PHASE], __ATOMIC_RELAXED));
+                p = p_str(p, "\nbeam_lost_signal="); p = p_u64(p, __atomic_load_n(&lost[RK_BEAM_LOST_SIGNAL], __ATOMIC_RELAXED));
+                p = p_str(p, "\nbeam_lost_clock="); p = p_u64(p, __atomic_load_n(&lost[RK_BEAM_LOST_CLOCK], __ATOMIC_RELAXED));
+                p = p_str(p, "\nbeam_lost_covered="); p = p_u64(p, __atomic_load_n(&lost[RK_BEAM_LOST_COVERED], __ATOMIC_RELAXED));
+                p = p_str(p, "\nbeam_lost_stall="); p = p_u64(p, __atomic_load_n(&lost[RK_BEAM_LOST_STALL], __ATOMIC_RELAXED));
+                for (unsigned i = 0; i < RK_BEAM_AGE_BINS; i++)
+                    ah[i] = __atomic_exchange_n(&g_shared_canvas->beam.age_hist[i], 0u, __ATOMIC_RELAXED);
+                p = p_str(p, "\nst_beam_age_p50_us="); p = p_u64(p, rk_stage_hist_pct_us(ah, RK_BEAM_AGE_BINS, RK_BEAM_AGE_BIN_US, 50u));
+                p = p_str(p, "\nst_beam_age_p99_us="); p = p_u64(p, rk_stage_hist_pct_us(ah, RK_BEAM_AGE_BINS, RK_BEAM_AGE_BIN_US, 99u));
+            }
             p = p_str(p, "\nbeam_lead_us="); p = p_s64(p, (s64)__atomic_load_n(&g_shared_canvas->beam.lead_us, __ATOMIC_RELAXED));
         }
     }

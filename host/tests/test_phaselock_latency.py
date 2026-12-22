@@ -1,0 +1,83 @@
+"""PhaseLock keeps the picture's age steady: the real worker in a model of camera, USB and panel.
+
+Milliseconds from the camera to the panel's scan of the same row. v0.1.10 failed each of these: a
+late stripe, a short fade or an early VSync wakeup cost whole fields, a refresh later than the race.
+"""
+from __future__ import annotations
+
+import json
+import subprocess
+import sys
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+import pytest
+
+from test_beam_controller import MOD, ROOT, S2_DIR, _write_stubs
+
+SEEDS = range(1, 7)
+FIELD_MS = {240: 16.7, 288: 20.0}
+
+
+@pytest.fixture(scope="module")
+def sim(tmp_path_factory):
+    tmp = tmp_path_factory.mktemp("latency")
+    _write_stubs(tmp / "stubs")
+    exe = tmp / ("sim.exe" if sys.platform == "win32" else "sim")
+    cmd = [sys.executable, "-m", "ziglang", "cc", "-O2", "-Wall", "-Wextra", "-Wno-unused-function",
+           f"-I{tmp / 'stubs'}", f"-I{MOD}", f"-I{S2_DIR}",
+           str(ROOT / "host" / "tests" / "beam_latency_sim.c"), "-o", str(exe)]
+    if sys.platform != "win32":
+        cmd += ["-D_GNU_SOURCE", "-lpthread", "-lm"]
+    built = subprocess.run(cmd, capture_output=True, text=True)
+    assert built.returncode == 0, built.stderr
+
+    def one(args):
+        run = subprocess.run([str(exe), *(f"{k}={v}" for k, v in args.items())], capture_output=True, text=True)
+        assert run.returncode == 0, f"{args}: {run.returncode} {run.stderr}"
+        return json.loads(run.stdout)
+
+    def runs(**args):
+        with ThreadPoolExecutor(4) as pool:
+            return list(pool.map(one, [{**args, "seed": s} for s in SEEDS]))
+    return runs
+
+
+@pytest.mark.parametrize("height", [240, 288])
+def test_steady_with_a_noisy_vsync(sim, height):
+    for r in sim(height=height, phase=5000, warm=20, secs=120, worker_jitter=60, vsync_jitter=120, vsync_stalls=0.02):
+        assert not r["lost"] and not r["jumps"] and not r["whole"], r
+        assert r["max"] < 4.5 and r["sd"] < 0.1, r
+
+
+@pytest.mark.parametrize("height", [240, 288])
+def test_short_fades_keep_the_race(sim, height):
+    for r in sim(height=height, phase=5000, warm=20, secs=120, fades=0.5):
+        assert not r["lost"] and not r["jumps"] and r["max"] < 4.5, r
+
+
+@pytest.mark.parametrize("height", [240, 288])
+def test_a_late_stripe_costs_its_own_rows(sim, height):
+    for r in sim(height=height, phase=5000, warm=20, secs=120, stalls=0.001):
+        assert r["late"] > 0, r
+        assert not r["lost"] and not r["whole"] and not r["jumps"], r
+        assert r["p50"] < 4.5 and r["p99"] < 6.0, r
+
+
+@pytest.mark.parametrize("height", [240, 288])
+def test_a_large_lead_is_raced_down(sim, height):
+    """Whole fields until the phase fits took up to a minute."""
+    for lead in (9000, 13000, 15000):
+        for r in sim(height=height, phase=lead, secs=60):
+            assert r["whole"] < 0.02 and not r["lost"] and r["jumps"] <= 1, (lead, r)
+            assert r["p99"] < FIELD_MS[height] - 1.0, (lead, r)
+
+
+@pytest.mark.parametrize("height", [240, 288])
+def test_a_field_pushed_over_the_front_does_not_freeze(sim, height):
+    covered = 0
+    for phase in (0, 5000, 10000):
+        for r in sim(height=height, phase=phase, secs=60, viewer_early=0.3):
+            covered += r["covered"]
+            assert r["max"] < 3 * FIELD_MS[height], r
+    assert covered, "the case was not exercised"

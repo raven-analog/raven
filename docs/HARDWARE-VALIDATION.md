@@ -357,6 +357,8 @@ Compare optical p50/p95/p99 against v0.1.03 at the same screen position.
 Start with stable PAL/NTSC inputs and check `beam_fields`, `beam_late_stripes`,
 `beam_misses`, `beam_panel_syncs`, `beam_panel_hz_milli`, `beam_lead_us`,
 `beam_skew_ppm_x100`, `beam_field_ns` and `beam_overflow` with telemetry enabled.
+With PhaseLock also check `beam_lost_*` (why the race stopped) and, in the status,
+`st_beam_age_p50_us` and `st_beam_age_p99_us`: a steady picture has p99 close to p50.
 A zero `beam_fields` count means the experiment did not complete a raced field.
 Measure optical delay at the top, middle and bottom of the picture. Verify
 cache visibility, field integrity, repeated retune, loss and reacquisition,

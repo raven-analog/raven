@@ -157,6 +157,8 @@ static int v0_beam_front_active(const v0_buf_t *front, uint64_t push_us,
     (void)front; (void)push_ret;
     return g_mock_front_active && edge_us > push_us;
 }
+static int g_mock_front_covered = 0;
+static int v0_beam_front_covered(const v0_buf_t *front) { (void)front; return g_mock_front_covered; }
 static struct { void *disp; int timing_ready, timing_modified; void *bench; } V0;
 static struct {
     int (*wait_sync)(void *); int (*output_ctrl)(void *, uint8_t);
@@ -198,7 +200,7 @@ static void push_stripe(struct rk_beam_ring *ring, uint32_t field, uint16_t row,
                         uint16_t height, uint16_t slot, uint32_t sgen) {
     struct rk_beam_stripe *s = rk_beam_reserve(ring);
     assert(s != NULL);
-    *s = (struct rk_beam_stripe){ .field = field, .slot_gen = sgen, .row = row, .end = end, .height = height, .slot = slot };
+    *s = (struct rk_beam_stripe){ .field = field, .slot_gen = sgen, .row = row, .end = end, .height = height, .slot = slot, .ready_us = g_now_us };
     rk_beam_submit(ring);
 }
 
@@ -236,6 +238,20 @@ static void simulate_safe(int period) {
 
 int main(void) {
     assert(__builtin_offsetof(struct rk_beam_ring, stripe) == 88);
+    /* A VSync wakeup earlier than the tracked edge never leaves an edge in the future. */
+    struct v0_beam_vsync vs = {0};
+    for (uint64_t i = 1; i < 400; ++i) {
+        uint64_t seen = i * 16683u + 1000u + (i % 7 == 0 ? 20u : 150u + i % 5 * 90u);
+        v0_beam_vsync_seen(&vs, 16683u, seen);
+        assert(vs.est_edge <= seen);
+        if (i > 8) assert(vs.stable >= 4u && seen - vs.est_edge < 700u);
+    }
+    /* A fade at the start of a field keeps the camera's rate, a lasting loss does not. */
+    uint32_t unlocked = 0;
+    assert(!rk_beam_rate_expired(&unlocked, 1));
+    for (unsigned i = 0; i < RK_BEAM_HOLD_FIELDS; ++i) assert(!rk_beam_rate_expired(&unlocked, 0));
+    assert(rk_beam_rate_expired(&unlocked, 0) && rk_beam_rate_expired(&unlocked, 0));
+    assert(!rk_beam_rate_expired(&unlocked, 1) && !unlocked);
     V0.timing_ready = 1;
     V0H.timing_set = set_timing;
     V0H.timing_get = get_timing;
@@ -296,11 +312,44 @@ int main(void) {
     struct rk_beam_pacer route;
     rk_beam_pacer_init(&route);
     route.pll_fit_ppm = 40;
-    route.last_third_lead = 8600;
+    route.last_third_lead = 8600;   /* can be raced at once: down */
+    assert(rk_safe_predict(&route, 16683, 0) == 100.0);
+    route.acquisition_dir = 0;
+    route.last_third_lead = 14000;  /* too close to the scan before: the short way up */
     assert(rk_safe_predict(&route, 16683, 0) == -100.0);
     route.phase_aligned = 1;
     route.last_third_lead = 1600;
     assert(rk_safe_predict(&route, 16683, 40) == 40.0);
+    /* Racing at a large lead: always down, never up through the scan. */
+    route.last_third_lead = 13000;
+    route.pll_trim_ppm = 0;
+    assert(rk_safe_predict(&route, 16683, 40) == RK_BEAM_PLL_MOST_PPM);
+    route.phase_aligned = 0;
+    route.pll_fit_ppm = 0;
+    assert(rk_safe_max_lead(&route, 16683) == 13383 && rk_safe_max_lead(&route, 20000) == 16700);
+    route.pll_fit_ppm = 80;   /* hardly any pull left to come down with */
+    assert(rk_safe_max_lead(&route, 16683) == 16683 / 2 + 1000);
+
+    /* One late field in twelve does not raise the margin; three do. */
+    struct rk_beam_pacer hic;
+    rk_beam_pacer_init(&hic);
+    hic.phase_aligned = 1;
+    for (unsigned i = 0; i < 48; ++i) {
+        rk_beam_pacer_begin_field(&hic);
+        hic.cur_has_obs = 1;
+        hic.cur_min_lead = 1600;
+        if (i % 12 == 5) rk_beam_pacer_note_late_field(&hic, 100);
+        rk_safe_window(&hic, 16683);
+        assert(hic.phase_aligned && hic.aim_lead_us == RK_BEAM_AIM_LEAD_US);
+    }
+    for (unsigned i = 0; i < 4; ++i) {
+        rk_beam_pacer_begin_field(&hic);
+        hic.cur_has_obs = 1;
+        hic.cur_min_lead = 1600;
+        if (i < 3) rk_beam_pacer_note_late_field(&hic, 100);
+        rk_safe_window(&hic, 16683);
+    }
+    assert(hic.phase_aligned && hic.aim_lead_us == RK_BEAM_AIM_LEAD_US + RK_BEAM_ADAPT_UP_STEP);
     assert(v0_scaler_margin(240, 1178, 16683333) == 197);
     assert(v0_scaler_margin(288, 1171, 20000000) == 205);
 
@@ -440,25 +489,45 @@ int main(void) {
     assert(hring.shown == 2u);
     assert(g_stage_pushes == 1u); /* Field 2 went directly to beam front, not stage! */
 
-    /* A real late stripe drops ownership, preserves the fit/window, and
-     * qualifies the renderer again after two complete staged fields. */
+    /* A real late stripe costs its own rows: the front, the fit and the window stay, and the
+     * stripes after it are written in the same field. */
     hbeam.fixed_height = 240;
     hring.field_ns = 16683333;
     hbeam.pacer.pll_locked = 1;
     hbeam.pacer.pll_fit_ppm = 17;
     hbeam.pacer.window_count = 6;
     unsigned before = g_scale_calls;
+    v0_buf_t *raced = hbeam.front;
     g_msg_r = g_msg_w = 0;
     push_clock_msg(race_edge, T);
-    for (unsigned r = 0; r <= 8; r += 8) {
-        g_now_us = r ? race_edge + T + 400u : race_edge + T - 1800u;
+    for (unsigned r = 0; r < 240; r += 8) {
+        g_now_us = r == 8 ? race_edge + T + 400u : race_edge + T - 1800u + r * 63556u / 1000u;
         push_stripe(&hring, 3, r, r + 8, 240, 1, 1);
         v0_beam_update(&hbeam, &hring, 240);
     }
-    assert(!hbeam.front && g_scale_calls == before + 1);
-    assert(hbeam.pacer.phase_aligned && hbeam.pacer.window_count == 6);
-    assert(hbeam.pacer.pll_fit_ppm == 17 && hbeam.recovery_fields == 2);
-    for (unsigned f = 4; f <= 5; ++f) {
+    assert(raced && hbeam.front == raced && hbeam.handover == V0_BEAM_RACING);
+    assert(g_scale_calls == before + 29 && hring.late_stripes == 1);
+    assert(hbeam.pacer.phase_aligned && hbeam.pacer.window_count == 7);
+    assert(hbeam.pacer.pll_fit_ppm == 17 && hbeam.pacer.aim_lead_us == RK_BEAM_AIM_LEAD_US);
+    assert(!rk_beam_lost_total(&hring));
+
+    /* A whole field pushed over the front: the stripes would go into a hidden buffer. */
+    g_mock_front_covered = 1;
+    race_edge += T;
+    g_msg_r = g_msg_w = 0;
+    push_clock_msg(race_edge, T);
+    g_now_us = race_edge + T - 1800u;
+    push_stripe(&hring, 4, 0, 8, 240, 1, 1);
+    v0_beam_update(&hbeam, &hring, 240);
+    assert(!hbeam.front && hbeam.seed && hring.lost[RK_BEAM_LOST_COVERED] == 1);
+    g_mock_front_covered = 0;
+
+    /* Acquisition shows each staged field once; the last one becomes the front. */
+    hbeam.seed = 0;
+    hbeam.pacer.phase_aligned = 0;
+    hbeam.pacer.window_count = 6;
+    for (unsigned i = 0; i < 6; ++i) hbeam.pacer.window_leads[i] = 1600;
+    for (unsigned f = 5; f <= 10; ++f) {
         race_edge += T;
         g_msg_r = g_msg_w = 0;
         push_clock_msg(race_edge, T);
@@ -467,13 +536,15 @@ int main(void) {
             push_stripe(&hring, f, r, r + 8, 240, 1, 1);
             v0_beam_update(&hbeam, &hring, 240);
         }
-        /* The staged field itself is shown, once; the last one becomes the front. */
-        assert(!hbeam.seed && g_stage_pushes == f - 2 && hring.shown == f - 1);
+        assert(!hbeam.seed && g_stage_pushes == f - 3 && hring.shown == f - 1);
         assert(v0_beam_field_shown(&hbeam, &hring, 1) && !v0_beam_field_shown(&hbeam, &hring, 2));
-        assert(!!hbeam.front == (f == 5));
-        assert(hbeam.handover == (f == 5 ? V0_BEAM_ARMING : V0_BEAM_WHOLE));
+        assert(!!hbeam.front == (f == 10));
+        assert(hbeam.handover == (f == 10 ? V0_BEAM_ARMING : V0_BEAM_WHOLE));
     }
     assert(hbeam.pacer.window_count == 8 && !hring.panel_syncs);
+    uint32_t aged = 0;
+    for (unsigned i = 0; i < RK_BEAM_AGE_BINS; ++i) aged += hring.age_hist[i];
+    assert(aged > 0);
     /* The slot went back to the decoder: its next field is not the shown one. */
     hring.slot_gen[0]++;
     assert(!v0_beam_field_shown(&hbeam, &hring, 1));
@@ -486,11 +557,11 @@ int main(void) {
     push_clock_msg(race_edge, T);
     for (unsigned r = 0; r < 240; r += 8) {
         g_now_us = race_edge + T - 1800u + r * 63556u / 1000u;
-        push_stripe(&hring, 6, r, r + 8, 240, 1, 1);
+        push_stripe(&hring, 11, r, r + 8, 240, 1, 1);
         v0_beam_update(&hbeam, &hring, 240);
         assert(hbeam.handover == V0_BEAM_RACING);
     }
-    assert(g_stage_pushes == 3 && hring.shown == 5);
+    assert(g_stage_pushes == 7 && hring.shown == 10);
     /* A push too close to that VSync to be latched by it still waits. */
     hbeam.handover = V0_BEAM_ARMING;
     race_edge += T;
@@ -498,7 +569,7 @@ int main(void) {
     g_msg_r = g_msg_w = 0;
     push_clock_msg(race_edge, T);
     g_now_us = race_edge + T - 1800u;
-    push_stripe(&hring, 7, 0, 8, 240, 1, 1);
+    push_stripe(&hring, 12, 0, 8, 240, 1, 1);
     v0_beam_update(&hbeam, &hring, 240);
     assert(hbeam.handover == V0_BEAM_ARMING);
     v0_beam_release_front(&hbeam);

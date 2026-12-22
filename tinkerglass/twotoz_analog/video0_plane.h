@@ -466,12 +466,25 @@ static int v0_beam_front_active(const v0_buf_t *front, uint64_t push_us,
     return (ret != push_ret) || (edge_us > push_us);
 }
 
+/* 1 when a buffer pushed after `front` is on screen or about to be. */
+static int v0_beam_front_covered(const v0_buf_t *front)
+{
+    int covered = 0;
+    pthread_mutex_lock(&V0.mu);
+    for (int i = 0; i < V0_BUFS && !covered; i++)
+        covered = V0.buf[i].state == V0_QUEUED && (int32_t)(V0.buf[i].seq - front->seq) > 0;
+    pthread_mutex_unlock(&V0.mu);
+    return covered;
+}
+
+/* push_mu around both the sequence number and the push: seq is the order the panel gets them in. */
 static int v0_push_stage_ex(v0_buf_t *b, int as_front, v0_buf_t *old_front,
                             uint64_t *out_push_us, uint32_t *out_ret)
 {
     if (!b || !V0.active || !V0.disp || !V0H.push_frame) return -1;
     if (V0H.mem_sync && b->fb) V0H.mem_sync(V0_PTR(b->fb, V0_FRM_MEM), 1);
     uint64_t submit = v0_now_us();
+    pthread_mutex_lock(&V0.push_mu);
     pthread_mutex_lock(&V0.mu);
     if (old_front && old_front->state == V0_BEAM_FRONT)
         old_front->state = V0_QUEUED;
@@ -480,7 +493,6 @@ static int v0_push_stage_ex(v0_buf_t *b, int as_front, v0_buf_t *old_front,
     b->submit_us = submit;
     uint32_t ret_before = V0.returned;
     pthread_mutex_unlock(&V0.mu);
-    pthread_mutex_lock(&V0.push_mu);
     int r = V0H.push_frame(V0.disp, V0.plane, b->fb);
     pthread_mutex_unlock(&V0.push_mu);
     if (r != 0) {
@@ -1040,13 +1052,13 @@ static int v0_present_frame(const uint32_t *argb, const struct rk_nv12_pixels *n
     v0_t_overlay += t2 - t1;
     v0_t_sync += t3 - t2;
     uint64_t submit = started ? v0_now_us() : 0u;
+    pthread_mutex_lock(&V0.push_mu);
     pthread_mutex_lock(&V0.mu);
     b->state = beam_front ? V0_BEAM_FRONT : V0_QUEUED;
     b->seq = V0.pushed++;
     b->submit_us = submit;
     pthread_mutex_unlock(&V0.mu);
     uint64_t t4 = v0_now_us();
-    pthread_mutex_lock(&V0.push_mu);
     int r = V0H.push_frame(V0.disp, V0.plane, b->fb);
     pthread_mutex_unlock(&V0.push_mu);
     v0_t_push += v0_now_us() - t4;

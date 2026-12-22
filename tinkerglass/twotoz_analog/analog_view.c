@@ -1155,9 +1155,9 @@ static int run_video0_loop(struct menu_start *start, int lock_fd)
                     vm.diag.display_ok = 0;
                 } else if (state == RAVEN_ACTIVE) {
                     snprintf(vm.diag.display_info, sizeof vm.diag.display_info,
-                             (use_beam == 1) ? "gen +%.1fms %+.0fppm p%d" : "act +%.1fms %+.0fppm p%d",
+                             (use_beam == 1) ? "gen +%.1fms %+.0fppm p%d x%u" : "act +%.1fms %+.0fppm p%d x%u",
                              (double)beam.pacer.last_third_lead * 1e-3, beam.pll_clock_ppm,
-                             beam.pacer.pll_locked);
+                             beam.pacer.pll_locked, rk_beam_lost_total(&shared_canvas->beam));
                     vm.diag.display_ok = 1;
                 } else {
                     snprintf(vm.diag.display_info, sizeof vm.diag.display_info,
@@ -1573,7 +1573,7 @@ static int run_video0_loop(struct menu_start *start, int lock_fd)
         if (frame_fd >= 0) {
             int clk_fd = (use_beam == 3)
                 ? (jit.worker_up ? -1 : jit.clock_fd)
-                : (beam.failed ? -1 : beam.clock_fd);
+                : (beam.worker_up || beam.failed ? -1 : beam.clock_fd);   /* the worker reads it */
             struct pollfd pfd[] = {{.fd = frame_fd, .events = POLLIN},
                                   {.fd = clk_fd, .events = POLLIN},
                                   {.fd = VM_KEY_FD(0), .events = POLLIN},
