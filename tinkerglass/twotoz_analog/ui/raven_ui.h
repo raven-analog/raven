@@ -64,6 +64,7 @@ typedef struct {
     int fusion_w[4];                          /* smoothed fusion weights 0..255 in fixed chain order */
     /* settings (analog.conf) */
     int aspect, topbar, scan_all, std_setting; /* std_setting 0 auto */
+    int usb_kib;                               /* USB block size, 16 or 8 KiB (experimental) */
     int lock_ppm;                              /* PhaseLock's largest clock trim (experimental) */
     int display_mode, display_state, phaselock_hz;                     /* saved display mode and live status */
     int picture;                               /* 0 auto, 1 sharp, 2 rescue */
@@ -101,11 +102,15 @@ enum raven_display_state { RAVEN_SYNCING, RAVEN_ACTIVE, RAVEN_FALLBACK, RAVEN_CR
 enum raven_rx_row {
     RAVEN_RX_STD, RAVEN_RX_PICTURE, RAVEN_RX_RF_BW,
 #ifndef RK_N3
-    RAVEN_RX_DISPLAY, RAVEN_RX_LOCK_PPM,
+    RAVEN_RX_DISPLAY,
 #endif
     RAVEN_RX_ASPECT,
+#ifndef RK_N3
+    RAVEN_RX_EXP,
+#endif
     RAVEN_RX_DIAG, RAVEN_RX_ABOUT, RAVEN_RX_COUNT
 };
+enum raven_exp_row { RAVEN_EXP_LOCK_PPM, RAVEN_EXP_USB_KIB, RAVEN_EXP_COUNT };   /* G3 */
 
 /* Load mod/assets/raven_logo.rgba (NC01). 0 ok; without it the header draws the name as text. */
 int raven_logo_load(const char *path);
@@ -136,6 +141,7 @@ void raven_scan_rows(int *top, int *bottom);
 void raven_grid_rows(const raven_model *m, int *top, int *bottom);
 void raven_draw_receiver(tg_ui *ui, const raven_model *m, int sel);
 void raven_receiver_rows(int *top, int *bottom);
+void raven_draw_experimental(tg_ui *ui, const raven_model *m, int sel);   /* within the receiver rows */
 void raven_draw_diag(tg_ui *ui, const raven_model *m, const raven_diag *d);
 void raven_draw_about(tg_ui *ui, const char *version);
 void raven_about_rows(int *top, int *bottom);

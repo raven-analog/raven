@@ -61,6 +61,9 @@ int main(void) {
     rk_conf_parse(&c, "low_latency=4\n"); assert(c.low_latency == RK_LAT_PHASELOCK);
 
     /* Experimental PhaseLock trim: 100 by default, 100..300 in steps of 25 */
+    rk_conf_parse(&c, NULL); assert(c.usb_kib == 16);
+    rk_conf_parse(&c, "usb_kib=8\n"); assert(c.usb_kib == 8);
+    rk_conf_parse(&c, "usb_kib=32\n"); assert(c.usb_kib == 16);
     rk_conf_parse(&c, NULL); assert(c.lock_ppm == 100);
     rk_conf_parse(&c, ""); assert(c.lock_ppm == 100);
     rk_conf_parse(&c, "phaselock_ppm=275\n"); assert(c.lock_ppm == 275);
@@ -102,6 +105,7 @@ int main(void) {
     c.scan_all = 1;
     c.rf_bw = 0;
     c.lock_ppm = 225;
+    c.usb_kib = 8;
     assert(rk_remember_channel(&c, 4, 4, RK_BAND_FREQ[4][4], 1) == 1);
     assert(rk_remember_channel(&c, 0, 0, RK_BAND_FREQ[0][0], 0) == 0);
     assert(rk_remember_channel(&c, 0, 0, 5000, 1) == 0);
@@ -110,7 +114,7 @@ int main(void) {
     assert(rk_conf_load(&saved) == 0);
     assert(saved.locked && saved.band == 4 && saved.channel == 4 && saved.freq == RK_BAND_FREQ[4][4]);
     assert(saved.low_latency == RK_LAT_PHASELOCK && saved.aspect == 2 && saved.picture == 1);
-    assert(saved.std == 2 && saved.scan_all == 1 && saved.rf_bw == 0 && saved.lock_ppm == 225);
+    assert(saved.std == 2 && saved.scan_all == 1 && saved.rf_bw == 0 && saved.lock_ppm == 225 && saved.usb_kib == 8);
     int modes[4] = { 2, 3, 1, 0 };
     for (int i = 0; i < 4; i++) {
         remove(conf_path); /* Windows rename() does not overwrite existing files */

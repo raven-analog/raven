@@ -139,6 +139,7 @@ typedef struct {
     int picture;    /* docs/PICTURE-PLAN.md: 0 auto (default), 1 sharp, 2 rescue */
     int rf_bw;      /* 0: 10 MHz, 1: 20 MHz (default) */
     int low_latency; /* display choice applied on menu close */
+    int usb_kib;    /* experimental, G3: USB block size, 16 (default) or 8 KiB for ~0.5 ms less delay */
     int lock_ppm;   /* experimental: PhaseLock's largest panel clock trim, 100 (default)..300 ppm */
 } rk_conf_t;
 
@@ -373,6 +374,7 @@ static inline void rk_conf_parse(rk_conf_t *c, const char *text)
     c->rf_bw = 1;
     c->low_latency = rk_latency_normalize(RK_LAT_PHASELOCK);   /* G3: Low Latency by default */
     c->lock_ppm = RK_LOCK_PPM_MIN;
+    c->usb_kib = 16;
     if (!text) return;
 
     const char *b = rk_kv_find(text, "band");
@@ -416,6 +418,7 @@ static inline void rk_conf_parse(rk_conf_t *c, const char *text)
     int ll = rk_kv_int(text, "low_latency", RK_LAT_PHASELOCK);
     c->low_latency = rk_latency_normalize(ll);
     c->lock_ppm = rk_lock_ppm_normalize(rk_kv_int(text, "phaselock_ppm", RK_LOCK_PPM_MIN));
+    c->usb_kib = rk_kv_int(text, "usb_kib", 16) == 8 ? 8 : 16;
 }
 
 static inline int rk_conf_load(rk_conf_t *c)
@@ -443,14 +446,15 @@ static inline int rk_conf_save(const rk_conf_t *c)
     const char *std_str = c->std == 2 ? "pal" : (c->std == 1 ? "ntsc" : "auto");
     int len = snprintf(buf, sizeof buf,
         "mode=1\nband=%c\nchannel=%d\nfreq_mhz=%d\nlocked=%d\nrf_assist=%d\nstd=%s\nscan_all=%d\ntopbar=%s\nosd_mode=%s\naspect=%s\n"
-        "picture=%s\nrf_bw=%s\nlow_latency=%d\nphaselock_ppm=%d\n",
+        "picture=%s\nrf_bw=%s\nlow_latency=%d\nphaselock_ppm=%d\nusb_kib=%d\n",
         RK_BAND_LETTERS[b], ch, freq, c->locked ? 1 : 0,
         c->rf_assist ? 1 : 0, std_str, c->scan_all ? 1 : 0,
         c->topbar == 0 ? "off" : c->topbar == 1 ? "auto" : c->topbar == 3 ? "rapid" : "on",
         rk_osd_mode_name(c->topbar),
         c->aspect == 1 ? "4:3" : c->aspect == 2 ? "16:9" : "auto", rk_picture_name(c->picture),
         rk_rf_bw_name(c->rf_bw),
-        rk_latency_normalize(c->low_latency), rk_lock_ppm_normalize(c->lock_ppm));
+        rk_latency_normalize(c->low_latency), rk_lock_ppm_normalize(c->lock_ppm),
+        c->usb_kib == 8 ? 8 : 16);
     int rc = (len > 0 && (size_t)len < sizeof buf) ? rk_write_atomic(path, buf, (size_t)len) : -1;
 #ifndef _WIN32
     if (lfd >= 0) close(lfd);

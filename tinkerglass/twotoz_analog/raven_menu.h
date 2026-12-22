@@ -62,6 +62,7 @@ struct view_menu {
     int scan_sel;           /* scan result row */
     int grid_b, grid_c;     /* channel grid cursor */
     int rx_sel;             /* receiver page row */
+    int exp_sel;            /* experimental page row */
     raven_diag diag, snap_diag;
     uint64_t last_diag_ms;
     int scanning;           /* a search is running in the receiver */
@@ -90,7 +91,7 @@ struct view_menu {
     char busy_path[256];
 };
 
-enum { VM_SCR_MENU, VM_SCR_SCAN, VM_SCR_GRID, VM_SCR_LEAVE, VM_SCR_RX, VM_SCR_DIAG, VM_SCR_ABOUT };
+enum { VM_SCR_MENU, VM_SCR_SCAN, VM_SCR_GRID, VM_SCR_LEAVE, VM_SCR_RX, VM_SCR_DIAG, VM_SCR_ABOUT, VM_SCR_EXP };
 #define VM_SCAN_POLL_MS    200
 #define VM_AUTO_SHOW_MS    4000    /* Auto mode: minimum visibility duration (ms) */
 #define VM_AUTO_POOR_ENTER 45      /* Auto mode: show when signal_pct <= this */
@@ -222,6 +223,7 @@ static void vm_sync_conf(struct view_menu *vm)
     vm->m.rf_bw = vm->conf.rf_bw;
     vm->m.display_mode = vm->conf.low_latency;
     vm->m.lock_ppm = vm->conf.lock_ppm;
+    vm->m.usb_kib = vm->conf.usb_kib;
 }
 
 /* --- actions ---------------------------------------------------------------------------- */
@@ -543,9 +545,6 @@ static void vm_rx_change(struct view_menu *vm, int dir)
     case RAVEN_RX_DISPLAY:
         vm->m.display_mode = vm->conf.low_latency = rk_latency_next(vm->conf.low_latency, dir);
         break;
-    case RAVEN_RX_LOCK_PPM:
-        vm->m.lock_ppm = vm->conf.lock_ppm = rk_lock_ppm_next(vm->conf.lock_ppm, dir);
-        break;
 #endif
     case RAVEN_RX_ASPECT:
         vm->m.aspect = vm->conf.aspect = (vm->conf.aspect + 3 + dir) % 3;
@@ -574,8 +573,34 @@ static void vm_rx_change(struct view_menu *vm, int dir)
     vm->dirty = 1;
 }
 
+#ifndef RK_N3
+static void vm_exp_key(struct view_menu *vm, enum vm_key k)
+{
+    char cmd[32];
+    switch (k) {
+    case VM_BACK: vm->screen = VM_SCR_RX; vm->dirty = 1; return;
+    case VM_UP: vm->exp_sel = (vm->exp_sel + RAVEN_EXP_COUNT - 1) % RAVEN_EXP_COUNT; vm->dirty = 1; return;
+    case VM_DOWN: vm->exp_sel = (vm->exp_sel + 1) % RAVEN_EXP_COUNT; vm->dirty = 1; return;
+    case VM_LEFT: case VM_RIGHT: case VM_OK: break;
+    default: return;
+    }
+    if (vm->exp_sel == RAVEN_EXP_LOCK_PPM) {
+        vm->m.lock_ppm = vm->conf.lock_ppm = rk_lock_ppm_next(vm->conf.lock_ppm, k == VM_LEFT ? -1 : 1);
+    } else {
+        vm->m.usb_kib = vm->conf.usb_kib = vm->conf.usb_kib == 8 ? 16 : 8;
+        snprintf(cmd, sizeof cmd, "set-usb-blocks %d\n", vm->conf.usb_kib);
+        vm_rx_send(cmd);
+    }
+    if (rk_conf_save(&vm->conf) < 0) vm_log("cannot save analog.conf");
+    vm->dirty = 1;
+}
+#endif
+
 static void vm_rx_key(struct view_menu *vm, enum vm_key k)
 {
+#ifndef RK_N3
+    if (vm->screen == VM_SCR_EXP) { vm_exp_key(vm, k); return; }
+#endif
     if (vm->screen == VM_SCR_DIAG || vm->screen == VM_SCR_ABOUT) {
         if (k == VM_BACK) { vm->screen = VM_SCR_RX; vm->dirty = 1; }
         return;
@@ -589,6 +614,9 @@ static void vm_rx_key(struct view_menu *vm, enum vm_key k)
     case VM_OK:
         if (vm->rx_sel == RAVEN_RX_DIAG) { vm->screen = VM_SCR_DIAG; vm_load_diag(vm); vm->last_diag_ms = vm_ms(); }
         else if (vm->rx_sel == RAVEN_RX_ABOUT) vm->screen = VM_SCR_ABOUT;
+#ifndef RK_N3
+        else if (vm->rx_sel == RAVEN_RX_EXP) { vm->screen = VM_SCR_EXP; vm->exp_sel = 0; }
+#endif
         else { vm_rx_change(vm, 1); return; }
         break;
     default: return;
@@ -746,6 +774,11 @@ static void vm_draw_screen(tg_ui *ui, const raven_model *m, int screen, int sel,
     } else if (screen == VM_SCR_RX) {
         raven_draw_receiver(ui, m, cur);
         raven_receiver_rows(top, bottom);
+#ifndef RK_N3
+    } else if (screen == VM_SCR_EXP) {
+        raven_draw_experimental(ui, m, cur);
+        raven_receiver_rows(top, bottom);
+#endif
     } else if (screen == VM_SCR_DIAG) {
         raven_draw_diag(ui, m, d);
         raven_receiver_rows(top, bottom);
@@ -765,7 +798,7 @@ static int vm_cur(const struct view_menu *vm)
 {
     if (vm->screen == VM_SCR_LEAVE) return vm->confirm_exit;
     return vm->screen == VM_SCR_GRID ? vm->grid_b * 8 + vm->grid_c
-         : vm->screen == VM_SCR_RX ? vm->rx_sel : vm->scan_sel;
+         : vm->screen == VM_SCR_RX ? vm->rx_sel : vm->screen == VM_SCR_EXP ? vm->exp_sel : vm->scan_sel;
 }
 
 #endif

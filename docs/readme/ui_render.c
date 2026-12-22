@@ -59,6 +59,7 @@ int main(int argc, char **argv)
     m.fps_feed = 60; m.fps_out = 60;
     m.topbar = RAVEN_TOPBAR_AUTO; m.aspect = 0;
     m.lock_ppm = 100;
+    m.usb_kib = 16;
     fill_scan(&m);
 
     const char *s = argv[3];
@@ -75,6 +76,9 @@ int main(int argc, char **argv)
         raven_draw_scan(&ui, &m, 0);
     } else if (!strcmp(s, "receiver")) {
         raven_draw_receiver(&ui, &m, RAVEN_RX_ASPECT);
+    } else if (!strcmp(s, "experimental")) {
+        m.display_mode = 4;
+        raven_draw_experimental(&ui, &m, RAVEN_EXP_USB_KIB);
     } else if (!strcmp(s, "grid")) {
         raven_draw_grid(&ui, &m, 4, 4);
     } else if (!strcmp(s, "diag")) {

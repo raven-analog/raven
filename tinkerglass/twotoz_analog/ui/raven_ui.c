@@ -380,20 +380,38 @@ void raven_draw_receiver(tg_ui *ui, const raven_model *m, int sel)
         ? (pal ? "PhaseLock 50Hz (Low Latency)" : "PhaseLock 60Hz (Low Latency)")
         : "JIT 100Hz (Standard)";
     row(ui, MENU_X, y, MENU_W, ROW_H, "Display", lat_val,
-        ROW_CHOICE, sel == RAVEN_RX_DISPLAY, RV_TEXT); y += ROW_H;
-    char ppm[16];
-    snprintf(ppm, sizeof ppm, "%d ppm", m->lock_ppm);
-    row(ui, MENU_X, y, MENU_W, ROW_H, "Sync trim (experimental)", ppm,
-        ROW_CHOICE, sel == RAVEN_RX_LOCK_PPM, m->display_mode == 4 ? RV_TEXT : RV_MUTED);
+        ROW_CHOICE, sel == RAVEN_RX_DISPLAY, RV_TEXT);
 #endif
     y += ROW_H;
     row(ui, MENU_X, y, MENU_W, ROW_H, "Aspect ratio",
         m->aspect == 1 ? "4:3" : m->aspect == 2 ? "16:9" : "Auto",
         ROW_CHOICE, sel == RAVEN_RX_ASPECT, RV_TEXT); y += ROW_H;
+#ifndef RK_N3
+    row(ui, MENU_X, y, MENU_W, ROW_H, "Experimental", NULL, ROW_LINK, sel == RAVEN_RX_EXP, RV_MUTED); y += ROW_H;
+#endif
     row(ui, MENU_X, y, MENU_W, ROW_H, "Diagnostics", NULL, ROW_LINK, sel == RAVEN_RX_DIAG, RV_MUTED); y += ROW_H;
     row(ui, MENU_X, y, MENU_W, ROW_H, "About", NULL, ROW_LINK, sel == RAVEN_RX_ABOUT, RV_MUTED); y += ROW_H;
     hint(ui, MENU_X, y + 24, MENU_W, "‹ › change   OK open   BACK menu");
 }
+
+#ifndef RK_N3
+void raven_draw_experimental(tg_ui *ui, const raven_model *m, int sel)
+{
+    card(ui, MENU_X, MENU_Y, MENU_W, 132 + RAVEN_EXP_COUNT * ROW_H + 24 + 80);
+    draw_logo(ui, MENU_X + 40, MENU_Y + 34, 64);
+    text_r(ui, TG_FONT_STRONG, MENU_X + MENU_W - 44, MENU_Y + 66, "Experimental", RV_MUTED);
+    int y = MENU_Y + 132;
+    tg_ui_rect(ui, MENU_X + 32, y - 2, MENU_W - 64, 2, 0, RV_LINE);
+    char ppm[16];
+    snprintf(ppm, sizeof ppm, "%d ppm", m->lock_ppm);
+    row(ui, MENU_X, y, MENU_W, ROW_H, "Sync trim", ppm,          /* PhaseLock only */
+        ROW_CHOICE, sel == RAVEN_EXP_LOCK_PPM, m->display_mode == 4 ? RV_TEXT : RV_MUTED); y += ROW_H;
+    row(ui, MENU_X, y, MENU_W, ROW_H, "USB blocks",
+        m->usb_kib == 8 ? "8 KiB (Lower latency)" : "16 KiB (Standard)",
+        ROW_CHOICE, sel == RAVEN_EXP_USB_KIB, RV_TEXT); y += ROW_H;
+    hint(ui, MENU_X, y + 24, MENU_W, "‹ › change   BACK receiver");
+}
+#endif
 
 /* ---- diagnostics ----------------------------------------------------------------------- */
 static void diag_row(tg_ui *ui, int y, const char *label, const char *value, uint32_t vc)

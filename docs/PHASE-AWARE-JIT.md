@@ -109,7 +109,7 @@ the front, the front is off screen: give it up and arm a new one. Without a
 VSync for three periods the front is given up too: stripes need an edge from
 the last two, so the picture would stand still.
 
-`Sync trim (experimental)` in the Receiver menu (`phaselock_ppm` in `analog.conf`)
+**Receiver > Experimental > Sync trim** (`phaselock_ppm` in `analog.conf`)
 is the largest panel clock trim: 100 (default) to 300 ppm in steps of 25. More
 trim settles the phase sooner. The PLL fraction can limit it further. The slew
 stays 1 ppm a refresh.

@@ -198,6 +198,10 @@ def test_bw20_and_rescue_integration_invariants():
     # 3. The local receiver only accepts manual bandwidth selection.
     assert "RK_BW_MODE_AUTO" not in daemon
     assert "Auto Rescue" not in ui_c
+    # The USB block size: 16 KiB unless the G3's experimental page says 8, always 8 KiB on the N3.
+    assert "static int g_usb_kib = 16;" in daemon and 'starts_with(line, "set-usb-blocks ")' in daemon
+    assert "!g_bw20_cap || g_usb_kib == 8 ? 2 : 1" in daemon
+    assert "set-usb-blocks %d" in view and "set-usb-blocks %d" in menu
     assert "c->rf_bw = 1;" in conf
     assert "rf_bw=%s" in conf
     assert "set-bw %s" in view

@@ -321,7 +321,7 @@ static void vm_bar_rows(int osd_mode, int *top, int *bottom)
 static void vm_screen_rows(int screen, const raven_model *m, int *top, int *bottom, int *draw_top)
 {
     if (screen == VM_SCR_SCAN) { raven_scan_rows(top, bottom); *draw_top = *top + 24; }
-    else if (screen == VM_SCR_RX || screen == VM_SCR_DIAG) { raven_receiver_rows(top, bottom); *draw_top = *top + 24; }
+    else if (screen == VM_SCR_RX || screen == VM_SCR_DIAG || screen == VM_SCR_EXP) { raven_receiver_rows(top, bottom); *draw_top = *top + 24; }
     else if (screen == VM_SCR_ABOUT) { raven_about_rows(top, bottom); *draw_top = *top + 24; }
     else if (screen == VM_SCR_GRID) { raven_grid_rows(m, top, bottom); *draw_top = *top + 24; }
     else { raven_menu_rows(top, bottom); *draw_top = *top + 24; }
@@ -374,7 +374,7 @@ static void *vm_thread(void *arg)
                          sc.locked != prev_sc.locked || sc.std != prev_sc.std || sc.dbm != prev_sc.dbm ||
                          m.std_setting != prev_m.std_setting || m.picture != prev_m.picture ||
                          m.rf_bw != prev_m.rf_bw || m.phaselock_hz != prev_m.phaselock_hz ||
-                         m.aspect != prev_m.aspect || m.display_mode != prev_m.display_mode || m.lock_ppm != prev_m.lock_ppm || m.display_state != prev_m.display_state ||
+                         m.aspect != prev_m.aspect || m.display_mode != prev_m.display_mode || m.lock_ppm != prev_m.lock_ppm || m.usb_kib != prev_m.usb_kib || m.display_state != prev_m.display_state ||
                          m.scan_all != prev_m.scan_all || memcmp(&d, &prev_d, sizeof d) != 0));
 
         uint32_t *px = vm->ui->px;
