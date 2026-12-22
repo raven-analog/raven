@@ -140,7 +140,7 @@ typedef struct {
     int rf_bw;      /* 0: 10 MHz, 1: 20 MHz (default) */
     int low_latency; /* display choice applied on menu close */
     int usb_kib;    /* experimental, G3: USB block size, 16 (default) or 8 KiB for ~0.5 ms less delay */
-    int lock_ppm;   /* experimental: PhaseLock's largest panel clock trim, 100 (default)..300 ppm */
+    int lock_ppm;   /* experimental: PhaseLock's largest panel clock trim, 100..300 ppm (default 200) */
 } rk_conf_t;
 
 enum { RK_LAT_DOUBLE = 0, RK_LAT_GENLOCK = 1, RK_LAT_BEAM = 2, RK_LAT_JIT = 3,
@@ -165,6 +165,7 @@ static inline int rk_latency_next(int mode, int dir)
     return rk_latency_normalize(mode == RK_LAT_JIT ? RK_LAT_PHASELOCK : RK_LAT_JIT);
 }
 
+#define RK_LOCK_PPM_DEFAULT 200
 #define RK_LOCK_PPM_MIN  100
 #define RK_LOCK_PPM_MAX  300
 #define RK_LOCK_PPM_STEP 25
@@ -373,7 +374,7 @@ static inline void rk_conf_parse(rk_conf_t *c, const char *text)
     c->picture = 0;
     c->rf_bw = 1;
     c->low_latency = rk_latency_normalize(RK_LAT_PHASELOCK);   /* G3: Low Latency by default */
-    c->lock_ppm = RK_LOCK_PPM_MIN;
+    c->lock_ppm = RK_LOCK_PPM_DEFAULT;
     c->usb_kib = 16;
     if (!text) return;
 
@@ -417,7 +418,7 @@ static inline void rk_conf_parse(rk_conf_t *c, const char *text)
     if (rbw && !strncmp(rbw, "10", 2)) c->rf_bw = 0;
     int ll = rk_kv_int(text, "low_latency", RK_LAT_PHASELOCK);
     c->low_latency = rk_latency_normalize(ll);
-    c->lock_ppm = rk_lock_ppm_normalize(rk_kv_int(text, "phaselock_ppm", RK_LOCK_PPM_MIN));
+    c->lock_ppm = rk_lock_ppm_normalize(rk_kv_int(text, "phaselock_ppm", RK_LOCK_PPM_DEFAULT));
     c->usb_kib = rk_kv_int(text, "usb_kib", 16) == 8 ? 8 : 16;
 }
 

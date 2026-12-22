@@ -60,12 +60,13 @@ int main(void) {
     rk_conf_parse(&c, "low_latency=3\n"); assert(c.low_latency == RK_LAT_JIT);
     rk_conf_parse(&c, "low_latency=4\n"); assert(c.low_latency == RK_LAT_PHASELOCK);
 
-    /* Experimental PhaseLock trim: 100 by default, 100..300 in steps of 25 */
+    /* Experimental PhaseLock trim: 200 by default, 100..300 in steps of 25 */
     rk_conf_parse(&c, NULL); assert(c.usb_kib == 16);
     rk_conf_parse(&c, "usb_kib=8\n"); assert(c.usb_kib == 8);
     rk_conf_parse(&c, "usb_kib=32\n"); assert(c.usb_kib == 16);
-    rk_conf_parse(&c, NULL); assert(c.lock_ppm == 100);
-    rk_conf_parse(&c, ""); assert(c.lock_ppm == 100);
+    rk_conf_parse(&c, NULL); assert(c.lock_ppm == 200);
+    rk_conf_parse(&c, ""); assert(c.lock_ppm == 200);
+    rk_conf_parse(&c, "phaselock_ppm=100\n"); assert(c.lock_ppm == 100);
     rk_conf_parse(&c, "phaselock_ppm=275\n"); assert(c.lock_ppm == 275);
     rk_conf_parse(&c, "phaselock_ppm=290\n"); assert(c.lock_ppm == 275);
     rk_conf_parse(&c, "phaselock_ppm=5000\n"); assert(c.lock_ppm == 100);
