@@ -1908,6 +1908,22 @@ static void demod_publish(int f, u32 blocks, u64 rx_us)
  * the decoder has released it: g_sr trails this thread's cursor by the line in progress and the
  * queued lines. When the stream stops and everything is consumed, the line in progress is ended
  * (rk_cvbs_feed_flush) so every slot returns. */
+/* How much later than the promptest block of the last seconds a block arrived. PhaseLock's lead
+ * covers the worst of this in every field, so it is delay on the screen: the Sparrow2 waiting a
+ * tick for its other tasks, USB scheduling, the reader's wakeup. */
+static void usb_late_add(u64 first_sample, u64 rx_us, int restart)
+{
+    static s64 best, next;
+    static u32 n;
+    _Static_assert(SAMPLE_RATE == 15360000, "25 / 384 us a sample");
+    const s64 d = (s64)rx_us - (s64)(first_sample * 25u / 384u);
+    if (restart || !n) { best = next = d; n = 0u; }
+    if (d < best) best = d;
+    if (d < next) next = d;
+    __atomic_add_fetch(&g_usb_late_hist[rk_stage_hist_bin((u64)(d - best))], 1u, __ATOMIC_RELAXED);
+    if (++n >= 4096u) { best = next; next = d; n = 1u; }   /* ~2 s: follow the two clocks' drift */
+}
+
 #define FEED_FIFO 64u                      /* > SB_N: one entry per fed, unreleased block */
 static u32 g_feed_slot[FEED_FIFO];         /* ring index of fed block k (k % FEED_FIFO) */
 
@@ -2283,22 +2299,6 @@ static void dc_cal_set(u32 slow)
     if (!g_dc_slow_cfg && slow) return;
     struct odji_rsp rsp; u8 rb = 0;
     (void)s2_cmd(CMD_DC_CAL, slow ? 1u : 0u, 0, 0, 0, NULL, 0, &rsp, &rb, 1, 1000);
-}
-
-/* How much later than the promptest block of the last seconds a block arrived. PhaseLock's lead
- * covers the worst of this in every field, so it is delay on the screen: the Sparrow2 waiting a
- * tick for its other tasks, USB scheduling, the reader's wakeup. */
-static void usb_late_add(u64 first_sample, u64 rx_us, int restart)
-{
-    static s64 best, next;
-    static u32 n;
-    _Static_assert(SAMPLE_RATE == 15360000, "25 / 384 us a sample");
-    const s64 d = (s64)rx_us - (s64)(first_sample * 25u / 384u);
-    if (restart || !n) { best = next = d; n = 0u; }
-    if (d < best) best = d;
-    if (d < next) next = d;
-    __atomic_add_fetch(&g_usb_late_hist[rk_stage_hist_bin((u64)(d - best))], 1u, __ATOMIC_RELAXED);
-    if (++n >= 4096u) { best = next; next = d; n = 1u; }   /* ~2 s: follow the two clocks' drift */
 }
 
 /* The hook accepted this bandwidth. The N3 has no 20 MHz to compare with: its colour stays. */
