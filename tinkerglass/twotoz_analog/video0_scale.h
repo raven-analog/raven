@@ -253,11 +253,6 @@ static inline void v0_detail_k(const uint8_t *in, uint8_t *out, unsigned floor_v
     out[639] = in[639];
 }
 
-static inline void v0_detail(const uint8_t *in, uint8_t *out)
-{
-    v0_detail_k(in, out, 3, 12);
-}
-
 /* Field parity (docs/PICTURE-PLAN.md): where the field being scaled sits, in quarter field lines
  * (+ lower), from the decoder. Interlaced fields are drawn a quarter line down and up, so the
  * two land half a field line apart, as they were filmed. Chroma rows are left in place. */

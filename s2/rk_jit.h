@@ -328,16 +328,6 @@ static inline int rk_jit_safe_opportunity_tiers(const struct rk_beam_clock *cloc
     return 0;
 }
 
-/* Two-tier reference interface retained for simulations and older callers. */
-static inline int rk_jit_safe_opportunity(const struct rk_beam_clock *clock, uint64_t now_us,
-                                          unsigned write_top, unsigned write_bot,
-                                          uint32_t cubic_cost_us, uint32_t bilin_cost_us,
-                                          uint32_t jitter_guard_us, struct rk_jit_opportunity *out)
-{
-    return rk_jit_safe_opportunity_tiers(clock, now_us, write_top, write_bot,
-        cubic_cost_us, bilin_cost_us, UINT32_MAX, 0, jitter_guard_us, out);
-}
-
 static inline void rk_jit_hist_record(struct rk_jit_ring *ring, uint32_t age_us)
 {
     if (!ring) return;

@@ -71,10 +71,10 @@ int main(void) {
     assert(!mkdir("mods/analog", 0700));
     assert(!mkdir("mods/analog/bin", 0700));
     assert(!close(open("mods/analog/bin/analog_view", O_CREAT | O_WRONLY, 0600)));
-    assert(!raven_conflict_at("session"));
+    assert(!raven_conflict_why("session", NULL, 0));
     int fd = open("session", O_CREAT | O_RDWR, 0600);
     assert(fd >= 0 && !flock(fd, LOCK_EX | LOCK_NB));
-    assert(raven_conflict_at("session"));
+    assert(raven_conflict_why("session", NULL, 0));
     char why[200], text[320];
     raven_block_text(text, sizeof text, raven_conflict_why("session", why, sizeof why), why);
     assert(!strcmp(text, "Standalone Raven is running. Stop it, then try again."));

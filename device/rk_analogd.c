@@ -730,7 +730,7 @@ static u32 g_s2_bench_modes;
 static int g_search_hold_cfg = 1, g_dc_slow_cfg = 1;
 static u32 g_bw_cur;              /* the code the last tune sent, 0 before the first */
 static int g_bw20_cap;            /* the hook advertises RK_FM_CAP_BW20 (qualified profile) */
-static struct rk_bw_ctrl g_bw_ctrl;
+static int g_bw_mode;             /* RK_BW_MODE_*: the user's choice */
 static int g_search_held;
 /* Fast gain (hook RK_FAST_GAIN, rk_fast_gain.h, after upstream tinkerglass PR #125): with the
  * search held and the gain on auto, the hook writes the radio chips' gain registers itself, block
@@ -2332,10 +2332,9 @@ static int tune_to(u32 mhz)
     if (s2_ensure() != 0) return -1;
     u32 caps = hook_caps();
     g_bw20_cap = (caps & RK_FM_CAP_BW20) != 0u;
-    (void)rk_bw_ctrl_refresh_cap(&g_bw_ctrl, g_bw20_cap, now_ms());
     struct odji_rsp rsp;
     u32 rb = 0, res[2] = { 0, 0 };
-    const u32 bw = rk_bw_ctrl_target(&g_bw_ctrl);
+    const u32 bw = rk_bw_code(g_bw_mode, g_bw20_cap);
     if (s2_cmd(CMD_SET_BW, bw, 0, 0, 0, NULL, 0, &rsp, &rb, 4, 3000) != 0 || rsp.status) return -3;
     if (bw != g_bw_cur) sti(&g_search_held, 0);   /* the hook let a held window go */
     bw_applied(bw);
@@ -3162,10 +3161,9 @@ static void write_status(void)
         p = p_str(p, "\njit_coalesced="); p = p_u64(p, ld_acq(&g_shared_canvas->jit.coalesced_spans));
         p = p_str(p, "\njit_bilinear="); p = p_u64(p, ld_acq(&g_shared_canvas->jit.bilinear_spans));
     }
-    p = p_str(p, "\nbw_cfg="); p = p_str(p, rk_bw_mode_name(g_bw_ctrl.mode));
+    p = p_str(p, "\nbw_cfg="); p = p_str(p, g_bw_mode == RK_BW_MODE_20M ? "20" : "10");
     p = p_str(p, "\nbw_cap_20="); p = p_u64(p, (u64)(g_bw20_cap ? 1u : 0u));
-    p = p_str(p, "\nbw_trips="); p = p_u64(p, g_bw_ctrl.trips);
-    p = p_str(p, "\nbw_cfg_mhz="); p = p_u64(p, rk_bw_ctrl_target(&g_bw_ctrl) == RK_BW_CODE_20M ? 20u : 10u);
+    p = p_str(p, "\nbw_cfg_mhz="); p = p_u64(p, rk_bw_code(g_bw_mode, g_bw20_cap) == RK_BW_CODE_20M ? 20u : 10u);
     p = p_str(p, "\nsearch_hold="); p = p_u64(p, (u64)g_search_hold_cfg);
     p = p_str(p, "\nsearch_held="); p = p_u64(p, (u64)ldi(&g_search_held));
     p = p_str(p, "\nfast_gain="); p = p_str(p, !g_fast_gain_cfg ? "off" : !ldi(&g_fast_gain_cap) ? "unsupported" :
@@ -3431,8 +3429,8 @@ static void handle_line_cmd(const char *line)
         rk_cvbs_set_picture(starts_with(a, "sharp") ? 0 : starts_with(a, "rescue") ? 2 : 1);
     } else if (starts_with(line, "set-bw ")) {
         const char *a = line + 7;
-        int m = starts_with(a, "10") ? RK_BW_MODE_10M : RK_BW_MODE_20M;
-        u32 next_bw = rk_bw_ctrl_set_mode(&g_bw_ctrl, m, g_bw20_cap, now_ms());
+        g_bw_mode = starts_with(a, "10") ? RK_BW_MODE_10M : RK_BW_MODE_20M;
+        u32 next_bw = rk_bw_code(g_bw_mode, g_bw20_cap);
         if (S.mode == MODE_ANALOG && next_bw != g_bw_cur) (void)apply_bw(next_bw);
     } else if (starts_with(line, "set-std ")) {
         S.std_mode = starts_with(line + 8, "pal") ? 2u : (starts_with(line + 8, "ntsc") ? 1u : 0u);

@@ -323,7 +323,8 @@ int main(void) {
     uint64_t guard = RK_JIT_PREFETCH_GUARD_US + RK_JIT_JITTER_BASE_US;
     uint64_t dl = next_scan - guard;
     struct rk_jit_opportunity opp = {0};
-    assert(rk_jit_safe_opportunity(&clk, dl - 100u, top, bot, 220u, 70u, RK_JIT_JITTER_BASE_US, &opp) == 1);
+    assert(rk_jit_safe_opportunity_tiers(&clk, dl - 100u, top, bot, 220u, 70u, UINT32_MAX, 0,
+                                         RK_JIT_JITTER_BASE_US, &opp) == 1);
     assert(opp.safe_now == 1 && opp.use_bilinear == 1 && opp.edge_us == 1010000u);
     assert(rk_jit_safe_opportunity_tiers(&clk, dl - 100u, top, bot, 220u, 150u, 70u, 0,
                                          RK_JIT_JITTER_BASE_US, &opp));

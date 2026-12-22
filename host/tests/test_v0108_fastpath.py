@@ -1031,8 +1031,6 @@ int main(void)
         rk_beam_pacer_finish_field(&pllp, clk.period_us);
     }
     assert(pllp.pll_trim_ppm > pllp.pll_fit_ppm);
-    double step1 = rk_beam_pacer_step_clock(&pllp);
-    assert(step1 <= RK_BEAM_PLL_STEP_PPM + 1e-9);
 
     printf("ultra_low_latency_beam_and_tiny_usb: OK\n");
     return 0;

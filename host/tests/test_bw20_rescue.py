@@ -11,7 +11,7 @@ MOD_DIR = ROOT / "tinkerglass" / "twotoz_analog"
 QUAD_DIR = S2_DIR / "demods" / "fm_quad"
 
 
-def test_bw20_rescue_controller_hysteresis_and_dwell(tmp_path):
+def test_bw20_needs_the_choice_and_the_capability(tmp_path):
     src = tmp_path / "test_bw.c"
     exe = tmp_path / ("test_bw.exe" if sys.platform == "win32" else "test_bw")
     src.write_text(
@@ -24,71 +24,11 @@ def test_bw20_rescue_controller_hysteresis_and_dwell(tmp_path):
 int main(void) {
     assert(RK_FM_CAP_BW20 == 2048u);
 
-    /* 1. Default starts at 10 MHz Rescue even when 20 MHz is supported. */
-    struct rk_bw_ctrl c;
-    rk_bw_ctrl_init(&c, RK_BW_MODE_10M, 1, 1000u);
-    assert(rk_bw_ctrl_target(&c) == RK_BW_CODE_10M);
-    assert(rk_bw_ctrl_tick(&c, 2000u, 1, -50, 0u, 0u, 0u) == RK_BW_CODE_10M);
-
-    /* 2. Unqualified profile (bw20_cap == 0) NEVER enables 20 MHz. */
-    assert(rk_bw_ctrl_set_mode(&c, RK_BW_MODE_20M, 0, 3000u) == RK_BW_CODE_10M);
-    assert(rk_bw_ctrl_tick(&c, 4000u, 1, -45, 0u, 0u, 0u) == RK_BW_CODE_10M);
-    assert(rk_bw_ctrl_set_mode(&c, RK_BW_MODE_AUTO, 0, 5000u) == RK_BW_CODE_10M);
-
-    /* 3. Auto mode: dwell & hysteresis prevent oscillation on brief fades or marginal RF. */
-    assert(rk_bw_ctrl_set_mode(&c, RK_BW_MODE_AUTO, 1, 10000u) == RK_BW_CODE_20M);
-    /* 1 s unlocked fade (<2000 ms dwell/poor threshold): stays on 20 MHz */
-    assert(rk_bw_ctrl_tick(&c, 11000u, 0, -98, 0u, 0u, 0u) == RK_BW_CODE_20M);
-    /* Signal recovers at 11.5s -> bad_since resets cleanly */
-    assert(rk_bw_ctrl_tick(&c, 11500u, 1, -72, 0u, 0u, 0u) == RK_BW_CODE_20M);
-    assert(c.trips == 0u);
-
-    /* Sustained weak/unlocked signal starting at 12s -> falls back to 10 MHz at 14s */
-    assert(rk_bw_ctrl_tick(&c, 12000u, 1, -93, 0u, 0u, 0u) == RK_BW_CODE_20M);
-    assert(rk_bw_ctrl_tick(&c, 13000u, 1, -95, 0u, 0u, 0u) == RK_BW_CODE_20M);
-    assert(rk_bw_ctrl_tick(&c, 14000u, 1, -95, 0u, 0u, 0u) == RK_BW_CODE_10M);
-    assert(c.trips == 1u);
-
-    /* In Rescue at 14s: marginal -85 dBm (< RK_BW_RECOVER_DBM=-80) stays safely in 10 MHz! */
-    assert(rk_bw_ctrl_tick(&c, 22000u, 1, -85, 0u, 0u, 0u) == RK_BW_CODE_10M);
-    /* Even with strong -70 dBm, requires both 8s dwell AND 5s continuous clean link */
-    assert(rk_bw_ctrl_tick(&c, 23000u, 1, -70, 0u, 0u, 0u) == RK_BW_CODE_10M);
-    assert(rk_bw_ctrl_tick(&c, 27000u, 1, -70, 0u, 0u, 0u) == RK_BW_CODE_10M);
-    assert(rk_bw_ctrl_tick(&c, 28000u, 1, -70, 0u, 0u, 0u) == RK_BW_CODE_20M);
-
-    /* 4. Throughput / overrun errors force fallback after 3 consecutive ticks,
-     *    and latch in 10 MHz Rescue after RK_BW_OVERRUN_TRIPS_LATCH trips. */
-    uint64_t t = 30000u;
-    for (unsigned trip = 0u; trip < RK_BW_OVERRUN_TRIPS_LATCH; trip++) {
-        if (c.cur_bw != RK_BW_CODE_20M) {
-            /* simulate conservative recovery (while unlatched) */
-            t += RK_BW_MIN_DWELL_10M_MS + 1000u;
-            rk_bw_ctrl_tick(&c, t, 1, -65, 0u, 0u, 0u);
-            t += RK_BW_RECOVER_GOOD_MS;
-            assert(rk_bw_ctrl_tick(&c, t, 1, -65, 0u, 0u, 0u) == RK_BW_CODE_20M);
-        }
-        assert(rk_bw_ctrl_tick(&c, t + 1000u, 1, -65, 1u, 0u, 0u) == RK_BW_CODE_20M);
-        assert(rk_bw_ctrl_tick(&c, t + 2000u, 1, -65, 0u, 1u, 0u) == RK_BW_CODE_20M);
-        assert(rk_bw_ctrl_tick(&c, t + 3000u, 1, -65, 1u, 0u, 0u) == RK_BW_CODE_10M);
-        t += 3000u;
-    }
-    assert(c.latched_rescue == 1);
-    uint64_t switched = c.switched_ms;
-    uint32_t trips = c.trips;
-    assert(rk_bw_ctrl_refresh_cap(&c, 1, t + 50u) == RK_BW_CODE_10M);
-    assert(c.latched_rescue && c.switched_ms == switched && c.trips == trips);
-    assert(rk_bw_ctrl_refresh_cap(&c, 0, t + 100u) == RK_BW_CODE_10M);
-    assert(rk_bw_ctrl_refresh_cap(&c, 1, t + 150u) == RK_BW_CODE_10M);
-    assert(c.latched_rescue && c.switched_ms == switched && c.trips == trips);
-    /* Remains latched in 10 MHz Rescue despite strong RF until user changes mode. */
-    t += RK_BW_MIN_DWELL_10M_MS + 1000u;
-    assert(rk_bw_ctrl_tick(&c, t, 1, -55, 0u, 0u, 0u) == RK_BW_CODE_10M);
-    t += RK_BW_RECOVER_GOOD_MS + 1000u;
-    assert(rk_bw_ctrl_tick(&c, t, 1, -55, 0u, 0u, 0u) == RK_BW_CODE_10M);
-    /* A deliberate mode change, unlike a retune, clears the latch. */
-    assert(rk_bw_ctrl_set_mode(&c, RK_BW_MODE_10M, 1, t + 100u) == RK_BW_CODE_10M);
-    assert(!c.latched_rescue);
-    assert(rk_bw_ctrl_set_mode(&c, RK_BW_MODE_AUTO, 1, t + 200u) == RK_BW_CODE_20M);
+    /* 20 MHz only when the user chose it and the profile qualifies. */
+    assert(rk_bw_code(RK_BW_MODE_10M, 0) == RK_BW_CODE_10M);
+    assert(rk_bw_code(RK_BW_MODE_10M, 1) == RK_BW_CODE_10M);
+    assert(rk_bw_code(RK_BW_MODE_20M, 0) == RK_BW_CODE_10M);
+    assert(rk_bw_code(RK_BW_MODE_20M, 1) == RK_BW_CODE_20M);
     return 0;
 }
 """,
@@ -253,10 +193,10 @@ def test_bw20_and_rescue_integration_invariants():
     apply_body = daemon[apply_pos:apply_end]
     assert apply_body.index("pause_video()") < apply_body.index("CMD_SET_BW") < apply_body.index("reset_video()")
     assert 'starts_with(line, "set-bw ")' in daemon
-    assert "bw_cap_20=" in daemon and "bw_trips=" in daemon
+    assert "bw_cap_20=" in daemon
 
     # 3. The local receiver only accepts manual bandwidth selection.
-    assert "RK_BW_MODE_AUTO" not in daemon and "rk_bw_ctrl_tick(" not in daemon
+    assert "RK_BW_MODE_AUTO" not in daemon
     assert "Auto Rescue" not in ui_c
     assert "c->rf_bw = 1;" in conf
     assert "rf_bw=%s" in conf

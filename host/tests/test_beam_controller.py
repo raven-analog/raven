@@ -212,7 +212,7 @@ static void simulate_safe(int period) {
             struct rk_beam_pacer p;
             rk_beam_pacer_init(&p);
             rk_beam_pacer_set_pll(&p, 1);
-            double lead = RK_BEAM_AIM_LEAD_US + start;
+            double lead = RK_BEAM_AIM_LEAD_US + start, clock = 0.0;
             for (int i = 1; i <= 9000; ++i) {
                 rk_beam_pacer_begin_field(&p);
                 p.cur_has_obs = 1;
@@ -221,12 +221,12 @@ static void simulate_safe(int period) {
                 assert(update == (i >= 12 && i % 4 == 0));
                 if (update) {
                     p.pll_fit_ppm = drift;
-                    p.pll_trim_ppm = rk_safe_predict(&p, period, p.pll_clock_ppm);
+                    p.pll_trim_ppm = rk_safe_predict(&p, period, clock);
                     assert(rk_beam_absd(p.pll_trim_ppm) <= 100.0);
                 }
-                double prev = p.pll_clock_ppm;
-                double clock = rk_beam_pacer_step_clock(&p);
-                assert(rk_beam_absd(clock - prev) <= 1.00001);
+                double step = p.pll_trim_ppm - clock;   /* the clock thread's slew */
+                clock += step > RK_BEAM_PLL_STEP_PPM ? RK_BEAM_PLL_STEP_PPM :
+                         step < -RK_BEAM_PLL_STEP_PPM ? -RK_BEAM_PLL_STEP_PPM : step;
                 lead -= (clock - drift) * period * 1.e-6;
                 assert(!p.need_phase_sync && !p.fallback_whole);
                 assert(p.aim_lead_us == RK_BEAM_AIM_LEAD_US);

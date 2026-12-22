@@ -135,16 +135,16 @@ static void check_detail(void)
 {
     uint8_t in[640], out[640];
     for (unsigned x = 0; x < 640; ++x) in[x] = 100 + x%4;
-    v0_detail(in, out);
+    v0_detail_k(in, out, 3, 12);
     assert(memcmp(in, out, sizeof in) == 0);
     memset(in, 40, 320);
     memset(in+320, 200, 320);
-    v0_detail(in, out);
+    v0_detail_k(in, out, 3, 12);
     assert(memcmp(in, out, sizeof in) == 0);
     /* A blurred edge gains contrast without a halo. */
     in[319] = 85;
     in[320] = 155;
-    v0_detail(in, out);
+    v0_detail_k(in, out, 3, 12);
     assert(out[319] == 73 && out[320] == 167);
     for (unsigned x = 0; x < 640; ++x) assert(out[x] >= 40 && out[x] <= 200);
 }

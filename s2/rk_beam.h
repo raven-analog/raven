@@ -214,12 +214,6 @@ static inline int rk_beam_can_write_lead(const struct rk_beam_clock *clock, uint
            now + min_lead_us <= deadline;
 }
 
-static inline int rk_beam_can_write(const struct rk_beam_clock *clock, uint64_t edge,
-                                    uint64_t now, unsigned first, unsigned end)
-{
-    return rk_beam_can_write_lead(clock, edge, now, first, end, RK_BEAM_MIN_LEAD_US);
-}
-
 static inline uint64_t rk_beam_target_window(const struct rk_beam_clock *clock, uint64_t now,
                                              unsigned first, unsigned end,
                                              uint32_t min_lead_us, uint32_t max_start_lead_us)
@@ -232,13 +226,6 @@ static inline uint64_t rk_beam_target_window(const struct rk_beam_clock *clock, 
             return edge;
     }
     return 0;
-}
-
-static inline uint64_t rk_beam_target(const struct rk_beam_clock *clock, uint64_t now,
-                                      unsigned first, unsigned end)
-{
-    return rk_beam_target_window(clock, now, first, end,
-                                 RK_BEAM_MIN_LEAD_US, RK_BEAM_MAX_START_LEAD_US);
 }
 
 /* Microseconds from `now_us` until the panel next scans `panel_row` (0..period_us-1). */
@@ -496,13 +483,6 @@ static inline int rk_beam_choose_timing_mode(unsigned height, uint32_t field_ns,
     return 1;
 }
 
-static inline int rk_beam_choose_timing(unsigned height, uint32_t field_ns,
-                                        int32_t skew_ppm_x100, uint32_t warm_ppm_x100,
-                                        uint32_t *out_h, uint32_t *out_v)
-{
-    return rk_beam_choose_timing_mode(height, field_ns, skew_ppm_x100, warm_ppm_x100, 0, out_h, out_v);
-}
-
 /* Asymmetric hardware VSync tracker (tinkerglass pace_vsync): early wakeups pull
  * strongly (0.30) toward hardware VSync while late OS wakeups up to 2 ms barely nudge (0.02)
  * without breaking clock lock. */
@@ -549,7 +529,6 @@ struct rk_beam_pacer {
     double   pll_fit_ppm;         /* base static rate residual for current (h, v) vs camera */
     double   pll_trim_ppm;        /* target clock speed offset (+ = faster panel) */
     double   pll_learnt_ppm;      /* integral residual learnt from steady-state phase error */
-    double   pll_clock_ppm;       /* current slew-limited clock offset applied to hardware */
     double   pll_gap_us;          /* running mid - third spread */
 };
 
@@ -582,7 +561,7 @@ static inline void rk_beam_pacer_set_pll(struct rk_beam_pacer *p, int locked)
 {
     p->pll_locked = locked ? 1 : 0;
     if (!p->pll_locked)
-        p->pll_fit_ppm = p->pll_trim_ppm = p->pll_learnt_ppm = p->pll_clock_ppm = 0.0;
+        p->pll_fit_ppm = p->pll_trim_ppm = p->pll_learnt_ppm = 0.0;
 }
 
 static inline void rk_beam_pacer_set_pll_fit(struct rk_beam_pacer *p,
@@ -597,16 +576,6 @@ static inline void rk_beam_pacer_set_pll_fit(struct rk_beam_pacer *p,
     if (fit > RK_BEAM_PLL_MOST_PPM) fit = RK_BEAM_PLL_MOST_PPM;
     if (fit < -RK_BEAM_PLL_MOST_PPM) fit = -RK_BEAM_PLL_MOST_PPM;
     p->pll_fit_ppm = fit;
-}
-
-static inline double rk_beam_pacer_step_clock(struct rk_beam_pacer *p)
-{
-    if (!p || !p->pll_locked) return 0.0;
-    double d = p->pll_trim_ppm - p->pll_clock_ppm;
-    if (d > RK_BEAM_PLL_STEP_PPM) d = RK_BEAM_PLL_STEP_PPM;
-    else if (d < -RK_BEAM_PLL_STEP_PPM) d = -RK_BEAM_PLL_STEP_PPM;
-    p->pll_clock_ppm += d;
-    return p->pll_clock_ppm;
 }
 
 static inline void rk_beam_pacer_set_init_window(struct rk_beam_pacer *p, unsigned fields)

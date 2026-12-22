@@ -195,16 +195,6 @@ static inline void rk_canvas_video0_bench(struct rk_canvas_shared *shared, uint6
     }
 }
 
-/* One writer and one reader. The writer never touches a published or pinned slot. */
-static inline uint32_t rk_canvas_writable(const struct rk_canvas_shared *shared)
-{
-    uint32_t front = __atomic_load_n(&shared->front, __ATOMIC_SEQ_CST);
-    uint32_t reader = __atomic_load_n(&shared->reader, __ATOMIC_SEQ_CST);
-    uint32_t slot = 1u;
-    while (slot == front || slot == reader) ++slot;
-    return slot;
-}
-
 /* With independent decode and overlay producers, a slot is also reserved before
  * writing. Recheck front, whole-field pin, and zero-copy beam pin after winning the
  * reservation. Uses Dekker SEQ_CST ordering against video0_beam.h (which stores
