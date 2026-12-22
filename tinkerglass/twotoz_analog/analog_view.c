@@ -974,11 +974,11 @@ static void stop_beam_mode(struct v0_beam_state *beam)
     v0_beam_stop(beam, shared_canvas ? &shared_canvas->beam : NULL);
 }
 
-static void start_beam_mode(struct v0_beam_state *beam, unsigned fixed_height, int mode)
+static void start_beam_mode(struct v0_beam_state *beam, unsigned fixed_height, int mode, int margin_us)
 {
     stop_beam_mode(beam);
     if (mode <= 0 || mode >= 3 || !V0.active || !shared_canvas) return;
-    v0_beam_start_mode(beam, fixed_height, mode, &shared_canvas->beam);
+    v0_beam_start_mode(beam, fixed_height, mode, margin_us, &shared_canvas->beam);
     beam->frames = shared_canvas->frames;
     if (canvas_event >= 0 && v0_beam_worker_start(beam, canvas_event,
                                                   &shared_canvas->beam, &shared_canvas->front) == 0)
@@ -1056,6 +1056,7 @@ static int run_video0_loop(struct menu_start *start, int lock_fd)
         vm_init(&vm, logo);
         vm.m.display_mode = session.low_latency;
         vm.m.lock_ppm = session.lock_ppm;
+        vm.m.margin_us = session.margin_us;
         vm.m.phaselock_hz = fixed_height == 288u ? 50 : fixed_height ? 60 : 0;
         vm_lease_ready(&vm);   /* the lease, once taken, claims the 5D press */
     }
@@ -1208,7 +1209,10 @@ static int run_video0_loop(struct menu_start *start, int lock_fd)
         /* Settle menu edits before switching workers. Never restart on loss of lock. */
         unsigned requested = fixed_height;
 #ifndef RK_NO_RAVEN_MENU
-        if (vm.ready) session.lock_ppm = vm.m.lock_ppm;   /* at once: the worker only clamps with it */
+        if (vm.ready) {
+            session.lock_ppm = vm.m.lock_ppm;
+            session.margin_us = vm.m.margin_us;
+        }
         if (vm.ready && !vm.open && session.low_latency != vm.m.display_mode) {
             session.low_latency = rk_latency_normalize(vm.m.display_mode);
             requested = session.low_latency == RK_LAT_PHASELOCK ?
@@ -1234,10 +1238,11 @@ static int run_video0_loop(struct menu_start *start, int lock_fd)
             beam_height = 0;
             use_beam = fixed_height ? RK_LAT_BEAM : RK_LAT_JIT;
             if (V0.active && shared_canvas) {
-                if (fixed_height) start_beam_mode(&beam, fixed_height, use_beam);
+                if (fixed_height) start_beam_mode(&beam, fixed_height, use_beam, session.margin_us);
                 else start_jit_mode(&jit);
             }
         }
+        __atomic_store_n(&beam.margin_us, session.margin_us, __ATOMIC_RELAXED);
         __atomic_store_n(&beam.most_ppm, session.lock_ppm, __ATOMIC_RELAXED);
         if (native_frame) {
             unsigned mode = 2;
@@ -1277,7 +1282,7 @@ static int run_video0_loop(struct menu_start *start, int lock_fd)
                     else stop_beam_mode(&beam);
                 } else {
                     if (use_beam == 3) start_jit_mode(&jit);
-                    else start_beam_mode(&beam, fixed_height, use_beam);
+                    else start_beam_mode(&beam, fixed_height, use_beam, session.margin_us);
                 }
             }
         }
@@ -1318,7 +1323,7 @@ static int run_video0_loop(struct menu_start *start, int lock_fd)
                 }
                 if (use_beam && shared_canvas && (!aspect.crop || fixed_height)) {
                     if (use_beam == 3) start_jit_mode(&jit);
-                    else start_beam_mode(&beam, fixed_height, use_beam);
+                    else start_beam_mode(&beam, fixed_height, use_beam, session.margin_us);
                 }
             }
             struct timespec now = {0};

@@ -561,8 +561,8 @@ static u32 g_gateb_cfg;        /* <ipc>/gateb: 1 = arm gate B after a tune (stop
 #define SB_POOL    (CAP_URBS + SB_N)      /* 80 shared slots: 32 in USB + up to 48 in FM ring */
 static u32 g_stream_modes;
 static inline u32 ld_acq(const u32 *p) { return __atomic_load_n(p, __ATOMIC_ACQUIRE); }
-static int g_usb_kib = 16;       /* set-usb-blocks 8|16 (G3 menu): 8 is ~0.5 ms less delay for twice the USB blocks */
-static int g_short_blocks = -1;  /* <ipc>/short_blocks overrides it: 2 = 8 KiB (~0.53 ms), 1 = 16 KiB (~1.07 ms), 0 = 32 KiB */
+static int g_usb_kib = 16;       /* set-usb-blocks 4|8|16 (G3 menu): each halving doubles the block rate */
+static int g_short_blocks = -1;  /* <ipc>/short_blocks overrides it: 3 = 4 KiB, 2 = 8 KiB (~0.53 ms), 1 = 16 KiB (~1.07 ms), 0 = 32 KiB */
 #define SB_HDR     32u
 #define SB_MAGIC   0x31424b52u   /* RKB1 */
 static struct usbdevfs_urb g_urb[CAP_URBS];
@@ -3305,7 +3305,7 @@ static void write_status(void)
  *   set-color 0|1 | live on|off
  *   set-gain auto|stock|<dB> | set-search-hold 0|1 | set-fast-gain 0|1 | set-dc-cal 0|1 |
  *   set-picture auto|sharp|rescue
- *   set-usb-blocks 8|16       KiB, G3 only */
+ *   set-usb-blocks 4|8|16       KiB, G3 only */
 static void handle_line_cmd(const char *line)
 {
     if (streq(line, "cp-status")) {
@@ -3435,7 +3435,8 @@ static void handle_line_cmd(const char *line)
         u32 next_bw = rk_bw_code(g_bw_mode, g_bw20_cap);
         if (S.mode == MODE_ANALOG && next_bw != g_bw_cur) (void)apply_bw(next_bw);
     } else if (starts_with(line, "set-usb-blocks ")) {
-        const int kib = parse_u32(line + 15, NULL) == 8u ? 8 : 16;
+        const u32 requested = parse_u32(line + 15, NULL);
+        const int kib = requested == 4u || requested == 8u ? (int)requested : 16;
         if (kib != g_usb_kib) {
             g_usb_kib = kib;
             /* the main loop starts the stream again, with the new size */
@@ -3783,9 +3784,10 @@ int c_main(int argc, char **argv)
                     continue;
                 }
                 /* all four chains as IQ8X4 records; the hook checks rate and layout first.
-                 * The N3 always uses 8 KiB USB blocks, the G3 the menu's choice: 8 KiB doubles the
-                 * block-boundary drains, and at 20 MHz the Sparrow2 has the least room for them. */
-                int blocks = g_short_blocks >= 0 ? g_short_blocks : !g_bw20_cap || g_usb_kib == 8 ? 2 : 1;
+                 * The N3 always uses 8 KiB USB blocks, the G3 the menu's choice: 8/4 KiB double/quadruple
+                 * the drains relative to 16 KiB, and at 20 MHz the Sparrow2 has the least room for them. */
+                int blocks = !g_bw20_cap ? 2 : g_usb_kib == 4 ? 3 : g_usb_kib == 8 ? 2 : 1;
+                if (g_short_blocks >= 0) blocks = g_short_blocks;
                 st_rel(&g_stream_modes, g_s2_bench_modes | rk_fm_block_mode(caps, blocks));
                 if (g_agc_src.have && !g_agc_src.sent) {
                     struct odji_rsp rsp;

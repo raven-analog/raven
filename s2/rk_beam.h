@@ -510,6 +510,7 @@ struct rk_beam_pacer {
     uint8_t  cur_late;
     int32_t  last_third_lead;
     int32_t  last_mid_lead;
+    int32_t  lock_margin_us;      /* requested PhaseLock floor, zero selects the default */
     int32_t  aim_lead_us;         /* adaptive elastic target lead (us) */
     uint32_t phase_shift_us;      /* desired +delta_us shift of VSync (0..period_us-1) */
     uint32_t bad_windows;
@@ -548,7 +549,36 @@ static inline double rk_beam_pll_most(const struct rk_beam_pacer *p)
 /* The aim before late stripes raise it. */
 static inline int32_t rk_beam_base_aim(const struct rk_beam_pacer *p)
 {
-    return p->race_far ? RK_BEAM_LOCK_AIM_US : RK_BEAM_AIM_LEAD_US;
+    if (!p->race_far) return RK_BEAM_AIM_LEAD_US;
+    return p->lock_margin_us ? p->lock_margin_us : RK_BEAM_LOCK_AIM_US;
+}
+
+/* Worker-owned. Repeated menu snapshots must not undo the adaptive increase. */
+static inline void rk_beam_set_margin(struct rk_beam_pacer *p, int32_t us)
+{
+    if (!p->race_far) return;
+    if (us < 400 || us > RK_BEAM_LOCK_AIM_US || us % 200) us = RK_BEAM_LOCK_AIM_US;
+    if (us == rk_beam_base_aim(p)) return;
+    p->lock_margin_us = us;
+    p->aim_lead_us = us;
+    p->clean_windows = 0;
+}
+
+/* The target is observed AFTER scaling. Only the two lowest settings need
+ * a shorter pre-write guard. Keep at least 100 us above the flush threshold. */
+static inline uint32_t rk_beam_write_guard(const struct rk_beam_pacer *p)
+{
+    int32_t goal = rk_beam_base_aim(p);
+    if (goal >= 800) return RK_BEAM_ACTIVE_LEAD_US;
+    return goal == 600 ? 450u : RK_BEAM_POST_FLUSH_LEAD_US + 100u;
+}
+
+static inline int32_t rk_beam_acquire_min(const struct rk_beam_pacer *p)
+{
+    int32_t goal = rk_beam_base_aim(p);
+    if (goal >= RK_BEAM_LOCK_AIM_US) return RK_BEAM_INIT_OK_MIN_US;
+    int32_t guard = (int32_t)rk_beam_write_guard(p);
+    return goal - 100 > guard ? goal - 100 : guard;
 }
 
 static inline void rk_beam_pacer_set_phaselock(struct rk_beam_pacer *p, int on)
@@ -586,7 +616,8 @@ static inline void rk_beam_pacer_set_init_window(struct rk_beam_pacer *p, unsign
 
 static inline void rk_beam_pacer_set_aim(struct rk_beam_pacer *p, int32_t aim_us)
 {
-    if (aim_us < RK_BEAM_AIM_MIN_US) aim_us = RK_BEAM_AIM_MIN_US;
+    int32_t floor_us = p->race_far ? rk_beam_base_aim(p) : RK_BEAM_AIM_MIN_US;
+    if (aim_us < floor_us) aim_us = floor_us;
     if (aim_us > RK_BEAM_AIM_MAX_US) aim_us = RK_BEAM_AIM_MAX_US;
     p->aim_lead_us = aim_us;
 }
@@ -693,7 +724,7 @@ static inline int rk_safe_window(struct rk_beam_pacer *p, int32_t period)
     p->last_mid_lead = sorted[6];
     /* One or two late fields in twelve are hiccups: they cost their own rows, not a larger margin
      * for every field after them. The third-lowest lead says when it is more than that. */
-    if (p->window_lates && p->phase_aligned && sorted[2] < (int32_t)RK_BEAM_ACTIVE_LEAD_US) {
+    if (p->window_lates && p->phase_aligned && sorted[2] < (int32_t)rk_beam_write_guard(p)) {
         rk_beam_pacer_set_aim(p, p->aim_lead_us + RK_BEAM_ADAPT_UP_STEP);
         p->clean_windows = 0;
     } else if (++p->clean_windows >= 45u) {
@@ -702,7 +733,7 @@ static inline int rk_safe_window(struct rk_beam_pacer *p, int32_t period)
         p->clean_windows = 0;
     }
     p->window_lates = 0;
-    int32_t lo = p->phase_aligned ? RK_BEAM_ACTIVE_LEAD_US : RK_BEAM_INIT_OK_MIN_US;
+    int32_t lo = p->phase_aligned ? (int32_t)rk_beam_write_guard(p) : rk_beam_acquire_min(p);
     int32_t hi = rk_safe_max_lead(p, period);
     /* A cluster of late fields is no lost phase while the middle of the window is in place. */
     p->phase_aligned = (sorted[2] >= lo && sorted[2] <= hi) ||
@@ -736,7 +767,7 @@ static inline double rk_safe_predict(struct rk_beam_pacer *p, int32_t period, do
         p->acquisition_dir = 0;
     } else {
         double ahead = forward - (rk_safe_max_lead(p, period) - p->aim_lead_us);
-        double back = reverse - (p->aim_lead_us - RK_BEAM_INIT_OK_MIN_US);
+        double back = reverse - (p->aim_lead_us - rk_beam_acquire_min(p));
         /* Cross products also cover zero headroom. Allow a second
          * for slew and estimation uncertainty before changing route. */
         double slack = faster * slower;
@@ -761,7 +792,7 @@ static inline double rk_safe_predict(struct rk_beam_pacer *p, int32_t period, do
 
 /* One-shot scheduling only. Unsigned subtraction tolerates timestamp wrap. */
 static inline uint32_t rk_safe_start_wait(uint32_t now, uint32_t ready, uint32_t ns,
-                                          unsigned height, uint32_t rows, uint32_t delay)
+                                          unsigned height, uint32_t rows, uint32_t delay, uint32_t aim_us)
 {
     uint32_t period = (ns + 500u) / 1000u;
     if (!rows || !ready || (height != 240u && height != 288u) ||
@@ -770,7 +801,7 @@ static inline uint32_t rk_safe_start_wait(uint32_t now, uint32_t ready, uint32_t
     uint32_t age = now - ready;
     if (age > 2u * period) return 0;
     uint32_t blank = RK_BEAM_BLANK_ROWS * period / rows;
-    return (3u * period + RK_BEAM_LOCK_AIM_US - blank - age - delay % period) % period;
+    return (3u * period + aim_us - blank - age - delay % period) % period;
 }
 
 /* Commit a field observation into the pacing window (FastLock init_window during acquisition,

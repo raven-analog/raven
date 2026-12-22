@@ -182,7 +182,7 @@ def test_bw20_and_rescue_integration_invariants():
     ui_c = (MOD_DIR / "ui" / "raven_ui.c").read_text(encoding="utf-8")
 
     # 1. Qualified-only 20 MHz enablement + G3 4-chain swap + safe 1-tick stride probe
-    assert "if (g_cfg.layout == LAYOUT_G3) info[2] |= RK_FM_CAP_BW20 << 8;" in hook
+    assert "if (g_cfg.layout == LAYOUT_G3) info[2] |= (RK_FM_CAP_BW20 | RK_FM_CAP_4K_BLOCK) << 8;" in hook
     assert "bw != 4u && !(bw == 5u && g_cfg.layout == LAYOUT_G3)" in hook
     assert "code_swap(G3_L1C_RX_COUNT, G3_RX_COUNT_STOCK, G3_RX_COUNT_ALL)" in hook
     assert "REG32(g_cfg.slot[2]) == 5u) ? 1u : 2u" in hook
@@ -198,10 +198,13 @@ def test_bw20_and_rescue_integration_invariants():
     # 3. The local receiver only accepts manual bandwidth selection.
     assert "RK_BW_MODE_AUTO" not in daemon
     assert "Auto Rescue" not in ui_c
-    # The USB block size: 16 KiB unless the G3's experimental page says 8, always 8 KiB on the N3.
+    # The USB block size: 16 KiB unless the G3's experimental page says 4 or 8, always 8 KiB on the N3.
     assert "static int g_usb_kib = 16;" in daemon and 'starts_with(line, "set-usb-blocks ")' in daemon
-    assert "!g_bw20_cap || g_usb_kib == 8 ? 2 : 1" in daemon
+    assert "!g_bw20_cap ? 2 : g_usb_kib == 4 ? 3 : g_usb_kib == 8 ? 2 : 1" in daemon
     assert "set-usb-blocks %d" in view and "set-usb-blocks %d" in menu
+    assert "RK_FM_4K_BLOCK_FLAG" in hook and "requested == 4u" in daemon
+    assert "RAVEN_EXP_MARGIN" in menu and '"Scanout margin"' in ui_c
+    assert "session.margin_us" in view and "rk_margin_next" in menu
     assert "c->rf_bw = 1;" in conf
     assert "rf_bw=%s" in conf
     assert "set-bw %s" in view

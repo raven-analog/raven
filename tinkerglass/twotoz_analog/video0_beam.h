@@ -213,6 +213,7 @@ struct v0_beam_state {
     struct rk_pll_trim pll;
     struct v0_beam_cmd pend_cmd;
     double pll_trim_req, hold_ppm, applied_ppm;
+    int margin_us;                      /* viewer -> worker, atomic after startup */
     int most_ppm;                       /* the menu's largest trim; the viewer writes it (atomic) */
     unsigned transition;
     uint64_t modeset_us;
@@ -503,7 +504,7 @@ static int v0_beam_fixed_start(struct v0_beam_state *beam, unsigned height)
         uint32_t period = (corrected + 500u) / 1000u;
         uint32_t offset = v0_start_delay[beam->transition] + period - margin;
         uint32_t wait = rk_safe_start_wait((uint32_t)v0_now_us(), ready, corrected, height,
-                                           beam->set_v, offset);
+                                           beam->set_v, offset, (uint32_t)rk_beam_base_aim(&beam->pacer));
         if (wait) usleep(wait);
     }
     V0.timing_modified = 1;
@@ -513,7 +514,7 @@ static int v0_beam_fixed_start(struct v0_beam_state *beam, unsigned height)
            check[V0_T_H] == beam->set_h && check[V0_T_V] == beam->set_v;
 }
 
-static void v0_beam_start_mode(struct v0_beam_state *beam, unsigned fixed_height, int mode,
+static void v0_beam_start_mode(struct v0_beam_state *beam, unsigned fixed_height, int mode, int margin_us,
                                const struct rk_beam_ring *ring)
 {
     *beam = (struct v0_beam_state){ .clock_fd = -1, .cmd_fd = -1, .pipe_wr = -1,
@@ -525,6 +526,8 @@ static void v0_beam_start_mode(struct v0_beam_state *beam, unsigned fixed_height
     rk_beam_pacer_set_init_window(&beam->pacer, RK_BEAM_INIT_WINDOW_FIELDS);
     if (mode == 1) beam->pacer.phase_aligned = 1u;
     rk_beam_pacer_set_phaselock(&beam->pacer, fixed_height != 0u);
+    beam->margin_us = margin_us;
+    rk_beam_set_margin(&beam->pacer, margin_us);
     v0_bilinear_rows_reset(&beam->scale_cache[0]);
     v0_bilinear_rows_reset(&beam->scale_cache[1]);
     v0_bilinear_map_init(&v0_bilinear_filter_g, v0_width);
@@ -922,6 +925,7 @@ static void v0_beam_stage_stripe(struct v0_beam_state *beam, struct rk_beam_ring
 
 static void v0_beam_update(struct v0_beam_state *beam, struct rk_beam_ring *ring, unsigned height)
 {
+    rk_beam_set_margin(&beam->pacer, __atomic_load_n(&beam->margin_us, __ATOMIC_RELAXED));
     const double most_ppm = __atomic_load_n(&beam->most_ppm, __ATOMIC_RELAXED);
     beam->pacer.pll_most_ppm = most_ppm > beam->pll.max_ppm ? beam->pll.max_ppm : most_ppm;
     if (beam->clock_fd < 0 || !ring || beam->failed) return;
@@ -1192,7 +1196,7 @@ static void v0_beam_update(struct v0_beam_state *beam, struct rk_beam_ring *ring
                 unsigned win_top = has_write ? write_top : top;
                 unsigned win_bot = has_write ? write_bot : bottom;
                 uint64_t target = rk_beam_target_window(&beam->clock, now, win_top, win_bot,
-                                                        RK_BEAM_ACTIVE_LEAD_US, max_start);
+                                                        rk_beam_write_guard(&beam->pacer), max_start);
                 /* In phase, the VSync that latches the front comes after this stripe, so a front
                  * pushed at the end of the last field is never active yet here. PhaseLock may
                  * still write ahead of that VSync: the panel is not reading the front, and the
@@ -1233,7 +1237,7 @@ static void v0_beam_update(struct v0_beam_state *beam, struct rk_beam_ring *ring
             unsigned win_top = has_write ? write_top : top;
             unsigned win_bot = has_write ? write_bot : bottom;
             uint64_t target = rk_beam_target_window(&beam->clock, now, win_top, win_bot,
-                                                    RK_BEAM_ACTIVE_LEAD_US, max_start);
+                                                    rk_beam_write_guard(&beam->pacer), max_start);
             if (!target) {
                 target = beam->clock.edge_us + ((now - beam->clock.edge_us) / beam->clock.period_us) * beam->clock.period_us;
                 /* Just before a VSync the missed scan is the one after it: with the scan before as
@@ -1271,7 +1275,7 @@ static void v0_beam_update(struct v0_beam_state *beam, struct rk_beam_ring *ring
 
         now = v0_now_us();
         if (has_write && !rk_beam_can_write_lead(&beam->clock, beam->target, now,
-                                                 write_top, write_bot, RK_BEAM_ACTIVE_LEAD_US)) {
+                                                 write_top, write_bot, rk_beam_write_guard(&beam->pacer))) {
             if (beam->fixed_height) {
                 /* Too late for this scan: these rows keep the last field for one refresh. The
                  * front, the clock fit and the stripes after it stay as they are. */

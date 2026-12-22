@@ -263,6 +263,21 @@ int main(void) {
     struct rk_beam_pacer wide = {0};
     rk_beam_pacer_init(&wide);
     rk_beam_pacer_set_phaselock(&wide, 1);
+    assert(rk_beam_base_aim(&wide) == 1200);
+    rk_beam_set_margin(&wide, 400);
+    assert(wide.aim_lead_us == 400 && rk_beam_write_guard(&wide) > RK_BEAM_POST_FLUSH_LEAD_US);
+    wide.phase_aligned = 1;
+    for (unsigned i = 0; i < 12; ++i) {
+        rk_beam_pacer_note_late_field(&wide, 300);
+        rk_safe_window(&wide, 16683);
+    }
+    assert(wide.aim_lead_us == 400 + RK_BEAM_ADAPT_UP_STEP);
+    rk_beam_set_margin(&wide, 400);
+    assert(wide.aim_lead_us == 600);
+    rk_beam_pacer_reset_signal(&wide);
+    assert(wide.aim_lead_us == 400);
+    rk_beam_set_margin(&wide, 1200);
+    assert(wide.aim_lead_us == 1200 && rk_beam_write_guard(&wide) == RK_BEAM_ACTIVE_LEAD_US);
     wide.pll_fit_ppm = 59.0;
     wide.phase_aligned = 1;
     int32_t most = rk_safe_max_lead(&wide, 16683);
@@ -285,11 +300,11 @@ int main(void) {
         unsigned period = h == 240 ? 16683 : 20000;
         simulate_safe(period);
         uint32_t wait = rk_safe_start_wait(100u, UINT32_MAX - 899u, period * 1000u,
-                                           h, 1200u, 350u);
+                                           h, 1200u, 350u, RK_BEAM_LOCK_AIM_US);
         assert(wait < period);
         assert((wait + 1000u + 350u + 16u * period / 1200u) % period == RK_BEAM_LOCK_AIM_US);
-        assert(!rk_safe_start_wait(100000u, 1u, period * 1000u, h, 1200u, 0u));
-        assert(!rk_safe_start_wait(1000u, 999u, period * 1000u, 528u - h, 1200u, 0u));
+        assert(!rk_safe_start_wait(100000u, 1u, period * 1000u, h, 1200u, 0u, RK_BEAM_LOCK_AIM_US));
+        assert(!rk_safe_start_wait(1000u, 999u, period * 1000u, 528u - h, 1200u, 0u, RK_BEAM_LOCK_AIM_US));
         writes_count = restores = 0;
         rk_beam_pacer_init(&safe.pacer);
         rk_beam_pacer_set_pll(&safe.pacer, 1);
@@ -438,7 +453,7 @@ int main(void) {
     struct rk_beam_ring ring = {0};
     ring.slot_gen[0] = 1u;
     struct v0_beam_state beam = {0};
-    v0_beam_start_mode(&beam, 0, 2, NULL);
+    v0_beam_start_mode(&beam, 0, 2, 1200, NULL);
     beam.clock_fd = 10;
     beam.frames = slots;
     beam.front = &front;
@@ -483,7 +498,7 @@ int main(void) {
     struct rk_beam_ring hring = {0};
     hring.slot_gen[0] = 1u;
     struct v0_beam_state hbeam = {0};
-    v0_beam_start_mode(&hbeam, 0, 2, NULL);
+    v0_beam_start_mode(&hbeam, 0, 2, 1200, NULL);
     hbeam.clock_fd = 10;
     hbeam.frames = slots;
     hbeam.pacer.phase_aligned = 1u;

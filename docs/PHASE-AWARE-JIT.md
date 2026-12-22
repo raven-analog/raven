@@ -69,8 +69,12 @@ initial estimate, never a reason to repeat the write.
 Every four fields after the first twelve, use the third-lowest per-field
 lead from an overlapping twelve-field window. Subtract the estimated phase
 travel while returning from the applied trim to the filtered camera rate.
-Use a ±75 µs deadband on the predicted residual. The 1,200 µs target
-(`RK_BEAM_LOCK_AIM_US`) is the floor. Three late fields in twelve add margin
+Use a ±75 µs deadband on the predicted residual. On G3, **Receiver > Experimental >
+Scanout margin** sets the PhaseLock target floor from 0.4 to 1.2 ms in 0.2 ms
+steps (default 1.2 ms, `scanout_us` in `analog.conf`). Changes apply live.
+At 0.4 and 0.6 ms the pre-write guard is 350 and 450 µs respectively.
+Other settings keep 600 µs. The post-flush threshold stays at 250 µs.
+Smaller margins can leave some rows a refresh behind. Three late fields in twelve add margin
 and 45 clean updates remove 100 µs. One or two late fields are hiccups and
 only cost their own rows.
 The previous hard-resync policy is excluded from PhaseLock decisions.

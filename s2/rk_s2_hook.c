@@ -1148,7 +1148,8 @@ __attribute__((noinline)) static void run_iq_stream_blk(void *dev, uint32_t ant_
                               uint32_t decim, int continuous)
 {
     const uint32_t requested_modes = decim & (RK_FM_ASYNC_USB_FLAG | RK_FM_DMA_HALVES_FLAG | RK_FM_BENCH_FLAG |
-                                              RK_FM_IQ8X4_FLAG | RK_FM_SHORT_BLOCK_FLAG | RK_FM_TINY_BLOCK_FLAG);
+                                              RK_FM_IQ8X4_FLAG | RK_FM_SHORT_BLOCK_FLAG | RK_FM_TINY_BLOCK_FLAG |
+                                              RK_FM_4K_BLOCK_FLAG);
     /* one gain for all four receivers, as upstream tinkerglass does for IQ8X4 (hook.c fg_frame) */
     const uint32_t fast = (decim & RK_FM_FAST_GAIN_FLAG) != 0;
     if (ant_sel != 3u || fmt != RK_FMT_FM_S8 || !(decim & RK_FM_IQ8X4_FLAG) || !cfg_ok()) {
@@ -1570,7 +1571,7 @@ RK_COLD static void rk_sdr_task(void *arg)
             /* fast gain needs the held window and the profile's gain words + table */
             if (RK_GAIN_CHAINS != 0u && RK_SEARCH_BR != 0u) info[2] |= RK_FM_CAP_FAST_GAIN << 8;
             /* 20 MHz pair-averaged IQ8X4 path is only qualified/advertised on G3 layout. */
-            if (g_cfg.layout == LAYOUT_G3) info[2] |= RK_FM_CAP_BW20 << 8;
+            if (g_cfg.layout == LAYOUT_G3) info[2] |= (RK_FM_CAP_BW20 | RK_FM_CAP_4K_BLOCK) << 8;
             info[3] = XTASK_GET_TICK();
             memcpy(&info[4], k_profile_id, 32);
             send_rsp(opened, CMD_INFO, ST_OK, info, sizeof(info));

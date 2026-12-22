@@ -224,6 +224,7 @@ static void vm_sync_conf(struct view_menu *vm)
     vm->m.display_mode = vm->conf.low_latency;
     vm->m.lock_ppm = vm->conf.lock_ppm;
     vm->m.usb_kib = vm->conf.usb_kib;
+    vm->m.margin_us = vm->conf.margin_us;
 }
 
 /* --- actions ---------------------------------------------------------------------------- */
@@ -586,8 +587,10 @@ static void vm_exp_key(struct view_menu *vm, enum vm_key k)
     }
     if (vm->exp_sel == RAVEN_EXP_LOCK_PPM) {
         vm->m.lock_ppm = vm->conf.lock_ppm = rk_lock_ppm_next(vm->conf.lock_ppm, k == VM_LEFT ? -1 : 1);
+    } else if (vm->exp_sel == RAVEN_EXP_MARGIN) {
+        vm->m.margin_us = vm->conf.margin_us = rk_margin_next(vm->conf.margin_us, k == VM_LEFT ? -1 : 1);
     } else {
-        vm->m.usb_kib = vm->conf.usb_kib = vm->conf.usb_kib == 8 ? 16 : 8;
+        vm->m.usb_kib = vm->conf.usb_kib = rk_usb_kib_next(vm->conf.usb_kib, k == VM_LEFT ? -1 : 1);
         snprintf(cmd, sizeof cmd, "set-usb-blocks %d\n", vm->conf.usb_kib);
         vm_rx_send(cmd);
     }

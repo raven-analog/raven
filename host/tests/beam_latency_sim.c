@@ -127,7 +127,7 @@ static void v0_scale_nv12_span_bilinear_cached(const uint8_t *, const uint8_t *,
 static struct { const char *name; double value; } par[] = {
     {"height", 240}, {"secs", 60}, {"warm", 1}, {"seed", 1}, {"ppm", 0}, {"phase", -1},
     {"worker_jitter", 40}, {"vsync_jitter", 60}, {"vsync_stalls", 0.005}, {"vsync_gap", 0},
-    {"block_kib", 8}, {"trim_ppm", 100}, {"stalls", 0}, {"stall_max", 3000}, {"fades", 0}, {"fade_us", 3000}, {"viewer_early", 0},
+    {"margin_us", 1200}, {"block_kib", 8}, {"trim_ppm", 100}, {"stalls", 0}, {"stall_max", 3000}, {"fades", 0}, {"fade_us", 3000}, {"viewer_early", 0},
 };
 static double get(const char *name)
 {
@@ -367,11 +367,12 @@ int main(int argc, char **argv)
     V0.timing_ready = 1;
     V0H.timing_set = set_timing;
     V0H.timing_get = get_timing;
-    v0_beam_start_mode(&beam, 0, 2, &ring);
+    v0_beam_start_mode(&beam, 0, 2, (int)get("margin_us"), &ring);
     beam.clock_fd = 10;
     beam.frames = calloc(RK_BEAM_CANVAS_SLOTS, sizeof *beam.frames);
     rk_beam_pacer_set_pll(&beam.pacer, 1);
     rk_beam_pacer_set_phaselock(&beam.pacer, 1);
+    rk_beam_set_margin(&beam.pacer, beam.margin_us);
     beam.pll.max_ppm = 300.0;
     beam.most_ppm = (int)get("trim_ppm");
     now_us = 1.0;

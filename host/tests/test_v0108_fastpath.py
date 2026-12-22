@@ -925,7 +925,7 @@ int main(void)
 
 
 def test_ultra_low_latency_beam_and_tiny_usb_blocks(tmp_path):
-    """Verify 8 KiB USB block negotiation, backwards-compat fallback, 4-line beam stripes,
+    """Verify 4/8/16 KiB USB block negotiation, backwards-compat fallback, 8-line beam stripes,
     and tighter beam-pacer initial/drift bounds."""
     code = r'''
 #include <assert.h>
@@ -935,9 +935,15 @@ def test_ultra_low_latency_beam_and_tiny_usb_blocks(tmp_path):
 
 int main(void)
 {
-    /* 1. 8 KiB / 16 KiB / 32 KiB USB block negotiation & backwards compatibility */
+    /* 1. 4 KiB / 8 KiB / 16 KiB / 32 KiB USB block negotiation & backwards compatibility */
     uint32_t caps_full = RK_FM_CAP_SHORT_BLOCK | RK_FM_CAP_TINY_BLOCK;
     uint32_t caps_old  = RK_FM_CAP_SHORT_BLOCK;
+    uint32_t caps_g3 = caps_full | RK_FM_CAP_4K_BLOCK;
+    assert(rk_fm_block_bytes(rk_fm_block_mode(caps_g3, 3)) == 4096u);
+    assert(rk_fm_block_bytes(rk_fm_block_mode(caps_g3, 2)) == 8192u);
+    assert(rk_fm_block_bytes(rk_fm_block_mode(caps_full, 3)) == 8192u);
+    assert(rk_fm_block_bytes(rk_fm_block_mode(caps_old, 3)) == 16384u);
+    assert(rk_fm_block_bytes(rk_fm_block_mode(0u, 3)) == 32768u);
     assert(rk_fm_block_bytes(rk_fm_block_mode(caps_full, 2)) == 8192u);
     assert(rk_fm_block_bytes(rk_fm_block_mode(caps_full, 1)) == 16384u);
     assert(rk_fm_block_bytes(rk_fm_block_mode(caps_full, 0)) == 32768u);

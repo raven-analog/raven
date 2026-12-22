@@ -407,8 +407,12 @@ void raven_draw_experimental(tg_ui *ui, const raven_model *m, int sel)
     row(ui, MENU_X, y, MENU_W, ROW_H, "Sync trim", ppm,          /* PhaseLock only */
         ROW_CHOICE, sel == RAVEN_EXP_LOCK_PPM, m->display_mode == 4 ? RV_TEXT : RV_MUTED); y += ROW_H;
     row(ui, MENU_X, y, MENU_W, ROW_H, "USB blocks",
-        m->usb_kib == 8 ? "8 KiB (Lower latency)" : "16 KiB (Standard)",
+        m->usb_kib == 4 ? "4 KiB (Fastest)" : m->usb_kib == 8 ? "8 KiB (Lower latency)" : "16 KiB (Standard)",
         ROW_CHOICE, sel == RAVEN_EXP_USB_KIB, RV_TEXT); y += ROW_H;
+    char margin[24];
+    snprintf(margin, sizeof margin, "%d.%d ms", m->margin_us / 1000, (m->margin_us / 100) % 10);
+    row(ui, MENU_X, y, MENU_W, ROW_H, "Scanout margin", margin,
+        ROW_CHOICE, sel == RAVEN_EXP_MARGIN, m->display_mode == 4 ? RV_TEXT : RV_MUTED); y += ROW_H;
     hint(ui, MENU_X, y + 24, MENU_W, "‹ › change   BACK receiver");
 }
 #endif

@@ -99,13 +99,16 @@ In v0.1.05 the reader wakes the demod thread with a futex on publication.
 Set `/dev/raven-analog/low_latency_jobs` to `0` before starting the daemon
 to compare with the 250 us polling loop. Independently, set
 `/dev/raven-analog/short_blocks` to `0` to compare with legacy 32 KiB transfers.
-The N3 uses 8 KiB. The G3 uses 16 KiB, or 8 KiB with **Receiver >
-Experimental > USB blocks** (`usb_kib` in `analog.conf`), about 0.5 ms less delay. The file
-overrides both: `2` is 8 KiB, `1` is 16 KiB. Verify `usb_block_bytes`; it is 32768
-on legacy hooks. Compare `gap_overrun` between 8 and 16 KiB at 20 MHz, where the
-Sparrow2 has the least room.
-At 15.36 MS/s the payload takes 0.531, 1.065 or 2.131 ms to collect. Measure CPU,
-gaps and CP overruns because the shorter transfers double the block rate.
+The N3 uses 8 KiB. On the G3, **Receiver > Experimental > USB blocks**
+(`usb_kib` in `analog.conf`) offers 16 (default), 8 and 4 KiB. Changing it
+restarts the stream. The `short_blocks` file overrides the menu (1 = 16,
+2 = 8, 3 = 4 KiB). Check `usb_block_bytes` for the negotiated size. A 4 KiB
+request falls back to 8, 16 or 32 KiB according to the radio's capabilities.
+At 15.36 MS/s, collecting the payload takes 1.065, 0.531 or 0.265 ms at
+16, 8 or 4 KiB. Each halving doubles the block rate. Compare CPU, CP overruns,
+`st_gap_overrun`, frame rate and backlog at 20 MHz before reducing the margin.
+Test NTSC and PAL at 1.2 ms first, then lower **Scanout margin** one step
+at a time. Watch for late rows, tearing and changes in p99 under fades.
 Check `busy_skipped` in view.stats while testing VIDEO0 contention. A busy
 field gets one retry only if a buffer returns within 2 ms.
 (Since C4 there is no job queue: the name is kept, and `jobs_evicted` and
@@ -131,7 +134,7 @@ exercise a lower stock row. Toggle the option off for the baseline.
 ### Goggles block queue (latency)
 
 Every 16 KiB block waiting in the daemon's ring before the sync stage takes it is
-about 1.07 ms of delay on the screen (8 KiB: 0.53 ms). `analog.status` reports, per second,
+about 1.07 ms of delay on the screen (8 KiB: 0.53 ms, 4 KiB: 0.26 ms). `analog.status` reports, per second,
 `st_queue_age_avg_us` / `st_queue_age_max_us` (USB arrival to the sync stage)
 and `st_queue_blocks_max`; `bench.status` has the totals since start
 (`queue_age_*`, shown by `bench.py` under `pipeline_timings.queue_age`). When

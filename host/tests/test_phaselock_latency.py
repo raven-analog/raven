@@ -45,10 +45,17 @@ def sim(tmp_path_factory):
 
 @pytest.mark.parametrize("height", [240, 288])
 def test_age(sim, height):
-    """8 KiB blocks save half a block's time."""
-    for block_kib, limit in ((8, 3.2), (16, 3.7)):
+    """Smaller blocks reduce collection time with the default margin."""
+    for block_kib, limit in ((4, 3.0), (8, 3.2), (16, 3.7)):
         for r in sim(height=height, phase=4000, warm=20, secs=60, block_kib=block_kib):
             assert r["p99"] < limit and not r["late"] and r["aim"] == 1200, (block_kib, r)
+
+
+@pytest.mark.parametrize("height", [240, 288])
+def test_experimental_margin(sim, height):
+    """Late rows can raise the aim above the requested floor without losing the front."""
+    for r in sim(height=height, phase=4000, trim_ppm=200, warm=20, secs=60, block_kib=4, margin_us=400):
+        assert 400 <= r["aim"] < 1200 and r["p50"] < 2.5 and not r["lost"], r
 
 
 @pytest.mark.parametrize("height", [240, 288])
