@@ -195,32 +195,6 @@ static inline void rk_canvas_video0_bench(struct rk_canvas_shared *shared, uint6
     }
 }
 
-static inline uint32_t rk_video_level(float v, float low, float high)
-{
-    if (v < low) v = low;
-    if (v > high) v = high;
-    return (uint32_t)(v + 0.5f);
-}
-
-/* Compose the decoder's analog YUV to RGB matrix with the VIDEO0 limited-range
- * BT.709 RGB to YUV matrix. Pack one full-resolution Y, U and V for line scaling. */
-static inline uint32_t rk_video_yuv(float y, float u, float v)
-{
-    uint32_t luma = rk_video_level(16.0f + 219.140625f * y - 29.38776f * u - 37.48998f * v, 16, 235);
-    uint32_t cb = rk_video_level(128.0f + 260.53230f * u + 20.24660f * v, 16, 240);
-    uint32_t cr = rk_video_level(128.0f + 19.89199f * u + 186.2118f * v, 16, 240);
-    return luma | cb << 8 | cr << 16;
-}
-
-/* Only the producer reserves slots in this three-slot display queue. The reader
- * can move its pin only to the current front, which is always excluded. */
-static inline unsigned rk_field_work_slot(int front, int reader)
-{
-    unsigned slot = (unsigned)(front + 1) % RK_CANVAS_SLOTS;
-    if ((int)slot == reader) slot = (slot + 1u) % RK_CANVAS_SLOTS;
-    return slot;
-}
-
 /* One writer and one reader. The writer never touches a published or pinned slot. */
 static inline uint32_t rk_canvas_writable(const struct rk_canvas_shared *shared)
 {

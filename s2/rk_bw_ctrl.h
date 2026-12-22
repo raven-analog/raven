@@ -4,6 +4,9 @@
  *
  * Keeps RF bandwidth selection (10 MHz vs 20 MHz vs Auto-Rescue fallback) separable from
  * CVBS picture filtering so each can be benchmarked and qualified independently.
+ *
+ * The daemon only uses the two manual modes. Nothing calls rk_bw_ctrl_tick outside the host
+ * tests, so there is no automatic fallback on the goggles.
  */
 #ifndef RK_BW_CTRL_H
 #define RK_BW_CTRL_H
@@ -16,7 +19,7 @@ enum {
 };
 
 enum {
-    RK_BW_MODE_10M  = 0, /* Manual 10 MHz Rescue (default until 20 MHz is HW-qualified) */
+    RK_BW_MODE_10M  = 0, /* Manual 10 MHz Rescue */
     RK_BW_MODE_20M  = 1, /* Manual 20 MHz (qualified profiles only; 10 MHz otherwise) */
     RK_BW_MODE_AUTO = 2, /* 20 MHz with hysteresis/dwell fallback to 10 MHz Rescue */
 };

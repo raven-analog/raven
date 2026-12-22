@@ -12,7 +12,6 @@
 
 #include <stdint.h>
 
-#define RK_BEAM_WIDTH              640u
 #define RK_BEAM_ROWS               8u
 #define RK_BEAM_SLOTS              32u
 #define RK_BEAM_CANVAS_SLOTS       5u
@@ -689,10 +688,10 @@ static inline void rk_beam_pacer_note_late_field(struct rk_beam_pacer *p, int32_
  * shortens it while racing. A stripe must start RK_BEAM_AFTER_US after that scan passed its rows
  * (~0.6 ms), and one USB block spreads the leads of a field over ~1.1 ms. When the camera's clock
  * takes most of the trim, getting down from there would take minutes: then under half a period, so
- * that the short way is down. A front already racing gets some hysteresis. */
+ * that the short way is down. A front already racing is never given up for that. */
 static inline int32_t rk_safe_max_lead(const struct rk_beam_pacer *p, int32_t period)
 {
-    int32_t most = rk_beam_pll_most(p) - p->pll_fit_ppm >= 40.0
+    int32_t most = p->phase_aligned || rk_beam_pll_most(p) - p->pll_fit_ppm >= 40.0
         ? period - (int32_t)RK_BEAM_AFTER_US - 2000 : period / 2 + p->aim_lead_us - 600;
     return p->phase_aligned ? most + 350 : most;
 }

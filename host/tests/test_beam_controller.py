@@ -243,9 +243,33 @@ int main(void) {
     for (uint64_t i = 1; i < 400; ++i) {
         uint64_t seen = i * 16683u + 1000u + (i % 7 == 0 ? 20u : 150u + i % 5 * 90u);
         v0_beam_vsync_seen(&vs, 16683u, seen);
-        assert(vs.est_edge <= seen);
-        if (i > 8) assert(vs.stable >= 4u && seen - vs.est_edge < 700u);
+        uint64_t edge = v0_beam_vsync_edge(&vs);
+        assert(edge <= seen);
+        if (i > 8) assert(vs.stable >= 4u && seen - edge < 700u);
     }
+    /* One wakeup at a wrong time moves neither the edge nor the lock. */
+    for (unsigned off = 1000; off < 16000; off += 1000) {
+        memset(&vs, 0, sizeof vs);
+        for (uint64_t i = 1; i < 60; ++i) {
+            uint64_t sync = 1000000u + i * 16683u;
+            v0_beam_vsync_seen(&vs, 16683u, sync + 60u);
+            if (i == 30) v0_beam_vsync_seen(&vs, 16683u, sync + off);
+            uint64_t seen = i == 30 ? sync + off : sync + 60u, edge = v0_beam_vsync_edge(&vs);
+            assert(edge <= seen);
+            if (i > 8) assert(vs.stable >= 4u && (edge - sync < 200u || edge + 16683u - sync < 200u));
+        }
+    }
+    /* A front that races from a large lead is not given up because the clock fit drifts. */
+    struct rk_beam_pacer wide = {0};
+    rk_beam_pacer_init(&wide);
+    rk_beam_pacer_set_phaselock(&wide, 1);
+    wide.pll_fit_ppm = 59.0;
+    wide.phase_aligned = 1;
+    int32_t most = rk_safe_max_lead(&wide, 16683);
+    wide.pll_fit_ppm = 61.0;
+    assert(rk_safe_max_lead(&wide, 16683) == most);
+    wide.phase_aligned = 0;
+    assert(rk_safe_max_lead(&wide, 16683) < 16683 / 2 + 1000);
     /* A fade at the start of a field keeps the camera's rate, a lasting loss does not. */
     uint32_t unlocked = 0;
     assert(!rk_beam_rate_expired(&unlocked, 1));

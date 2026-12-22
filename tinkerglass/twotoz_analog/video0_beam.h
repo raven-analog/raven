@@ -287,7 +287,7 @@ static void v0_beam_vsync_seen(struct v0_beam_vsync *s, uint32_t period, uint64_
             s->stable = 0;
             s->bad_delta = 0;
             s->est_edge = now;
-        } else {
+        } else if (s->est_edge + period <= now) {
             s->est_edge += period;
         }
     } else {
@@ -301,10 +301,14 @@ static void v0_beam_vsync_seen(struct v0_beam_vsync *s, uint32_t period, uint64_
         }
         s->bad_delta = 0;
     }
-    /* A wakeup earlier than the tracked edge leaves the estimate just ahead of now. The worker
-     * takes an edge in the future for a lost clock and drops the front: the edge has been. */
-    if (s->est_edge > now) s->est_edge = now;
     s->previous = now;
+}
+
+/* The edge for the worker. A wakeup a little earlier than the tracked edge leaves the estimate just
+ * ahead of now, and the worker takes an edge in the future for a lost clock: it has been. */
+static uint64_t v0_beam_vsync_edge(const struct v0_beam_vsync *s)
+{
+    return s->est_edge > s->previous ? s->previous : s->est_edge;
 }
 
 /* The previous worker is joined before another starts. Separate stock→matched
@@ -404,7 +408,7 @@ static void *v0_beam_clock_thread(void *arg)
         }
 
         struct v0_beam_clock_msg msg = {
-            .clock = { vs.stable >= 4u ? vs.est_edge : 0u, period, w[9], blank },
+            .clock = { vs.stable >= 4u ? v0_beam_vsync_edge(&vs) : 0u, period, w[9], blank },
             .ack_gen = ack_gen,
             .ack_ok = ack_ok,
             .cur_h = w[4],
@@ -561,12 +565,6 @@ static void v0_beam_start_mode(struct v0_beam_state *beam, unsigned fixed_height
         return;
     }
     beam->clock_thread_up = 1;
-}
-
-static void v0_beam_start(struct v0_beam_state *beam, int allow_panel_sync)
-{
-    (void)allow_panel_sync;
-    v0_beam_start_mode(beam, 0, 2, NULL);
 }
 
 static void v0_beam_release_front(struct v0_beam_state *beam)
@@ -1061,9 +1059,12 @@ static void v0_beam_update(struct v0_beam_state *beam, struct rk_beam_ring *ring
         __atomic_store_n(&ring->enabled, 1u, __ATOMIC_RELEASE);
     }
 
+    /* PhaseLock skips stripes without an edge from the last two periods (rk_beam_can_write_lead), so
+     * the front would stand still: one missed VSync is fine, after that whole fields. */
     if (beam->clock.edge_us == 0u || now < beam->clock.edge_us ||
-        now - beam->clock.edge_us > 10u * beam->clock.period_us) {
+        now - beam->clock.edge_us > (beam->fixed_height ? 3u : 10u) * beam->clock.period_us) {
         if (beam->fixed_height) {
+            while (rk_beam_peek(ring)) rk_beam_consume(ring);
             v0_beam_lose_front(beam, ring, RK_BEAM_LOST_CLOCK);
             rk_beam_pacer_reset_signal(&beam->pacer);
         }
@@ -1287,6 +1288,7 @@ static void v0_beam_update(struct v0_beam_state *beam, struct rk_beam_ring *ring
                 if (end != height) continue;
                 beam->target = 0;
                 beam->completed_us = beam->syncing_since = now;
+                __atomic_add_fetch(&ring->shown, 1u, __ATOMIC_RELAXED);
                 if (v0_finish_field(beam)) {
                     v0_beam_handle_window_decision(beam, ring, height);
                     if (!beam->front) return;

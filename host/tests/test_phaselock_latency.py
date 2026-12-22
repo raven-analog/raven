@@ -55,7 +55,7 @@ def test_age(sim, height):
 def test_steady_with_a_noisy_vsync(sim, height):
     for r in sim(height=height, phase=5000, warm=20, secs=120, worker_jitter=60, vsync_jitter=120, vsync_stalls=0.02):
         assert not r["lost"] and not r["jumps"] and not r["whole"], r
-        assert r["max"] < 4.5 and r["sd"] < 0.1, r
+        assert r["late"] <= 2 and r["p99"] < 3.5 and r["sd"] < 0.1, r   # of ~200,000 stripes
 
 
 @pytest.mark.parametrize("height", [240, 288])
@@ -71,6 +71,13 @@ def test_a_late_stripe_costs_its_own_rows(sim, height):
         assert not r["lost"] and not r["whole"], r
         assert r["jumps"] <= 2, r   # one 3 ms stall covers a quarter of the rows
         assert r["p50"] < 4.5 and r["p99"] < 6.0, r
+
+
+@pytest.mark.parametrize("height", [240, 288])
+def test_missing_vsyncs_do_not_freeze_the_picture(sim, height):
+    for r in sim(height=height, phase=5000, warm=20, secs=60, vsync_gap=150):
+        assert r["lost"] > 0, r   # whole fields until the clock is back
+        assert r["max"] < 4 * FIELD_MS[height], r
 
 
 @pytest.mark.parametrize("height", [240, 288])

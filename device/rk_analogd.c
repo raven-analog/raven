@@ -555,10 +555,9 @@ static u32 g_gateb_cfg;        /* <ipc>/gateb: 1 = arm gate B after a tune (stop
 /* Reserve space for legacy firmware. Each URB requests one negotiated FM block directly
  * into a slot from the unified 80-slot USB + FM ring pool (32 USB URBs + 48 FM-ring slots =
  * same 2.5 MB RAM as separate buffers, zero-copy when a full block lands in one URB). */
-#define CAP_CHUNK  RK_FM_BLOCK_MAX
 #define CAP_URBS   32u
 #define SB_BYTES   RK_FM_BLOCK_MAX
-#define SB_N       48u                    /* ~51 ms at 16 KiB, ~102 ms at 32 KiB */
+#define SB_N       48u                    /* ~26 ms at 8 KiB, ~51 ms at 16 KiB */
 #define SB_POOL    (CAP_URBS + SB_N)      /* 80 shared slots: 32 in USB + up to 48 in FM ring */
 static u32 g_stream_modes;
 static inline u32 ld_acq(const u32 *p) { return __atomic_load_n(p, __ATOMIC_ACQUIRE); }
@@ -662,7 +661,7 @@ static void cap_cancel_all(void)
     g_cap_out_busy = 0;
 }
 
-#define SB_DEFAULT_BLOCKS 64u                 /* ~68 ms at 16 KiB, one request queued ahead */
+#define SB_DEFAULT_BLOCKS 64u                 /* ~34 ms at 8 KiB, one request queued ahead */
 static u32 g_usb_window_blocks = SB_DEFAULT_BLOCKS;
 static u64 g_usb_last_block_us;
 static struct {
@@ -673,8 +672,8 @@ static struct {
  * the decoder is behind is delay on the screen, but a skip throws samples away, so the limit
  * stays a last resort; the decoder keeps up instead (two decode workers, no field-end drain).
  * <ipc>/backlog_skip = 2..40 blocks sets it for A/B tests (6 tried 2026-12-13). */
-#define SB_SKIP_DEFAULT 24u                  /* ~26 ms at 16 KiB */
-#define SB_KEEP_DEFAULT 8u                   /* ~8.5 ms */
+#define SB_SKIP_DEFAULT 24u                  /* ~13 ms at 8 KiB */
+#define SB_KEEP_DEFAULT 8u                   /* ~4 ms at 8 KiB */
 #define SB_SKIP_US_DEFAULT 12000u            /* coherent source-age budget before overload skip (~23 @ 8 KiB, ~12 @ 16 KiB) */
 #define SB_KEEP_US_DEFAULT  4500u            /* retained window after an overload skip (~9 @ 8 KiB, ~5 @ 16 KiB) */
 #define SB_SHED_US_DEFAULT  8500u            /* unread input budget before shedding next field (~16 @ 8 KiB, ~8 @ 16 KiB) */
@@ -702,7 +701,6 @@ static u32 g_sk_events, g_sk_burst, g_sk_span_max_us, g_it_slow, g_it_max_us, g_
 static u64 g_rx_last_us;
 static void max_u32(u32 *v, u64 x) { if (x > 0xffffffffu) x = 0xffffffffu;
     if ((u32)x > __atomic_load_n(v, __ATOMIC_RELAXED)) __atomic_store_n(v, (u32)x, __ATOMIC_RELAXED); }
-#define SB_SHED       16u                    /* ~17 ms backlog before shedding a field */
 
 static int g_stream_want;
 static int g_reader_busy;
@@ -1218,28 +1216,14 @@ static int stream_pause(void)
  * go_digital and stop put the stock gains back.
  *
  * The loop runs on the hook's per-block level (FM-S8 info bits 16-23: 8 log2 of the mean |x|^2,
- * 0.376 dB a code, so ~20 log10 of the carrier's amplitude). After upstream's gain.h: it keeps
- * the levels of the last second as dB at a gain of 0, turns down at once by GAIN_FAST_DB when a
- * look clips, and otherwise changes only when the strongest levels kept sit far from GAIN_ROOM
- * under the clip: a change tears a field, and a quad moving close by swings 40 dB. */
+ * 0.376 dB a code, so ~20 log10 of the carrier's amplitude). The thresholds are in
+ * rk_smart_gain.h: a change tears a field, and a quad moving close by swings 40 dB. */
 #define GAIN_NONE      0x7fff
 #define GAIN_MIN       (-40)
 #define GAIN_MAX       30
 #define GAIN_TABLES    5u
 #define GAIN_STATE_G3  0x71248f40u    /* G3 1600 held search's state: 2; 1 opens a new window */
 #define GAIN_STATE_N3  0u             /* N3 0900: direct state poke trips L1C assert 0x232/0x2123; re-hold instead */
-#define GAIN_LOOK      (SAMPLE_RATE / 80u)   /* 12.5 ms between decisions */
-#define GAIN_SETTLE    (SAMPLE_RATE / 25u)   /* 40 ms: the change on its way: not counted */
-#define GAIN_FAST_SETTLE (SAMPLE_RATE / 64u)
-#define GAIN_HOLD      (SAMPLE_RATE / 16u)   /* 62.5 ms hold after a clip */
-#define GAIN_FAST      (SAMPLE_RATE / 1000u) /* clipped samples in a look: turn down now */
-#define GAIN_FAST_DB   9
-#define GAIN_CLIP_CODE 169u           /* ~63.5 dB: the level of a clipped carrier (171 seen) */
-#define GAIN_HIGH_DB   64             /* clipping starts above */
-#define GAIN_ROOM_DB   8              /* aim: the strongest levels this far under it */
-#define GAIN_FINE_DB   48             /* keep weak signals well above 8-bit quantization noise */
-#define GAIN_BINS      160
-#define GAIN_BIN0      (-60)          /* bins: dB at a gain of 0 */
 static const u32 k_gain_addr_g3[GAIN_TABLES] = { 0x71277468u, 0x712775a4u, 0x712776e0u, 0x7127781cu, 0x71277958u };
 static const u32 k_gain_addr_n3[GAIN_TABLES] = { 0x7127da2cu, 0x7127db68u, 0x7127dca4u, 0x7127dde0u, 0x7127df1cu };
 static const u32 *g_gain_addr = k_gain_addr_g3;
@@ -1355,7 +1339,7 @@ static int gain_initial(void)
     if (g_gain_mode == 2) return gain_clamp(g_gain_fixed);
     /* N3 (!g_gain_state): start at +20 dB so empty channels stay above the 1-LSB IQ8X4
      * noise floor (avoiding layout-probe repeated-record rejects) and distant VTXs start
-     * near optimal SNR; GAIN_FAST drops by 9 dB in 1 ms if a close VTX clips. */
+     * near optimal SNR; the loop turns down at once if a close VTX clips. */
     return !g_gain_state ? GAIN_MAX : 0;
 }
 
@@ -1901,13 +1885,6 @@ static void demod_publish(int f, u32 blocks, u64 rx_us)
     sti(&g_stream_synced, synced);
 }
 
-/* demod thread (Phase C3, the only path since C4): no prep thread and no job queue. It reads
- * g_sring itself, block by block (restarts, known gaps, the RX-away fence, AGC and beam-skew
- * bookkeeping), and feeds each block to the decoder where it lies (rk_cvbs_feed). The decoder
- * reads the lines' bytes from the ring slots, so a slot goes back to the reader (g_sr) only once
- * the decoder has released it: g_sr trails this thread's cursor by the line in progress and the
- * queued lines. When the stream stops and everything is consumed, the line in progress is ended
- * (rk_cvbs_feed_flush) so every slot returns. */
 /* How much later than the promptest block of the last seconds a block arrived. PhaseLock's lead
  * covers the worst of this in every field, so it is delay on the screen: the Sparrow2 waiting a
  * tick for its other tasks, USB scheduling, the reader's wakeup. */
@@ -1924,6 +1901,13 @@ static void usb_late_add(u64 first_sample, u64 rx_us, int restart)
     if (++n >= 4096u) { best = next; next = d; n = 1u; }   /* ~2 s: follow the two clocks' drift */
 }
 
+/* demod thread (Phase C3, the only path since C4): no prep thread and no job queue. It reads
+ * g_sring itself, block by block (restarts, known gaps, the RX-away fence, AGC and beam-skew
+ * bookkeeping), and feeds each block to the decoder where it lies (rk_cvbs_feed). The decoder
+ * reads the lines' bytes from the ring slots, so a slot goes back to the reader (g_sr) only once
+ * the decoder has released it: g_sr trails this thread's cursor by the line in progress and the
+ * queued lines. When the stream stops and everything is consumed, the line in progress is ended
+ * (rk_cvbs_feed_flush) so every slot returns. */
 #define FEED_FIFO 64u                      /* > SB_N: one entry per fed, unreleased block */
 static u32 g_feed_slot[FEED_FIFO];         /* ring index of fed block k (k % FEED_FIFO) */
 

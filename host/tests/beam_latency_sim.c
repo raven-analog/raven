@@ -126,7 +126,7 @@ static void v0_scale_nv12_span_bilinear_cached(const uint8_t *, const uint8_t *,
 /* ---- parameters ---- */
 static struct { const char *name; double value; } par[] = {
     {"height", 240}, {"secs", 60}, {"warm", 1}, {"seed", 1}, {"ppm", 0}, {"phase", -1},
-    {"worker_jitter", 40}, {"vsync_jitter", 60}, {"vsync_stalls", 0.005},
+    {"worker_jitter", 40}, {"vsync_jitter", 60}, {"vsync_stalls", 0.005}, {"vsync_gap", 0},
     {"block_kib", 8}, {"trim_ppm", 100}, {"stalls", 0}, {"stall_max", 3000}, {"fades", 0}, {"fade_us", 3000}, {"viewer_early", 0},
 };
 static double get(const char *name)
@@ -269,6 +269,7 @@ static void panel_vsync(void)
     seen_at = now_us + 30.0 + tail(get("vsync_jitter"));
     if (uniform() < get("vsync_stalls")) seen_at += 200.0 + uniform() * 2500.0;
     if (seen_at > now_us + period - 50.0) seen_at = now_us + period - 50.0;
+    if (now_us > warm_us && fmod(now_us, 5e6) < get("vsync_gap") * 1e3) seen_at = NEVER;   /* every 5 s */
     scan_seg = 0u;
     scan_at = now_us + (RK_BEAM_BLANK_ROWS + 15.0) * period / timing[V0_T_V];
     edge_at = now_us + period;
@@ -295,7 +296,7 @@ static void clock_thread(void)            /* v0_beam_clock_thread for one VSync 
     trim += d > RK_BEAM_PLL_STEP_PPM ? RK_BEAM_PLL_STEP_PPM : d < -RK_BEAM_PLL_STEP_PPM ? -RK_BEAM_PLL_STEP_PPM : d;
     beam.applied_ppm = beam.pll_clock_ppm = trim;
     struct v0_beam_clock_msg msg = {
-        .clock = { vsync.stable >= 4u ? vsync.est_edge : 0u, est_period, timing[V0_T_V], RK_BEAM_BLANK_ROWS },
+        .clock = { vsync.stable >= 4u ? v0_beam_vsync_edge(&vsync) : 0u, est_period, timing[V0_T_V], RK_BEAM_BLANK_ROWS },
         .cur_h = timing[V0_T_H], .cur_v = timing[V0_T_V],
     };
     memcpy(clock_msgs[clock_w & 255u], &msg, sizeof msg);

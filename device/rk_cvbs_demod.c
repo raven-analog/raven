@@ -200,7 +200,6 @@ static int g_pq_core = 2;
 static int g_pq_core = 0;
 #endif
 void rk_cvbs_set_pq_core(unsigned codes) { g_pq_core = (int)(codes > 40u ? 40u : codes); }
-#define RK_PQ_CLICK_W   0.02f        /* noise power one click per line adds (span^2 units) */
 #define RK_PQ_MIN_LINES 16u          /* lines a field needs for an estimate */
 static int g_pq_mode = 1, g_pq_force = -1;
 static struct {

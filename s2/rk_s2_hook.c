@@ -32,7 +32,6 @@
 #include "rk_m7_cache.h"
 #include "rk_stream_math.h"
 #include "demod_gen.h"     /* #includes the chosen s2/demods/<name>/demod.c (rk_demod.h contract) */
-#define RK_BENCH_METERS 1
 
 #include "profile_gen.h"   /* RK_PROFILE_ID, RK_AP_* symbol addresses (Thumb, bit0 = 1) */
 
@@ -344,7 +343,6 @@ RK_COLD static uint32_t set_bw_code(uint32_t bw)
 #define G3_DC_BASE           0x7120ebd4u
 #define G3_DC_STEP           0x1cu
 #define G3_DC_WORDS          8u
-#define G3_DC_STOCK          0x01000100u
 #define G3_DC_TRACK          0x00000100u
 #define RXDFE_POWER(i)       (0x52041038u + 0x1000u * (i))
 #define RXDFE_TICKS(i)       (0x520410b8u + 0x1000u * (i))

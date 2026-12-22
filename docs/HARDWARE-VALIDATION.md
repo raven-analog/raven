@@ -128,8 +128,8 @@ exercise a lower stock row. Toggle the option off for the baseline.
 
 ### Goggles block queue (latency)
 
-Every 16 KiB block waiting in the daemon's ring before the sync stage takes it is
-about 1.07 ms of delay on the screen. `analog.status` reports, per second,
+Every 8 KiB block waiting in the daemon's ring before the sync stage takes it is
+about 0.53 ms of delay on the screen (16 KiB: 1.07 ms). `analog.status` reports, per second,
 `st_queue_age_avg_us` / `st_queue_age_max_us` (USB arrival to the sync stage)
 and `st_queue_blocks_max`; `bench.status` has the totals since start
 (`queue_age_*`, shown by `bench.py` under `pipeline_timings.queue_age`). When

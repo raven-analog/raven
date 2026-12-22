@@ -1052,13 +1052,13 @@ static int v0_present_frame(const uint32_t *argb, const struct rk_nv12_pixels *n
     v0_t_overlay += t2 - t1;
     v0_t_sync += t3 - t2;
     uint64_t submit = started ? v0_now_us() : 0u;
+    uint64_t t4 = v0_now_us();
     pthread_mutex_lock(&V0.push_mu);
     pthread_mutex_lock(&V0.mu);
     b->state = beam_front ? V0_BEAM_FRONT : V0_QUEUED;
     b->seq = V0.pushed++;
     b->submit_us = submit;
     pthread_mutex_unlock(&V0.mu);
-    uint64_t t4 = v0_now_us();
     int r = V0H.push_frame(V0.disp, V0.plane, b->fb);
     pthread_mutex_unlock(&V0.push_mu);
     v0_t_push += v0_now_us() - t4;

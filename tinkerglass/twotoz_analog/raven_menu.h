@@ -95,7 +95,6 @@ enum { VM_SCR_MENU, VM_SCR_SCAN, VM_SCR_GRID, VM_SCR_LEAVE, VM_SCR_RX, VM_SCR_DI
 #define VM_AUTO_SHOW_MS    4000    /* Auto mode: minimum visibility duration (ms) */
 #define VM_AUTO_POOR_ENTER 45      /* Auto mode: show when signal_pct <= this */
 #define VM_AUTO_POOR_EXIT  58      /* Auto mode: hide (after hold) when signal_pct >= this */
-#define VM_NOVIDEO_MS      1000
 #define VM_SIGNAL_MS       500     /* Classic/Auto signal-only changes redraw at most this often */
 #define VM_RAPID_MS        250     /* Rapid OSD overlay rebuilds at most 4 Hz (telemetry stays 10 Hz) */
 
