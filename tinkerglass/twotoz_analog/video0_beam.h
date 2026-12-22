@@ -213,6 +213,7 @@ struct v0_beam_state {
     struct rk_pll_trim pll;
     struct v0_beam_cmd pend_cmd;
     double pll_trim_req, hold_ppm, applied_ppm;
+    int most_ppm;                       /* the menu's largest trim; the viewer writes it (atomic) */
     unsigned transition;
     uint64_t modeset_us;
     const struct rk_beam_ring *startup_ring;
@@ -519,7 +520,7 @@ static void v0_beam_start_mode(struct v0_beam_state *beam, unsigned fixed_height
     rk_beam_pacer_init(&beam->pacer);
     rk_beam_pacer_set_init_window(&beam->pacer, RK_BEAM_INIT_WINDOW_FIELDS);
     if (mode == 1) beam->pacer.phase_aligned = 1u;
-    beam->pacer.race_far = fixed_height != 0u;
+    rk_beam_pacer_set_phaselock(&beam->pacer, fixed_height != 0u);
     v0_bilinear_rows_reset(&beam->scale_cache[0]);
     v0_bilinear_rows_reset(&beam->scale_cache[1]);
     v0_bilinear_map_init(&v0_bilinear_filter_g, v0_width);
@@ -923,6 +924,8 @@ static void v0_beam_stage_stripe(struct v0_beam_state *beam, struct rk_beam_ring
 
 static void v0_beam_update(struct v0_beam_state *beam, struct rk_beam_ring *ring, unsigned height)
 {
+    const double most_ppm = __atomic_load_n(&beam->most_ppm, __ATOMIC_RELAXED);
+    beam->pacer.pll_most_ppm = most_ppm > beam->pll.max_ppm ? beam->pll.max_ppm : most_ppm;
     if (beam->clock_fd < 0 || !ring || beam->failed) return;
 
     struct v0_beam_clock_msg sample = {0};

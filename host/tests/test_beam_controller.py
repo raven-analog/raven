@@ -263,7 +263,7 @@ int main(void) {
         uint32_t wait = rk_safe_start_wait(100u, UINT32_MAX - 899u, period * 1000u,
                                            h, 1200u, 350u);
         assert(wait < period);
-        assert((wait + 1000u + 350u + 16u * period / 1200u) % period == 1600u);
+        assert((wait + 1000u + 350u + 16u * period / 1200u) % period == RK_BEAM_LOCK_AIM_US);
         assert(!rk_safe_start_wait(100000u, 1u, period * 1000u, h, 1200u, 0u));
         assert(!rk_safe_start_wait(1000u, 999u, period * 1000u, 528u - h, 1200u, 0u));
         writes_count = restores = 0;
@@ -327,6 +327,15 @@ int main(void) {
     route.phase_aligned = 0;
     route.pll_fit_ppm = 0;
     assert(rk_safe_max_lead(&route, 16683) == 13383 && rk_safe_max_lead(&route, 20000) == 16700);
+    /* The menu's larger trim, at most what the PLL has room for. */
+    route.last_third_lead = 13000;
+    route.phase_aligned = 1;
+    route.pll_most_ppm = 300;
+    assert(rk_safe_predict(&route, 16683, 40) == 300.0);
+    route.phase_aligned = 0;
+    route.pll_most_ppm = 0;
+    assert(rk_pll_trim_room(99.0, 0.5) == 300.0);
+    assert(rk_pll_trim_room(99.0, 0.98) > 200.0 && rk_pll_trim_room(99.0, 0.98) < 200.1);
     route.pll_fit_ppm = 80;   /* hardly any pull left to come down with */
     assert(rk_safe_max_lead(&route, 16683) == 16683 / 2 + 1000);
 

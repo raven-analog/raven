@@ -562,7 +562,7 @@ static u32 g_gateb_cfg;        /* <ipc>/gateb: 1 = arm gate B after a tune (stop
 #define SB_POOL    (CAP_URBS + SB_N)      /* 80 shared slots: 32 in USB + up to 48 in FM ring */
 static u32 g_stream_modes;
 static inline u32 ld_acq(const u32 *p) { return __atomic_load_n(p, __ATOMIC_ACQUIRE); }
-static int g_short_blocks = 2; /* 2 = auto (G3 16 KiB, N3 8 KiB), 3 = 8 KiB (~0.53 ms), 1 = 16 KiB (~1.07 ms), 0 = 32 KiB */
+static int g_short_blocks = 2; /* 2 = 8 KiB (~0.53 ms), 1 = 16 KiB (~1.07 ms), 0 = 32 KiB */
 #define SB_HDR     32u
 #define SB_MAGIC   0x31424b52u   /* RKB1 */
 static struct usbdevfs_urb g_urb[CAP_URBS];
@@ -691,6 +691,7 @@ static u64 g_q_total_n, g_q_total_sum_us, g_q_total_max_us;   /* since start, fo
 /* Bounded per-stage latency histograms (250 us bins, swapped to 0 each status second):
  * separates USB input queue age from CVBS decode backlog and demod iteration cost. */
 static u32 g_q_age_hist[RK_STAGE_HIST_BINS];
+static u32 g_usb_late_hist[RK_STAGE_HIST_BINS];
 static u32 g_dec_backlog_hist[RK_STAGE_HIST_BINS];
 static u32 g_demod_it_hist[RK_STAGE_HIST_BINS];
 /* Why the decoder skips (per status second, swapped to 0 by write_status):
@@ -2098,6 +2099,7 @@ static void demod_main(void)
         if (g_sig_seen < 64u) g_sig_seen++;
         next_abs = ab + ns;
         u64 rx_us = g_sring_rx_us[slot % SB_N];
+        if (rx_us) usb_late_add(ab, rx_us, pend_begin);
         if (g_beam_enabled && rx_us &&
             rk_beam_skew_add(&g_beam_skew, (double)ns * (1000000.0 / (double)SAMPLE_RATE), (double)rx_us) &&
             g_shared_canvas) {
@@ -2281,6 +2283,22 @@ static void dc_cal_set(u32 slow)
     if (!g_dc_slow_cfg && slow) return;
     struct odji_rsp rsp; u8 rb = 0;
     (void)s2_cmd(CMD_DC_CAL, slow ? 1u : 0u, 0, 0, 0, NULL, 0, &rsp, &rb, 1, 1000);
+}
+
+/* How much later than the promptest block of the last seconds a block arrived. PhaseLock's lead
+ * covers the worst of this in every field, so it is delay on the screen: the Sparrow2 waiting a
+ * tick for its other tasks, USB scheduling, the reader's wakeup. */
+static void usb_late_add(u64 first_sample, u64 rx_us, int restart)
+{
+    static s64 best, next;
+    static u32 n;
+    _Static_assert(SAMPLE_RATE == 15360000, "25 / 384 us a sample");
+    const s64 d = (s64)rx_us - (s64)(first_sample * 25u / 384u);
+    if (restart || !n) { best = next = d; n = 0u; }
+    if (d < best) best = d;
+    if (d < next) next = d;
+    __atomic_add_fetch(&g_usb_late_hist[rk_stage_hist_bin((u64)(d - best))], 1u, __ATOMIC_RELAXED);
+    if (++n >= 4096u) { best = next; next = d; n = 1u; }   /* ~2 s: follow the two clocks' drift */
 }
 
 /* The hook accepted this bandwidth. The N3 has no 20 MHz to compare with: its colour stays. */
@@ -3198,12 +3216,16 @@ static void write_status(void)
         p = p_str(p, "\nst_rx_gap3="); p = p_u64(p, __atomic_exchange_n(&g_rx_gap3, 0u, __ATOMIC_RELAXED));
         p = p_str(p, "\nst_rx_gap_max_us="); p = p_u64(p, __atomic_exchange_n(&g_rx_gap_max_us, 0u, __ATOMIC_RELAXED));
         {
-            u32 qh[RK_STAGE_HIST_BINS], bh[RK_STAGE_HIST_BINS], ih[RK_STAGE_HIST_BINS];
+            u32 qh[RK_STAGE_HIST_BINS], bh[RK_STAGE_HIST_BINS], ih[RK_STAGE_HIST_BINS], lh[RK_STAGE_HIST_BINS];
             for (unsigned i = 0; i < RK_STAGE_HIST_BINS; i++) {
                 qh[i] = __atomic_exchange_n(&g_q_age_hist[i], 0u, __ATOMIC_RELAXED);
+                lh[i] = __atomic_exchange_n(&g_usb_late_hist[i], 0u, __ATOMIC_RELAXED);
                 bh[i] = __atomic_exchange_n(&g_dec_backlog_hist[i], 0u, __ATOMIC_RELAXED);
                 ih[i] = __atomic_exchange_n(&g_demod_it_hist[i], 0u, __ATOMIC_RELAXED);
             }
+            p = p_str(p, "\nst_usb_late_p50_us="); p = p_u64(p, rk_stage_hist_pct_us(lh, RK_STAGE_HIST_BINS, RK_STAGE_HIST_STEP_US, 50u));
+            p = p_str(p, "\nst_usb_late_p95_us="); p = p_u64(p, rk_stage_hist_pct_us(lh, RK_STAGE_HIST_BINS, RK_STAGE_HIST_STEP_US, 95u));
+            p = p_str(p, "\nst_usb_late_p99_us="); p = p_u64(p, rk_stage_hist_pct_us(lh, RK_STAGE_HIST_BINS, RK_STAGE_HIST_STEP_US, 99u));
             p = p_str(p, "\nst_q_age_p50_us="); p = p_u64(p, rk_stage_hist_pct_us(qh, RK_STAGE_HIST_BINS, RK_STAGE_HIST_STEP_US, 50u));
             p = p_str(p, "\nst_q_age_p95_us="); p = p_u64(p, rk_stage_hist_pct_us(qh, RK_STAGE_HIST_BINS, RK_STAGE_HIST_STEP_US, 95u));
             p = p_str(p, "\nst_q_age_p99_us="); p = p_u64(p, rk_stage_hist_pct_us(qh, RK_STAGE_HIST_BINS, RK_STAGE_HIST_STEP_US, 99u));
@@ -3770,11 +3792,10 @@ int c_main(int argc, char **argv)
                     continue;
                 }
                 /* all four chains as IQ8X4 records; the hook checks rate and layout first.
-                 * On the G3, use 16 KiB USB blocks (1.06 ms) instead of 8 KiB (0.53 ms) at both
-                 * bandwidths: half the block-boundary drains and USB wakeups for up to 0.53 ms
-                 * more delay. The N3 keeps 8 KiB. short_blocks = 3 forces 8 KiB, for A/B. */
-                int blk_mode = (g_bw20_cap && g_short_blocks == 2) ? 1 : g_short_blocks;
-                st_rel(&g_stream_modes, g_s2_bench_modes | rk_fm_block_mode(caps, blk_mode));
+                 * 8 KiB USB blocks (0.53 ms) at both bandwidths: 0.5 ms less delay than 16 KiB for
+                 * twice the block-boundary drains and USB wakeups. short_blocks = 1 is 16 KiB, for
+                 * A/B: compare gap_overrun, above all at 20 MHz. */
+                st_rel(&g_stream_modes, g_s2_bench_modes | rk_fm_block_mode(caps, g_short_blocks));
                 if (g_agc_src.have && !g_agc_src.sent) {
                     struct odji_rsp rsp;
                     u32 e = 0;

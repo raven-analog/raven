@@ -339,7 +339,13 @@ void raven_draw_menu(tg_ui *ui, const raven_model *m, int sel)
     hint(ui, MENU_X, y + 24, MENU_W, "OK select   ‹ › change   BACK close");
 }
 
-#define RX_H (132 + (RAVEN_RX_COUNT + 1) * ROW_H + 24 + 80)
+#ifdef RK_N3
+#define RX_ROWS (RAVEN_RX_COUNT + 1)   /* the fixed Display row */
+#else
+#define RX_ROWS RAVEN_RX_COUNT
+#endif
+#define RX_H (132 + RX_ROWS * ROW_H + 24 + 80)
+_Static_assert(MENU_Y + RX_H <= TG_UI_H, "the receiver page fits the screen");
 #define DIAG_H (132 + 11 * 64 + 24 + 80)
 
 void raven_receiver_rows(int *top, int *bottom)
@@ -374,7 +380,11 @@ void raven_draw_receiver(tg_ui *ui, const raven_model *m, int sel)
         ? (pal ? "PhaseLock 50Hz (Low Latency)" : "PhaseLock 60Hz (Low Latency)")
         : "JIT 100Hz (Standard)";
     row(ui, MENU_X, y, MENU_W, ROW_H, "Display", lat_val,
-        ROW_CHOICE, sel == RAVEN_RX_DISPLAY, RV_TEXT);
+        ROW_CHOICE, sel == RAVEN_RX_DISPLAY, RV_TEXT); y += ROW_H;
+    char ppm[16];
+    snprintf(ppm, sizeof ppm, "%d ppm", m->lock_ppm);
+    row(ui, MENU_X, y, MENU_W, ROW_H, "Sync trim (experimental)", ppm,
+        ROW_CHOICE, sel == RAVEN_RX_LOCK_PPM, m->display_mode == 4 ? RV_TEXT : RV_MUTED);
 #endif
     y += ROW_H;
     row(ui, MENU_X, y, MENU_W, ROW_H, "Aspect ratio",

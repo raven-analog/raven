@@ -1055,6 +1055,7 @@ static int run_video0_loop(struct menu_start *start, int lock_fd)
 #endif
         vm_init(&vm, logo);
         vm.m.display_mode = session.low_latency;
+        vm.m.lock_ppm = session.lock_ppm;
         vm.m.phaselock_hz = fixed_height == 288u ? 50 : fixed_height ? 60 : 0;
         vm_lease_ready(&vm);   /* the lease, once taken, claims the 5D press */
     }
@@ -1207,6 +1208,7 @@ static int run_video0_loop(struct menu_start *start, int lock_fd)
         /* Settle menu edits before switching workers. Never restart on loss of lock. */
         unsigned requested = fixed_height;
 #ifndef RK_NO_RAVEN_MENU
+        if (vm.ready) session.lock_ppm = vm.m.lock_ppm;   /* at once: the worker only clamps with it */
         if (vm.ready && !vm.open && session.low_latency != vm.m.display_mode) {
             session.low_latency = rk_latency_normalize(vm.m.display_mode);
             requested = session.low_latency == RK_LAT_PHASELOCK ?
@@ -1236,6 +1238,7 @@ static int run_video0_loop(struct menu_start *start, int lock_fd)
                 else start_jit_mode(&jit);
             }
         }
+        __atomic_store_n(&beam.most_ppm, session.lock_ppm, __ATOMIC_RELAXED);
         if (native_frame) {
             unsigned mode = 2;
 #ifndef RK_NO_RAVEN_MENU

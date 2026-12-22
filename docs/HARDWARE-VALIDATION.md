@@ -99,8 +99,10 @@ In v0.1.05 the reader wakes the demod thread with a futex on publication.
 Set `/dev/raven-analog/low_latency_jobs` to `0` before starting the daemon
 to compare with the 250 us polling loop. Independently, set
 `/dev/raven-analog/short_blocks` to `0` to compare with legacy 32 KiB transfers.
-Verify `usb_block_bytes` is 16384 with a matching hook and 32768 on legacy.
-At 15.36 MS/s the payload takes 1.065 ms vs 2.131 ms to collect. Measure CPU,
+Verify `usb_block_bytes` is 8192 with a matching hook and 32768 on legacy.
+The default is 8192 on the G3 and the N3; `short_blocks=1` is 16384. Compare
+`gap_overrun` between those two at 20 MHz, where the Sparrow2 has the least room.
+At 15.36 MS/s the payload takes 0.531, 1.065 or 2.131 ms to collect. Measure CPU,
 gaps and CP overruns because the shorter transfers double the block rate.
 Check `busy_skipped` in view.stats while testing VIDEO0 contention. A busy
 field gets one retry only if a buffer returns within 2 ms.
@@ -359,6 +361,8 @@ Start with stable PAL/NTSC inputs and check `beam_fields`, `beam_late_stripes`,
 `beam_skew_ppm_x100`, `beam_field_ns` and `beam_overflow` with telemetry enabled.
 With PhaseLock also check `beam_lost_*` (why the race stopped) and, in the status,
 `st_beam_age_p50_us` and `st_beam_age_p99_us`: a steady picture has p99 close to p50.
+`st_usb_late_p50_us`, `_p95_us` and `_p99_us` show how much later than the promptest
+block the others arrive. PhaseLock waits for the worst of these in every field.
 A zero `beam_fields` count means the experiment did not complete a raced field.
 Measure optical delay at the top, middle and bottom of the picture. Verify
 cache visibility, field integrity, repeated retune, loss and reacquisition,

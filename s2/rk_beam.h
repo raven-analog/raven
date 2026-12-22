@@ -40,6 +40,7 @@
 #define RK_BEAM_INIT_WINDOW_FIELDS 12u
 #define RK_BEAM_AIM_MIN_US         1200
 #define RK_BEAM_AIM_LEAD_US        1600
+#define RK_BEAM_LOCK_AIM_US        1200   /* PhaseLock: a late stripe only costs its own rows */
 #define RK_BEAM_AIM_MAX_US         3200
 #define RK_BEAM_ADAPT_UP_STEP      200
 #define RK_BEAM_ADAPT_DOWN_STEP    100
@@ -543,7 +544,8 @@ struct rk_beam_pacer {
     uint8_t  init_window;         /* 0 = RK_BEAM_WINDOW_FIELDS; >0 = FastLock startup window */
     /* Optional media0_pll fractional clock-tracking state */
     int      acquisition_dir; /* signed pull, zero near the target */
-    int      race_far;        /* PhaseLock: large leads are raced too (rk_safe_max_lead) */
+    int      race_far;        /* PhaseLock: large leads are raced too (rk_safe_max_lead), smaller aim */
+    double   pll_most_ppm;    /* PhaseLock: the largest trim (menu, 100..300); 0 = 100 */
     int      pll_locked;
     double   pll_fit_ppm;         /* base static rate residual for current (h, v) vs camera */
     double   pll_trim_ppm;        /* target clock speed offset (+ = faster panel) */
@@ -558,6 +560,23 @@ static inline void rk_beam_pacer_init(struct rk_beam_pacer *p)
     p->cur_min_lead = INT32_MAX;
     p->aim_lead_us = RK_BEAM_AIM_LEAD_US;
     p->pll_gap_us = RK_BEAM_PLL_GAP0_US;
+}
+
+static inline double rk_beam_pll_most(const struct rk_beam_pacer *p)
+{
+    return p->pll_most_ppm > RK_BEAM_PLL_MOST_PPM ? p->pll_most_ppm : RK_BEAM_PLL_MOST_PPM;
+}
+
+/* The aim before late stripes raise it. */
+static inline int32_t rk_beam_base_aim(const struct rk_beam_pacer *p)
+{
+    return p->race_far ? RK_BEAM_LOCK_AIM_US : RK_BEAM_AIM_LEAD_US;
+}
+
+static inline void rk_beam_pacer_set_phaselock(struct rk_beam_pacer *p, int on)
+{
+    p->race_far = on;
+    p->aim_lead_us = rk_beam_base_aim(p);
 }
 
 static inline void rk_beam_pacer_set_pll(struct rk_beam_pacer *p, int locked)
@@ -623,7 +642,7 @@ static inline void rk_beam_pacer_reset_signal(struct rk_beam_pacer *p)
     p->pll_learnt_ppm = 0.0;
     p->pll_trim_ppm = p->pll_fit_ppm;
     p->pll_gap_us = RK_BEAM_PLL_GAP0_US;
-    p->aim_lead_us = RK_BEAM_AIM_LEAD_US;
+    p->aim_lead_us = rk_beam_base_aim(p);
 }
 
 static inline void rk_beam_pacer_begin_field(struct rk_beam_pacer *p)
@@ -673,7 +692,7 @@ static inline void rk_beam_pacer_note_late_field(struct rk_beam_pacer *p, int32_
  * that the short way is down. A front already racing gets some hysteresis. */
 static inline int32_t rk_safe_max_lead(const struct rk_beam_pacer *p, int32_t period)
 {
-    int32_t most = RK_BEAM_PLL_MOST_PPM - p->pll_fit_ppm >= 40.0
+    int32_t most = rk_beam_pll_most(p) - p->pll_fit_ppm >= 40.0
         ? period - (int32_t)RK_BEAM_AFTER_US - 2000 : period / 2 + p->aim_lead_us - 600;
     return p->phase_aligned ? most + 350 : most;
 }
@@ -711,7 +730,7 @@ static inline int rk_safe_window(struct rk_beam_pacer *p, int32_t period)
         p->clean_windows = 0;
     } else if (++p->clean_windows >= 45u) {
         int32_t aim = p->aim_lead_us - RK_BEAM_ADAPT_DOWN_STEP;
-        rk_beam_pacer_set_aim(p, aim < RK_BEAM_AIM_LEAD_US ? RK_BEAM_AIM_LEAD_US : aim);
+        rk_beam_pacer_set_aim(p, aim < rk_beam_base_aim(p) ? rk_beam_base_aim(p) : aim);
         p->clean_windows = 0;
     }
     p->window_lates = 0;
@@ -742,8 +761,9 @@ static inline double rk_safe_predict(struct rk_beam_pacer *p, int32_t period, do
      * acquisition, and only if both eligibility and settling improve. */
     double forward = e < 0 ? e + period : e;
     double reverse = period - forward;
-    double faster = RK_BEAM_PLL_MOST_PPM - p->pll_fit_ppm;
-    double slower = RK_BEAM_PLL_MOST_PPM + p->pll_fit_ppm;
+    const double most = rk_beam_pll_most(p);
+    double faster = most - p->pll_fit_ppm;
+    double slower = most + p->pll_fit_ppm;
     if (p->phase_aligned || forward <= 900 || reverse <= 900) {
         p->acquisition_dir = 0;
     } else {
@@ -768,8 +788,7 @@ static inline double rk_safe_predict(struct rk_beam_pacer *p, int32_t period, do
     double pull = rk_beam_absd(residual) <= 75.0 ? 0.0 :
                   2.0 * (residual + (residual < 0 ? 75.0 : -75.0));
     double cmd = p->pll_fit_ppm + pull;
-    return cmd > RK_BEAM_PLL_MOST_PPM ? RK_BEAM_PLL_MOST_PPM :
-           cmd < -RK_BEAM_PLL_MOST_PPM ? -RK_BEAM_PLL_MOST_PPM : cmd;
+    return cmd > most ? most : cmd < -most ? -most : cmd;
 }
 
 /* One-shot scheduling only. Unsigned subtraction tolerates timestamp wrap. */
@@ -783,7 +802,7 @@ static inline uint32_t rk_safe_start_wait(uint32_t now, uint32_t ready, uint32_t
     uint32_t age = now - ready;
     if (age > 2u * period) return 0;
     uint32_t blank = RK_BEAM_BLANK_ROWS * period / rows;
-    return (3u * period + RK_BEAM_AIM_LEAD_US - blank - age - delay % period) % period;
+    return (3u * period + RK_BEAM_LOCK_AIM_US - blank - age - delay % period) % period;
 }
 
 /* Commit a field observation into the pacing window (FastLock init_window during acquisition,

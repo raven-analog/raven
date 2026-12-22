@@ -127,7 +127,7 @@ static void v0_scale_nv12_span_bilinear_cached(const uint8_t *, const uint8_t *,
 static struct { const char *name; double value; } par[] = {
     {"height", 240}, {"secs", 60}, {"warm", 1}, {"seed", 1}, {"ppm", 0}, {"phase", -1},
     {"worker_jitter", 40}, {"vsync_jitter", 60}, {"vsync_stalls", 0.005},
-    {"stalls", 0}, {"stall_max", 3000}, {"fades", 0}, {"fade_us", 3000}, {"viewer_early", 0},
+    {"block_kib", 8}, {"trim_ppm", 100}, {"stalls", 0}, {"stall_max", 3000}, {"fades", 0}, {"fade_us", 3000}, {"viewer_early", 0},
 };
 static double get(const char *name)
 {
@@ -145,11 +145,10 @@ static double uniform(void)
 static double tail(double mean) { return -mean * log(1.0 - uniform()); }
 
 /* ---- state ---- */
-#define BLOCK_US   1064.6                /* 16 KiB of FM_S8 at 15.36 MS/s */
 #define SCALE_US   (1730.0 / V0_PANEL_H) /* a panel row, luma and chroma */
 #define TOP_LINES  22.0                  /* vertical blanking before the first row */
 static unsigned H;
-static double field_us, line_us, warm_us;
+static double field_us, line_us, warm_us, block_us;   /* block_us: a USB block of FM_S8 at 15.36 MS/s */
 static struct v0_beam_state beam;
 static struct rk_beam_ring ring;
 static struct v0_beam_vsync vsync;
@@ -174,9 +173,9 @@ static double shot_at(uint32_t field, unsigned y)
 static double row_decoded(uint32_t field, unsigned row)
 {
     double end = field * field_us + (TOP_LINES + row + 1u) * line_us + 6.0;
-    uint64_t block = (uint64_t)(end / BLOCK_US) + 1u;
+    uint64_t block = (uint64_t)(end / block_us) + 1u;
     if (block != block_no) {
-        double at = (double)block * BLOCK_US + 300.0 + tail(40.0);
+        double at = (double)block * block_us + 300.0 + tail(40.0);
         block_no = block;
         block_at = at > block_at ? at : block_at;
         block_rows = 0.0;
@@ -357,6 +356,7 @@ int main(int argc, char **argv)
     field_us = (H == 288u ? 20000.0 : 16683.35) * (1.0 + get("ppm") * 1e-6);
     line_us = field_us / (H == 288u ? 312.5 : 262.5);
     warm_us = get("warm") * 1e6;
+    block_us = (get("block_kib") * 1024.0 - 32.0) / 15.36;
     const double end_us = get("secs") * 1e6;
     age_max = (unsigned)(get("secs") * 61.0 * 36.0);
     ages = calloc(age_max, sizeof *ages);
@@ -370,7 +370,9 @@ int main(int argc, char **argv)
     beam.clock_fd = 10;
     beam.frames = calloc(RK_BEAM_CANVAS_SLOTS, sizeof *beam.frames);
     rk_beam_pacer_set_pll(&beam.pacer, 1);
-    beam.pacer.race_far = 1;
+    rk_beam_pacer_set_phaselock(&beam.pacer, 1);
+    beam.pll.max_ppm = 300.0;
+    beam.most_ppm = (int)get("trim_ppm");
     now_us = 1.0;
     if (!v0_beam_fixed_start(&beam, H)) return 3;
     ring.field_ns = (uint32_t)(field_us * 1000.0);

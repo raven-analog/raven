@@ -44,6 +44,14 @@ def sim(tmp_path_factory):
 
 
 @pytest.mark.parametrize("height", [240, 288])
+def test_age(sim, height):
+    """8 KiB blocks save half a block's time."""
+    for block_kib, limit in ((8, 3.2), (16, 3.7)):
+        for r in sim(height=height, phase=4000, warm=20, secs=60, block_kib=block_kib):
+            assert r["p99"] < limit and not r["late"] and r["aim"] == 1200, (block_kib, r)
+
+
+@pytest.mark.parametrize("height", [240, 288])
 def test_steady_with_a_noisy_vsync(sim, height):
     for r in sim(height=height, phase=5000, warm=20, secs=120, worker_jitter=60, vsync_jitter=120, vsync_stalls=0.02):
         assert not r["lost"] and not r["jumps"] and not r["whole"], r
@@ -60,7 +68,8 @@ def test_short_fades_keep_the_race(sim, height):
 def test_a_late_stripe_costs_its_own_rows(sim, height):
     for r in sim(height=height, phase=5000, warm=20, secs=120, stalls=0.001):
         assert r["late"] > 0, r
-        assert not r["lost"] and not r["whole"] and not r["jumps"], r
+        assert not r["lost"] and not r["whole"], r
+        assert r["jumps"] <= 2, r   # one 3 ms stall covers a quarter of the rows
         assert r["p50"] < 4.5 and r["p99"] < 6.0, r
 
 
@@ -71,6 +80,20 @@ def test_a_large_lead_is_raced_down(sim, height):
         for r in sim(height=height, phase=lead, secs=60):
             assert r["whole"] < 0.02 and not r["lost"] and r["jumps"] <= 1, (lead, r)
             assert r["p99"] < FIELD_MS[height] - 1.0, (lead, r)
+
+
+@pytest.mark.parametrize("height", [240, 288])
+def test_more_trim_settles_sooner(sim, height):
+    """The menu's experimental 100..300 ppm: the same latency once settled, sooner."""
+    for lead in (1000, 13000):
+        mean = {}
+        for ppm in (100, 200, 300):
+            runs = sim(height=height, phase=lead, secs=60, trim_ppm=ppm, ppm=30)
+            assert not any(r["lost"] for r in runs), (ppm, runs)
+            mean[ppm] = sum(r["mean"] for r in runs) / len(runs)
+        assert mean[300] < mean[200] < mean[100], (lead, mean)
+        settled = sim(height=height, phase=lead, warm=60, secs=90, trim_ppm=300, ppm=30)
+        assert all(r["max"] < 3.7 and r["sd"] < 0.1 for r in settled), (lead, settled)
 
 
 @pytest.mark.parametrize("height", [240, 288])

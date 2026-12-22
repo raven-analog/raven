@@ -64,6 +64,7 @@ typedef struct {
     int fusion_w[4];                          /* smoothed fusion weights 0..255 in fixed chain order */
     /* settings (analog.conf) */
     int aspect, topbar, scan_all, std_setting; /* std_setting 0 auto */
+    int lock_ppm;                              /* PhaseLock's largest clock trim (experimental) */
     int display_mode, display_state, phaselock_hz;                     /* saved display mode and live status */
     int picture;                               /* 0 auto, 1 sharp, 2 rescue */
     int rf_bw;                                 /* 0: 10 MHz, 1: 20 MHz */
@@ -100,7 +101,7 @@ enum raven_display_state { RAVEN_SYNCING, RAVEN_ACTIVE, RAVEN_FALLBACK, RAVEN_CR
 enum raven_rx_row {
     RAVEN_RX_STD, RAVEN_RX_PICTURE, RAVEN_RX_RF_BW,
 #ifndef RK_N3
-    RAVEN_RX_DISPLAY,
+    RAVEN_RX_DISPLAY, RAVEN_RX_LOCK_PPM,
 #endif
     RAVEN_RX_ASPECT,
     RAVEN_RX_DIAG, RAVEN_RX_ABOUT, RAVEN_RX_COUNT

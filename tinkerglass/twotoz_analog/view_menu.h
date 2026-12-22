@@ -374,7 +374,7 @@ static void *vm_thread(void *arg)
                          sc.locked != prev_sc.locked || sc.std != prev_sc.std || sc.dbm != prev_sc.dbm ||
                          m.std_setting != prev_m.std_setting || m.picture != prev_m.picture ||
                          m.rf_bw != prev_m.rf_bw || m.phaselock_hz != prev_m.phaselock_hz ||
-                         m.aspect != prev_m.aspect || m.display_mode != prev_m.display_mode || m.display_state != prev_m.display_state ||
+                         m.aspect != prev_m.aspect || m.display_mode != prev_m.display_mode || m.lock_ppm != prev_m.lock_ppm || m.display_state != prev_m.display_state ||
                          m.scan_all != prev_m.scan_all || memcmp(&d, &prev_d, sizeof d) != 0));
 
         uint32_t *px = vm->ui->px;

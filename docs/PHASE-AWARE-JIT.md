@@ -69,8 +69,8 @@ initial estimate, never a reason to repeat the write.
 Every four fields after the first twelve, use the third-lowest per-field
 lead from an overlapping twelve-field window. Subtract the estimated phase
 travel while returning from the applied trim to the filtered camera rate.
-Use a ±75 µs deadband on the predicted residual. The 1,600 µs target is
-the floor. Three late fields in twelve add margin and 45 clean updates remove
+Use a ±75 µs deadband on the predicted residual. The 1,200 µs target
+(`RK_BEAM_LOCK_AIM_US`) is the floor. Three late fields in twelve add margin and 45 clean updates remove
 100 µs. One or two are hiccups and only cost their own rows.
 The previous hard-resync policy is excluded from PhaseLock decisions.
 
@@ -106,6 +106,11 @@ still invalidate phase confidence. If the viewer pushed a whole field after
 the front, the front is off screen: give it up and arm a new one.
 
 Each front given up costs whole fields, a refresh later than the race.
+`Sync trim (experimental)` in the Receiver menu (`phaselock_ppm` in `analog.conf`)
+is the largest panel clock trim: 100 (default) to 300 ppm in steps of 25. More
+trim settles the phase sooner. The PLL fraction can limit it further. The slew
+stays 1 ppm a refresh.
+
 `beam_lost_phase`, `_signal`, `_clock`, `_covered` and `_stall` in the status
 count them by reason. `st_beam_age_p50_us` and `st_beam_age_p99_us` are the
 last second's time from a decoded row to its predicted scanout. They are not

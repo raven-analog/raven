@@ -60,6 +60,17 @@ int main(void) {
     rk_conf_parse(&c, "low_latency=3\n"); assert(c.low_latency == RK_LAT_JIT);
     rk_conf_parse(&c, "low_latency=4\n"); assert(c.low_latency == RK_LAT_PHASELOCK);
 
+    /* Experimental PhaseLock trim: 100 by default, 100..300 in steps of 25 */
+    rk_conf_parse(&c, NULL); assert(c.lock_ppm == 100);
+    rk_conf_parse(&c, ""); assert(c.lock_ppm == 100);
+    rk_conf_parse(&c, "phaselock_ppm=275\n"); assert(c.lock_ppm == 275);
+    rk_conf_parse(&c, "phaselock_ppm=290\n"); assert(c.lock_ppm == 275);
+    rk_conf_parse(&c, "phaselock_ppm=5000\n"); assert(c.lock_ppm == 100);
+    rk_conf_parse(&c, "phaselock_ppm=-25\n"); assert(c.lock_ppm == 100);
+    int ppm = 100;
+    for (int i = 1; i <= 8; i++) { ppm = rk_lock_ppm_next(ppm, 1); assert(ppm == 100 + 25 * i); }
+    assert(rk_lock_ppm_next(300, 1) == 100 && rk_lock_ppm_next(100, -1) == 300);
+
     /* Explicit osd_mode values */
     rk_conf_parse(&c, "osd_mode=classic\n"); assert(c.topbar == 2);
     rk_conf_parse(&c, "osd_mode=rapid\n");   assert(c.topbar == 3);
@@ -90,6 +101,7 @@ int main(void) {
     c.std = 2;
     c.scan_all = 1;
     c.rf_bw = 0;
+    c.lock_ppm = 225;
     assert(rk_remember_channel(&c, 4, 4, RK_BAND_FREQ[4][4], 1) == 1);
     assert(rk_remember_channel(&c, 0, 0, RK_BAND_FREQ[0][0], 0) == 0);
     assert(rk_remember_channel(&c, 0, 0, 5000, 1) == 0);
@@ -98,7 +110,7 @@ int main(void) {
     assert(rk_conf_load(&saved) == 0);
     assert(saved.locked && saved.band == 4 && saved.channel == 4 && saved.freq == RK_BAND_FREQ[4][4]);
     assert(saved.low_latency == RK_LAT_PHASELOCK && saved.aspect == 2 && saved.picture == 1);
-    assert(saved.std == 2 && saved.scan_all == 1 && saved.rf_bw == 0);
+    assert(saved.std == 2 && saved.scan_all == 1 && saved.rf_bw == 0 && saved.lock_ppm == 225);
     int modes[4] = { 2, 3, 1, 0 };
     for (int i = 0; i < 4; i++) {
         remove(conf_path); /* Windows rename() does not overwrite existing files */

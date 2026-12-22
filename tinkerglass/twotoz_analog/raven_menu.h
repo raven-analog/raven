@@ -222,6 +222,7 @@ static void vm_sync_conf(struct view_menu *vm)
     vm->m.picture = vm->conf.picture;
     vm->m.rf_bw = vm->conf.rf_bw;
     vm->m.display_mode = vm->conf.low_latency;
+    vm->m.lock_ppm = vm->conf.lock_ppm;
 }
 
 /* --- actions ---------------------------------------------------------------------------- */
@@ -542,6 +543,9 @@ static void vm_rx_change(struct view_menu *vm, int dir)
 #ifndef RK_N3
     case RAVEN_RX_DISPLAY:
         vm->m.display_mode = vm->conf.low_latency = rk_latency_next(vm->conf.low_latency, dir);
+        break;
+    case RAVEN_RX_LOCK_PPM:
+        vm->m.lock_ppm = vm->conf.lock_ppm = rk_lock_ppm_next(vm->conf.lock_ppm, dir);
         break;
 #endif
     case RAVEN_RX_ASPECT:
