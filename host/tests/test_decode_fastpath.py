@@ -5,13 +5,12 @@ import shutil
 import subprocess
 import sys
 
+import pytest
+
 ROOT = Path(__file__).resolve().parents[2]
 
 
-def test_exact_decode_kernels(tmp_path):
-    src = tmp_path / "exact_decode.c"
-    exe = tmp_path / "exact_decode"
-    src.write_text(r'''
+KERNELS_C = r'''
 #include <assert.h>
 #include <string.h>
 #include "rk_cvbs_demod.c"
@@ -68,17 +67,32 @@ static void test_short_lines(void)
     int16_t y[CVBS_OUT_W], k[CVBS_OUT_W], cp[CVBS_OUT_W], cq[CVBS_OUT_W];
     int16_t tail[8];
     const unsigned prefix_cases[] = {0, 1, 7, 8, 31, 127, 500, 639, 640};
-    for (int i = 0; i < 2052; ++i) lb[i] = (int16_t)((i * 3137u) % 20001u - 10000u);
+    /* kind 0: the general path; 1: |lb| <= 16382, the line's `small` path, at its bounds; 2: the
+     * FIR's largest output, 18193, general path */
+    for (int kind = 0; kind < 3; ++kind)
     for (int pal = 0; pal <= 1; ++pal) {
+        const int small = kind == 1, top = kind == 2 ? 18193 : 16382;
+        uint32_t seed = 11u + (uint32_t)pal;
+        for (int i = 0; i < 2052; ++i) {
+            seed = seed * 1664525u + 1013904223u;
+            lb[i] = kind == 0 ? (int16_t)((i * 3137u) % 20001u - 10000u)
+                  : (int16_t)(seed >> 30 ? ((seed >> 20) & 1u ? top : -top) : (int)((seed >> 8) % (2u * (unsigned)top + 1u)) - top);
+            if (kind == 2 && i) {             /* and its largest step between two samples, 18686 */
+                if (lb[i] - lb[i-1] > 18686) lb[i] = (int16_t)(lb[i-1] + 18686);
+                if (lb[i] - lb[i-1] < -18686) lb[i] = (int16_t)(lb[i-1] - 18686);
+            }
+        }
         fm_cvbs_init(&demod, 15360000u, 1);
         rk_fx_tables(&demod, 15360000u, pal);
+        assert(TN.ok && !TN.wide);
+        assert((RK_FX_SMALL_PEAK * 25939 / 256 + 1) * (int64_t)45964 / 32768 + 1 <= 16382);
         rk_fx_pixel(743.625f, 0.5f * 15360000.0f / (pal ? 4433618.75f : 3579545.45f),
                     TWO_PI_F * (pal ? 4433618.75f : 3579545.45f) / 15360000.0f,
                     0, &tail[0], &tail[1], &tail[2], &tail[3], &tail[4], &tail[5], &tail[6], &tail[7]);
         for (unsigned n = 0; n < sizeof(prefix_cases)/sizeof(prefix_cases[0]); ++n) {
             int prefix = (int)prefix_cases[n];
             rk_fx_comb_chroma(lb, TX.i0, TX.f0, TX.ip, TX.fp, TX.in, TX.fn,
-                              prefix, tail, TX.c, TX.s, y, k, cp, cq);
+                              prefix, tail, TX.c, TX.s, y, k, cp, cq, small);
             for (int x = 0; x < CVBS_OUT_W; ++x) {
                 int t = x >= prefix;
                 int32_t raw = rk_fx_lerp(lb, t ? tail[0] : TX.i0[x], t ? tail[1] : TX.f0[x]);
@@ -94,7 +108,7 @@ static void test_short_lines(void)
             /* Detail-disabled path may skip ccol without changing the other outputs. */
             int16_t y2[CVBS_OUT_W], p2[CVBS_OUT_W], q2[CVBS_OUT_W];
             rk_fx_comb_chroma(lb, TX.i0, TX.f0, TX.ip, TX.fp, TX.in, TX.fn,
-                              prefix, tail, TX.c, TX.s, y2, NULL, p2, q2);
+                              prefix, tail, TX.c, TX.s, y2, NULL, p2, q2, small);
             assert(!memcmp(y,y2,sizeof y) && !memcmp(cp,p2,sizeof cp) && !memcmp(cq,q2,sizeof cq));
         }
     }
@@ -133,9 +147,26 @@ int main(void)
     test_rotation();
     return 0;
 }
-''', encoding="utf-8")
+'''
+
+
+def _run(tmp_path, *target, runner=()):
+    src = tmp_path / "exact_decode.c"
+    exe = tmp_path / "exact_decode"
+    src.write_text(KERNELS_C, encoding="utf-8")
     cc = [sys.executable, "-m", "ziglang", "cc"] if importlib.util.find_spec("ziglang") else [shutil.which("cc") or "cc"]
-    subprocess.run([*cc, "-O2", "-UNDEBUG", "-Wall", "-Wextra",
+    subprocess.run([*cc, *target, "-O2", "-UNDEBUG", "-Wall", "-Wextra",
                     f"-I{ROOT / 'device'}", f"-I{ROOT / 'third_party' / 'opendji' / 'sdr'}",
                     str(src), "-o", str(exe)], check=True)
-    subprocess.run([str(exe)], check=True)
+    subprocess.run([*runner, str(exe)], check=True)
+
+
+def test_exact_decode_kernels(tmp_path):
+    _run(tmp_path)
+
+
+def test_exact_decode_kernels_on_arm(tmp_path):
+    qemu = shutil.which("qemu-aarch64")
+    if not qemu or not importlib.util.find_spec("ziglang"):
+        pytest.skip("needs qemu-aarch64 and ziglang")
+    _run(tmp_path, "-target", "aarch64-linux-musl", "-static", runner=(qemu,))

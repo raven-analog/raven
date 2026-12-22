@@ -969,10 +969,11 @@ static inline uint32_t rk_fx_level(int32_t acc, const struct rk_fx_mat *m, int32
 }
 
 /* NEON gather tables (per standard): pixels 8g..8g+7 read their six samples (low and high of
- * the three positions) from lb[base[g] .. base[g] + 24) with one 48-byte table lookup each. */
+ * the three positions) from lb[base[g] .. base[g] + 24) with one table lookup each. At 15.36 MS/s
+ * the six stay within 16 samples (8 pixels + a carrier period), two table registers; `wide`: three. */
 static struct {
     uint32_t fs;
-    int pal, ok;
+    int pal, ok, wide;
     int16_t base[CVBS_OUT_W / 8];
     uint8_t idx[CVBS_OUT_W / 8][6][16];
 } TN;
@@ -980,6 +981,7 @@ static struct {
 static void rk_fx_gather_tables(void)
 {
     TN.ok = 1;
+    TN.wide = 0;
     for (int g = 0; g < CVBS_OUT_W / 8; g++) {
         int base = TX.ip[8 * g] < TX.i0[8 * g] ? TX.ip[8 * g] : TX.i0[8 * g];
         TN.base[g] = (int16_t)base;
@@ -990,6 +992,7 @@ static void rk_fx_gather_tables(void)
                 for (int h = 0; h < 2; h++) {
                     int e = pos[j] + h - base;          /* element 0..23 of the window */
                     if (e < 0 || e > 23 || base + 24 > 2048) TN.ok = 0;
+                    if (e > 15) TN.wide = 1;
                     TN.idx[g][2 * j + h][2 * k] = (uint8_t)(2 * e);
                     TN.idx[g][2 * j + h][2 * k + 1] = (uint8_t)(2 * e + 1);
                 }
@@ -1002,35 +1005,52 @@ static void rk_fx_gather_tables(void)
  * prev and next are the line at the pixel's three positions, each (lo + ((hi - lo) f + 2^14)
  * >> 15). The prefix uses TX's existing positions (NEON gathers); the suffix uses one clamped position.
  * When cp/cq are non-NULL, fuses chroma mixing (p = c*cos >> 14, q = c*sin >> 14) while ccol is
- * already in NEON registers, avoiding a second 1,280 B pass over ccol. */
-static void rk_fx_comb_chroma(const int16_t *lb, const int16_t *i0, const int16_t *f0, const int16_t *ip,
+ * already in NEON registers, avoiding a second 1,280 B pass over ccol.
+ * small: |lb| <= 16382 on this line, so |c| fits 15 bits and (c cos + 2^13) >> 14 is one SQRDMULH. */
+#define RK_FX_SMALL_PEAK 115   /* codes: 115 * 25939 / 256 * 45964 / 32768 (the FIR's L1 norm) < 16382 */
+static inline __attribute__((always_inline)) void
+rk_fx_comb_chroma_v(const int16_t *lb, const int16_t *i0, const int16_t *f0, const int16_t *ip,
                               const int16_t *fp, const int16_t *in, const int16_t *fn,
                               int prefix, const int16_t tail[8], const int16_t *cc, const int16_t *cs,
-                              int16_t *ycol, int16_t *ccol, int16_t *cp, int16_t *cq)
+                              int16_t *ycol, int16_t *ccol, int16_t *cp, int16_t *cq,
+                              const int wide, const int small)
 {
     int x = 0;
+    (void)wide; (void)small;
 #if RK_NEON
     if (TN.ok) {
         for (int g = 0; x + 8 <= prefix; g++, x += 8) {
             const uint8_t *w = (const uint8_t *)(lb + TN.base[g]);
-            uint8x16x3_t t = { { vld1q_u8(w), vld1q_u8(w + 16), vld1q_u8(w + 32) } };
             int16x8_t v[6];
-            for (int j = 0; j < 6; j++) v[j] = vreinterpretq_s16_u8(vqtbl3q_u8(t, vld1q_u8(TN.idx[g][j])));
+            if (wide) {
+                const uint8x16x3_t t = { { vld1q_u8(w), vld1q_u8(w + 16), vld1q_u8(w + 32) } };
+                RK_UNROLL_ALL
+                for (int j = 0; j < 6; j++) v[j] = vreinterpretq_s16_u8(vqtbl3q_u8(t, vld1q_u8(TN.idx[g][j])));
+            } else {
+                const uint8x16x2_t t = { { vld1q_u8(w), vld1q_u8(w + 16) } };
+                RK_UNROLL_ALL
+                for (int j = 0; j < 6; j++) v[j] = vreinterpretq_s16_u8(vqtbl2q_u8(t, vld1q_u8(TN.idx[g][j])));
+            }
             int16x8_t raw = vaddq_s16(v[0], vqrdmulhq_s16(vsubq_s16(v[1], v[0]), vld1q_s16(f0 + x)));
             int16x8_t rp = vaddq_s16(v[2], vqrdmulhq_s16(vsubq_s16(v[3], v[2]), vld1q_s16(fp + x)));
             int16x8_t rn = vaddq_s16(v[4], vqrdmulhq_s16(vsubq_s16(v[5], v[4]), vld1q_s16(fn + x)));
-            int32x4_t sl = vaddq_s32(vaddl_s16(vget_low_s16(rp), vget_low_s16(rn)), vshll_n_s16(vget_low_s16(raw), 1));
-            int32x4_t sh = vaddq_s32(vaddl_high_s16(rp, rn), vshll_high_n_s16(raw, 1));
-            int16x8_t ya = vcombine_s16(vmovn_s32(vrshrq_n_s32(sl, 2)), vmovn_s32(vrshrq_n_s32(sh, 2)));
+            /* (2 raw + rp + rn + 2) >> 2 = (raw + ((rp + rn) >> 1) + 1) >> 1 (nested floors) */
+            int16x8_t ya = vrhaddq_s16(raw, vhaddq_s16(rp, rn));
             int16x8_t k = vsubq_s16(raw, ya);
             vst1q_s16(ycol + x, ya);
             if (ccol) vst1q_s16(ccol + x, k);
             if (cp) {
                 int16x8_t c = vld1q_s16(cc + x), s = vld1q_s16(cs + x);
-                vst1q_s16(cp + x, vcombine_s16(vqrshrn_n_s32(vmull_s16(vget_low_s16(k), vget_low_s16(c)), 14),
-                                               vqrshrn_n_s32(vmull_high_s16(k, c), 14)));
-                vst1q_s16(cq + x, vcombine_s16(vqrshrn_n_s32(vmull_s16(vget_low_s16(k), vget_low_s16(s)), 14),
-                                               vqrshrn_n_s32(vmull_high_s16(k, s), 14)));
+                if (small) {
+                    const int16x8_t k2 = vaddq_s16(k, k);
+                    vst1q_s16(cp + x, vqrdmulhq_s16(k2, c));
+                    vst1q_s16(cq + x, vqrdmulhq_s16(k2, s));
+                } else {
+                    vst1q_s16(cp + x, vcombine_s16(vqrshrn_n_s32(vmull_s16(vget_low_s16(k), vget_low_s16(c)), 14),
+                                                   vqrshrn_n_s32(vmull_high_s16(k, c), 14)));
+                    vst1q_s16(cq + x, vcombine_s16(vqrshrn_n_s32(vmull_s16(vget_low_s16(k), vget_low_s16(s)), 14),
+                                                   vqrshrn_n_s32(vmull_high_s16(k, s), 14)));
+                }
             }
         }
     }
@@ -1051,6 +1071,18 @@ static void rk_fx_comb_chroma(const int16_t *lb, const int16_t *i0, const int16_
             cq[x] = (int16_t)(qv > 32767 ? 32767 : qv < -32768 ? -32768 : qv);
         }
     }
+}
+
+static void rk_fx_comb_chroma(const int16_t *lb, const int16_t *i0, const int16_t *f0, const int16_t *ip,
+                              const int16_t *fp, const int16_t *in, const int16_t *fn,
+                              int prefix, const int16_t tail[8], const int16_t *cc, const int16_t *cs,
+                              int16_t *ycol, int16_t *ccol, int16_t *cp, int16_t *cq, int small)
+{
+#define RK_COMB(W, S) rk_fx_comb_chroma_v(lb, i0, f0, ip, fp, in, fn, prefix, tail, cc, cs, ycol, ccol, cp, cq, W, S)
+    if (TN.wide) RK_COMB(1, 0);
+    else if (small) RK_COMB(0, 1);
+    else RK_COMB(0, 0);
+#undef RK_COMB
 }
 
 /* The matrix to limited-range Y, Cb, Cr bytes (u, v 0: mono, Cb = Cr = 128). */
@@ -1960,6 +1992,7 @@ static void rk_line_front(const struct rk_line_rec *r, struct rk_front *f, struc
     int head = (int)(a - a0);
     int32_t last = 0;
     int cnt = hi - lo + head;
+    int small = 0;                            /* no code over RK_FX_SMALL_PEAK on the line */
     {
         const uint8_t *src = rk_feed_bytes(a0, cnt, bbuf);
         int16_t *dst = xs - head;
@@ -1972,7 +2005,13 @@ static void rk_line_front(const struct rk_line_rec *r, struct rk_front *f, struc
             vst1q_s16(dst + j, rk_decode_q12x8(vget_low_s8(b), (int16_t)sgn));
             vst1q_s16(dst + j + 8, rk_decode_q12x8(vget_high_s8(b), (int16_t)sgn));
         }
-        click = (int)vmaxvq_u8(peak) >= TX.first_click;
+        int top = (int)vmaxvq_u8(peak);
+        click = top >= TX.first_click;
+        for (int i = j; i < cnt; i++) {
+            const int m = src[i] < 128 ? src[i] : 256 - src[i];
+            if (m > top) top = m;
+        }
+        small = top <= RK_FX_SMALL_PEAK;
 #endif
         for (; j < cnt; j++) {
             dst[j] = rk_decode_q12(src[j], sgn);
@@ -2024,17 +2063,20 @@ static void rk_line_front(const struct rk_line_rec *r, struct rk_front *f, struc
 #if RK_NEON
             /* the taps stay in one register (by-element MACs), the loop over them is unrolled */
             const int16x8_t ht = vcombine_s16(vmovn_s32(vld1q_s32(h)), vmovn_s32(vld1q_s32(h + 4)));
+            int16x8_t before = vld1q_s16(xs + j - 8);     /* xs is RK_FX_WARM samples into its buffer */
             for (; j + 8 <= stop; j += 8) {
-                int16x8_t v = vld1q_s16(xs + j);
+                const int16x8_t now = vld1q_s16(xs + j);
+                int16x8_t v = now;
                 int32x4_t al = vmull_laneq_s16(vget_low_s16(v), ht, 0), ah = vmull_high_laneq_s16(v, ht, 0);
 #define RK_FIR_TAP(T) do { \
-                v = vld1q_s16(xs + j - (T)); \
+                v = vextq_s16(before, now, 8 - (T)); \
                 al = vmlal_laneq_s16(al, vget_low_s16(v), ht, (T)); \
                 ah = vmlal_high_laneq_s16(ah, v, ht, (T)); \
             } while (0)
                 RK_FIR_TAP(1); RK_FIR_TAP(2); RK_FIR_TAP(3); RK_FIR_TAP(4);
                 RK_FIR_TAP(5); RK_FIR_TAP(6); RK_FIR_TAP(7);
 #undef RK_FIR_TAP
+                before = now;
                 vst1q_s16(lb + lo + j, vcombine_s16(vrshrn_n_s32(al, 15), vrshrn_n_s32(ah, 15)));
             }
 #endif
@@ -2156,7 +2198,7 @@ static void rk_line_front(const struct rk_line_rec *r, struct rk_front *f, struc
      * Keep mixing in registers but omit its redundant store when unnecessary. */
     const int keep_detail = do_chroma && pq_on && level < RK_PQ_ONE / 2;
     rk_fx_comb_chroma(lb, i0, f0, ip, fp, in, fn, (int)f->short_x, tail, cc, cs, f->ya, keep_detail ? f->ccol : 0,
-                      do_chroma ? f->cp : 0, do_chroma ? f->cq : 0);
+                      do_chroma ? f->cp : 0, do_chroma ? f->cq : 0, small);
     if (do_chroma) {
         int16_t *cp = f->cp, *cq = f->cq;
         if (pq_on) {
