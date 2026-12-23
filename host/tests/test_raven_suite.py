@@ -317,8 +317,8 @@ def test_quad8_kernel_matches_on_arm(tmp_path):
 
 def test_cp_pipe_matches_the_serial_path(tmp_path):
     """CP Fusion pipeline (s2/rk_cp_pipe.h): a thread plays the CP (rk_cp_serve), the AP pushes
-    chunks and takes the phase of the chunk before while the CP combines the next one (two
-    output slots), draining at each block's end. FM and level equal the serial path bit for bit;
+    chunks and takes the phase of the chunk before while the CP combines the next one, draining at
+    each block's end. FM and level equal the serial path bit for bit; so does a queue filled ahead;
     a stop with a job in flight, a restart and a refused job."""
     if sys.platform != "linux":
         pytest.skip("needs Linux (MAP_32BIT, pthreads)")

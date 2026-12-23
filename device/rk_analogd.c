@@ -3847,6 +3847,9 @@ int c_main(int argc, char **argv)
                     if (pause_video() != 0) continue;
                     reset_video();
                 }
+                /* Full fills a block twice as fast: one size up keeps the block's time (16 KiB at Standard,
+                 * 32 KiB at Full: 1.07 ms) and halves the Sparrow2's work per block. */
+                if ((flags & RK_FM_FULL_FLAG) && g_short_blocks < 0 && blocks > 0) blocks--;
                 g_sampling_flags = flags;
                 if (!g_demod_init) {
                     g_sample_hz = rk_fm_rate(flags);

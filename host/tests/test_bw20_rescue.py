@@ -78,6 +78,7 @@ static uint8_t g_out[8192];
 
 #define RK_CP_MAILBOX 0u
 #define RK_CP_OUTPUT 0u
+#define RK_CP_MPU_DUMP 0x100u
 #define RK_CP_OUT ((uintptr_t)g_out)
 #include "quad.h"
 #include "rk_cp_pipe.h"

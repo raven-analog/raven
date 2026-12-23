@@ -105,7 +105,8 @@ restarts the stream. The `short_blocks` file overrides the menu (1 = 16,
 2 = 8, 3 = 4 KiB). Check `usb_block_bytes` for the negotiated size. A 4 KiB
 request falls back to 8, 16 or 32 KiB according to the radio's capabilities.
 At 15.36 MS/s, collecting the payload takes 1.065, 0.531 or 0.265 ms at
-16, 8 or 4 KiB. Each halving doubles the block rate. Compare CPU, CP overruns,
+16, 8 or 4 KiB. Full sampling takes one size up (32, 16 or 8 KiB), so a block
+keeps its time. Each halving doubles the block rate. Compare CPU, CP overruns,
 `st_gap_overrun`, frame rate and backlog at 20 MHz before reducing the margin.
 ### G3 experimental sampling and resolution
 

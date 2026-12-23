@@ -190,25 +190,25 @@ static void rk_cp_main(uint32_t stock_rbar12, uint32_t stock_rasr12)
 {
     extern uint32_t __cp_bss_start, __cp_bss_end;
     for (uint32_t *p = &__cp_bss_start; p < &__cp_bss_end; ++p) *p = 0;
-    struct rk_cp_job *job = (void *)(uintptr_t)RK_CP_MAILBOX;
+    struct rk_cp_job *box = (void *)(uintptr_t)RK_CP_MAILBOX;
     cp_dcache_init();
     cp_dump_mpu(stock_rbar12, stock_rasr12);
     uint32_t done = 0;
-    job->done = 0;
+    box->done = 0;
     /* bench: the CP's cycle counter, for the cycles a job takes (RK_CP_DIAG) */
     CP_REG(0xe000edfcu) |= 1u << 24;      /* DEMCR.TRCENA */
     CP_REG(0xe0001fb0u) = 0xc5acce55u;    /* DWT lock access */
     CP_REG(0xe0001000u) |= 1u;            /* DWT_CTRL.CYCCNTENA */
     volatile uint32_t *diag = (volatile uint32_t *)(uintptr_t)RK_CP_DIAG;
     for (unsigned i = RK_CP_D_CP_CYCLES; i < RK_CP_D_N; ++i) diag[i] = 0;
-    __atomic_store_n(&job->ready, RK_CP_READY, __ATOMIC_RELEASE);
+    __atomic_store_n(&box->ready, RK_CP_READY, __ATOMIC_RELEASE);
     for (;;) {
-        uint32_t request = __atomic_load_n(&job->request, __ATOMIC_ACQUIRE);
-        if (request == done) {
-            if (!__atomic_load_n(&job->active, __ATOMIC_ACQUIRE))
+        if (__atomic_load_n(&box->request, __ATOMIC_ACQUIRE) == done) {
+            if (!__atomic_load_n(&box->active, __ATOMIC_ACQUIRE))
                 __asm__ volatile("wfi" ::: "memory");
             continue;
         }
+        struct rk_cp_job *job = &RK_CP_QUEUE[++done % RK_CP_SLOTS];
         uint32_t c0 = CP_REG(0xe0001004u);
         uint32_t pos0 = job->position;
         rk_cp_serve(job, &fusion, RK_CP_RING_BASE, RK_CP_RING_END);
@@ -256,7 +256,6 @@ static void rk_cp_main(uint32_t stock_rbar12, uint32_t stock_rasr12)
             diag[RK_CP_D_CP_CYCLES_MIN] = cycles;
         diag[RK_CP_D_CP_COUNT] = diag[RK_CP_D_CP_COUNT] + 1u;
         diag[RK_CP_D_CP_SAMPLES] = job->count;
-        done = request;
-        __atomic_store_n(&job->done, done, __ATOMIC_RELEASE);
+        __atomic_store_n(&box->done, done, __ATOMIC_RELEASE);
     }
 }

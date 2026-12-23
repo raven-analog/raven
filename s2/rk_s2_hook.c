@@ -1146,6 +1146,28 @@ static void rk_stream_park(void)
     rk_cache_off();
 }
 
+/* High and Full: hand chunks of the next block to the CP while this one is finished and sent, as
+ * far as the ring holds them and a slot is free, cut as the block loop cuts them. The last chunk
+ * stays for the block loop, which writes the header. *done: samples of that block handed over. */
+static int rk_stream_ahead(uint32_t base, uint32_t ring_n, uint32_t sb, uint32_t hold, uint32_t per_tick64,
+                           struct rk_dma_cursor *cursor, uint64_t *rd_abs, uint32_t *rd_pos,
+                           uint8_t *fm, uint32_t nin, uint32_t *done)
+{
+    while (g_cp.pending < RK_CP_SLOTS) {
+        const uint32_t wr = REG32(base + 0x5cu) - RK_QUIET_RING_BASE;
+        if (wr >= RK_QUIET_RING_LEN) break;
+        const uint64_t backlog = rk_dma_observe(cursor, wr / sb, ring_n, per_tick64) - *rd_abs;
+        uint32_t want = QUAD_BLOCK, pos = *rd_pos;
+        if (want > ring_n - pos) want = ring_n - pos;
+        if (want >= nin - *done || backlog < want || backlog > ring_n * 3u / 4u) break;
+        if (!rk_cp_submit(RK_QUIET_RING_BASE, ring_n, &pos, want, sb / 4u | hold, fm + *done)) return 0;
+        *rd_pos = pos;
+        *rd_abs += want;
+        *done += want;
+    }
+    return 1;
+}
+
 /* noinline: keeps the streaming path out of the RK_COLD command task in every build */
 /* QuadFusion: all four receivers as IQ8X4 records in the quiet ring, fused on the CP, the phase
  * here, FM_S8 blocks to the goggles. The request: ant_sel 3, format FM_S8, RK_FM_IQ8X4_FLAG,
@@ -1157,6 +1179,7 @@ __attribute__((noinline)) static void run_iq_stream_blk(void *dev, uint32_t ant_
                                               RK_FM_IQ8X4_FLAG | RK_FM_SHORT_BLOCK_FLAG | RK_FM_TINY_BLOCK_FLAG |
                                               RK_FM_4K_BLOCK_FLAG | RK_FM_RATE_MASK);
     const uint32_t per_tick64 = rk_fm_rate(requested_modes) / 64000u;
+    const uint32_t wide = requested_modes & RK_FM_RATE_MASK;
     const uint32_t hold = (requested_modes & RK_FM_RATE_MASK) == RK_FM_FULL_FLAG ? QUAD_HOLD : 0u;
     /* one gain for all four receivers, as upstream tinkerglass does for IQ8X4 (hook.c fg_frame) */
     const uint32_t fast = (decim & RK_FM_FAST_GAIN_FLAG) != 0;
@@ -1283,7 +1306,7 @@ __attribute__((noinline)) static void run_iq_stream_blk(void *dev, uint32_t ant_
         g_fg.on = 0u;
     }
     uint8_t *out = g_rk_cache_on ? (uint8_t *)(uintptr_t)RK_OUT_CACHED_BASE : rk_stream_scratch();
-    const uint32_t span_max = 1024u;   /* one CP job */
+    uint32_t ahead = 0u;    /* samples of the next block the CP already has (High and Full) */
     g_prof_v2.guard_samples = ring_n / 4u;
     g_prof_v2.flags = 0u;
     uint32_t dma_tick = XTASK_GET_TICK(), wait_start = rk_dwt_cycles();
@@ -1302,7 +1325,8 @@ __attribute__((noinline)) static void run_iq_stream_blk(void *dev, uint32_t ant_
 #endif
         if (b == nblk) break;
         uint32_t blk_c0 = rk_dwt_cycles();
-        uint32_t blk_in_done = 0u, blk_out_done = 0u, blk_resyncs = 0u;
+        uint32_t blk_in_done = ahead, blk_resyncs = 0u, headed = 0u;
+        ahead = 0u;
         uint64_t pw = 0u;
         struct rk_blk_hdr *h = (struct rk_blk_hdr *)out;
         uint8_t *dst = out + sizeof(struct rk_blk_hdr);
@@ -1312,7 +1336,7 @@ __attribute__((noinline)) static void run_iq_stream_blk(void *dev, uint32_t ant_
         while (blk_in_done < nin) {
             if (g_gate_on) gate_reassert();
             uint32_t wr = REG32(base + 0x5cu);
-            if (blk_in_done == 0u) rk_stamp(st);
+            if (!headed) rk_stamp(st);
             if (wr < ring_base || wr >= ring_base + ring_len) {
                 g_prof.stalls++;
                 if (rk_dma_wait(&wait_start)) {
@@ -1331,21 +1355,21 @@ __attribute__((noinline)) static void run_iq_stream_blk(void *dev, uint32_t ant_
                 g_prof.max_backlog_bytes = (uint32_t)(backlog * sb);
             if (backlog > ring_n * 3u / 4u) {
                 /* behind: the ring is being overwritten under us. Resync cleanly to a fresh
-                 * point near the write pointer, drop any in-flight CP chunk so it cannot write
+                 * point near the write pointer, drop the in-flight CP chunks so they cannot write
                  * into the restarted block, and flag `skipped` on this block's header instead
                  * of aborting the whole USB request. Cap retries per block so we never loop. */
                 uint64_t to = (wnow - ring_n / 4u) & ~(uint64_t)7u;
                 if (to >= rd_abs) {
-                    if (g_cp.count) {
+                    if (g_cp.pending) {
                         uint64_t drop = 0u;
-                        if (!rk_cp_drain(&drop)) goto dma_failed;
+                        if (!rk_cp_drain(g_cp.pending, &drop)) goto dma_failed;
                         rk_cp_begin();
                     }
                     skipped = 1u;
                     rd_pos = (wr_s + ring_n - (uint32_t)(wnow - to)) % ring_n;
                     rd_abs = to;
                     backlog = wnow - rd_abs;
-                    blk_in_done = blk_out_done = 0u;
+                    blk_in_done = headed = 0u;
                     pw = 0u;
                     g_prof.overruns++;
                     RK_CP_COUNT(RK_CP_D_OVERRUN);
@@ -1355,9 +1379,13 @@ __attribute__((noinline)) static void run_iq_stream_blk(void *dev, uint32_t ant_
             uint32_t until_end = ring_n - rd_pos;
             uint32_t ready = (uint32_t)backlog;
             uint32_t want = nin - blk_in_done;
-            if (want > span_max) want = span_max;
+            if (want > QUAD_BLOCK) want = QUAD_BLOCK;   /* one CP job */
             if (want > until_end) want = until_end;
             if (ready < want) {
+                if (wide && g_cp.pending) {   /* nothing to hand over: finish what the CP has */
+                    if (!rk_cp_drain(1u, &pw)) goto dma_failed;
+                    continue;
+                }
 #if RK_STREAM_YIELD_MS
                 if (XTASK_GET_TICK() - yield_tick >= RK_STREAM_YIELD_MS) {
                     uint32_t y0 = rk_dwt_cycles();
@@ -1378,9 +1406,11 @@ __attribute__((noinline)) static void run_iq_stream_blk(void *dev, uint32_t ant_
             }
             wait_start = rk_dwt_cycles();
 
-            if (blk_in_done == 0u) {
+            if (!headed) {
+                const uint64_t first = rd_abs - blk_in_done;
+                headed = 1u;
                 h->magic = RK_BLK_MAGIC; h->seq = continuous ? b & RK_BENCH_SEQ_MASK : b;
-                h->abs_lo = (uint32_t)rd_abs; h->abs_hi = (uint32_t)(rd_abs >> 32);
+                h->abs_lo = (uint32_t)first; h->abs_hi = (uint32_t)(first >> 32);
                 h->tick = st[0]; h->cvr = st[1];
                 h->nsamp = nsamp;
                 h->info = fmt | (1u << 8) | ((skipped ? 1u : 0u) << 24) | (agc_code << 25);
@@ -1390,8 +1420,7 @@ __attribute__((noinline)) static void run_iq_stream_blk(void *dev, uint32_t ant_
             /* CP reads and invalidates its own ring lines inside rk_cp_serve; AP never reads the ring. */
             uint32_t tc1 = rk_dwt_cycles();
             uint32_t pos = rd_pos;
-            if (!rk_cp_push(ring_base, ring_n, &pos, want, sb / 4u | hold, dst + blk_out_done, &pw)) goto dma_failed;
-            blk_out_done += want;
+            if (!rk_cp_push(ring_base, ring_n, &pos, want, sb / 4u | hold, dst + blk_in_done, &pw)) goto dma_failed;
             uint32_t demod_cycles = rk_dwt_cycles() - tc1;
             g_prof.demod_cycles += demod_cycles;
             g_prof_v2.demod_cycles += demod_cycles;
@@ -1399,8 +1428,16 @@ __attribute__((noinline)) static void run_iq_stream_blk(void *dev, uint32_t ant_
             rd_pos = pos;
             blk_in_done += want;
         }
-        /* the block's last chunk: its FM, level and packed QuadFusion weights before the block goes out */
-        if (!rk_cp_drain(&pw)) goto dma_failed;
+        /* the block's last chunks: their FM, level and packed QuadFusion weights before the block goes
+         * out. Nothing is handed over past a request's last block: the next one starts clean. */
+        const uint32_t end_pos = rd_pos;
+        for (uint32_t left = g_cp.pending;; --left) {
+            if (wide && b + 1u != nblk &&
+                !rk_stream_ahead(base, ring_n, sb, hold, per_tick64, &cursor, &rd_abs, &rd_pos,
+                                 dst, nin, &ahead)) goto dma_failed;
+            if (!left) break;
+            if (!rk_cp_drain(1u, &pw)) goto dma_failed;
+        }
         {
             uint32_t lp = rk_log2q3(pw), ln = rk_log2q3(nin / 4u);
             uint32_t lv = lp > ln ? lp - ln : 0u;
@@ -1410,7 +1447,7 @@ __attribute__((noinline)) static void run_iq_stream_blk(void *dev, uint32_t ant_
             uint32_t clip_w = *(const volatile uint32_t *)(uintptr_t)(RK_CP_DIAG + RK_CP_D_CLIP * 4u);
             uint32_t clip_cnt = clip_w >> 16, peak_mag = clip_w & 0xffffu;
             uint32_t clip_byte = clip_cnt > 255u ? 255u : clip_cnt;
-            uint32_t fg_byte = fast ? fg_block(base, ring_base, ring_len, rd_pos * sb, sb, lv, nin,
+            uint32_t fg_byte = fast ? fg_block(base, ring_base, ring_len, end_pos * sb, sb, lv, nin,
                                                clip_cnt, peak_mag, requested_modes & RK_FM_RATE_MASK) : 0u;
             h->cvr = (h->cvr & 0x0000ffffu) | (clip_byte << 16) | (fg_byte << 24);
         }

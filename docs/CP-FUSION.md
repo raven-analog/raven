@@ -10,13 +10,19 @@ unless it says otherwise.
 ```
 DMA ring (IQ8X4, 0x732f0000..0x733a3fff)
   -> CP: quad8_weights + quad8_iq, 1024 samples a job      (mailbox 0x611ff000)
-  -> output slot 0/1 (0x611f0000, 2 x 4 KiB, int16 I/Q words)
+  -> output slots 0..7 (0x611f0000, 8 x 4 KiB, int16 I/Q words; two until 2026-12-23)
   -> AP: quad_iq16_phase -> FM_S8 block -> USB
   -> goggles: rk_analogd demod_main -> CVBS decoder
 ```
 
 The AP and the CP overlap: the CP fuses chunk N while the AP takes the phase of chunk N-1.
 The stream keeps up only if both stay under the budget.
+
+At High and Full the AP also hands over chunks of the next block before it finishes and sends this
+one (`rk_stream_ahead`), so the CP works on during the USB write. The jobs sit in a queue of eight
+at 0x611ff200, in the mailbox page. The mailbox itself now only carries ready, request, done and
+active. The figures below predate the queue. `host/tests/test_stream_loop.py` runs the loop on a
+simulated Sparrow2; on goggles it is still to be measured.
 
 **Budget:** 15.36 MS/s, so 1024 samples arrive every 66.7 us, about **40k cycles** at ~600 MHz
 (one 1 ms tick measured about 600k cycles on the AP).

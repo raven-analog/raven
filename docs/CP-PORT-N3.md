@@ -159,7 +159,7 @@ OpenDJI N3 map describes as *"IPC + USBHEAP + 1 MiB free LK-SRAM
 
 | Page | Use | Evidence | Conf |
 |---|---|---|---|
-| `0x611f0000` + 8 KiB | CP output slots (2 × `QUAD_BLOCK*4` = 2 × 4 KiB) | in the free 1 MiB; AP hook `.bss` is `0x61180000..0x611bffff` (256 KiB), far below | I |
+| `0x611f0000` + 32 KiB | CP output slots (8 × `QUAD_BLOCK*4` = 8 × 4 KiB) | in the free 1 MiB; AP hook `.bss` is `0x61180000..0x611bffff` (256 KiB), far below | I |
 | `0x611fe000` + 4 KiB | CP private stack page | same; stack top `0x611ff000` = mailbox base, so the page never overlaps the mailbox | I |
 | `0x611ff000` + 4 KiB | mailbox (56 B) + diag (`+0x40`) + MPU dump (`+0x100`) | same; all offsets < `0x611ff190` | I |
 
