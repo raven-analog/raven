@@ -254,9 +254,9 @@ def test_reference_build_is_really_scalar_and_neon_build_is_not(tmp_path):
     # rk_line_finish, which the compiler may inline into it)
     assert simd["rk_cvbs_feed"] > 0 and simd["rk_line_front"] > 0
     assert simd.get("rk_line_finish", 0) + simd.get("rk_line_back", 0) > 0
-    # the fused click check: 16-wide |code|, compare, any-click test
-    assert {"abs", "cmhs", "umaxv"} <= nr.mnemonics(neon_obj, "rk_cvbs_feed")
-    assert not {"abs", "cmhs", "umaxv"} & nr.mnemonics(ref_obj, "rk_cvbs_feed")
+    # the fused click check: 16-wide |code|, the largest of the block, compared once in a register
+    assert {"abs", "umax", "umaxv"} <= nr.mnemonics(neon_obj, "rk_cvbs_feed")
+    assert not {"abs", "umax", "cmhs", "umaxv"} & nr.mnemonics(ref_obj, "rk_cvbs_feed")
     # the reference has no SIMD arithmetic at all, only block copies / zeroing on q registers
     assert {f["name"]: f["simd"] for f in nr.audit(ref_obj) if f["simd"]} == {}
 
