@@ -29,16 +29,20 @@ static inline uint8_t v0_cubic_px(int m, int a, int b, int p, const uint8_t w[4]
 static unsigned v0_src_width = 640u;
 
 /* Horizontal taps for packed video -> 1440 or 1920. Each group of 16 output bytes
- * uses a 16-byte source window for existing modes. Larger widths can
- * require two registers, including the 1600 -> 1440 downscale. */
-static inline unsigned v0_window(void) { return v0_src_width > 800u ? 32u : 16u; }
+ * comes from one source window: 16 bytes when every group of the plane fits it, which
+ * holds at every width up to 1920 bilinear, else 32 (1280 and up -> 1440, cubic at 1600).
+ * The kernels take the window as a constant, so the common case is one register. */
 #ifdef __aarch64__
-static inline uint8x16_t v0_gather(const uint8_t *src, const uint8_t *indices)
+static inline __attribute__((always_inline)) uint8x16x2_t v0_load(const uint8_t *src, const unsigned window)
 {
-    uint8x16_t idx = vld1q_u8(indices);
-    if (v0_window() == 16u) return vqtbl1q_u8(vld1q_u8(src), idx);
-    uint8x16x2_t table = {{ vld1q_u8(src), vld1q_u8(src+16) }};
-    return vqtbl2q_u8(table, idx);
+    uint8x16x2_t t = {{ vld1q_u8(src), vdupq_n_u8(0) }};
+    if (window == 32u) t.val[1] = vld1q_u8(src + 16);
+    return t;
+}
+static inline __attribute__((always_inline)) uint8x16_t v0_gather(uint8x16x2_t t, const uint8_t *indices,
+                                                                  const unsigned window)
+{
+    return window == 32u ? vqtbl2q_u8(t, vld1q_u8(indices)) : vqtbl1q_u8(t.val[0], vld1q_u8(indices));
 }
 #endif
 struct v0_taps {
@@ -48,6 +52,7 @@ struct v0_taps {
 
 struct v0_filter {
     unsigned width;
+    unsigned window[2];             /* source bytes a group of the plane reads: 16 or 32 */
     struct v0_taps taps[2][1920 / 16];
 };
 
@@ -60,24 +65,32 @@ static inline void v0_filter_init(struct v0_filter *f, unsigned width)
 #endif
     for (unsigned uv = 0; uv <= 1; ++uv) {
         int step = 1 + uv, count = (int)v0_src_width / step, dest = (int)width / step;
-        for (int x = 0; x < (int)width; x += 16) {
-            struct v0_taps *t = &f->taps[uv][x / 16];
-            for (int i = 0; i < 16; ++i) {
-                int pos = (2 * ((x + i) / step) + 1) * count - dest;
-                if (pos < 0) pos = 0;
-                int a = pos / (2 * dest);
-                if (!i) {
-                    int first = (a > 0 ? a - 1 : 0) * step;
-                    t->offset = first < (int)v0_src_width - (int)v0_window() ? first : (int)v0_src_width - (int)v0_window();
-                }
-                uint8_t w[4];
-                v0_cubic((double)(pos % (2 * dest)) / (2 * dest), w);
-                for (int k = 0; k < 4; ++k) {
-                    int n = a - 1 + k;
-                    if (n < 0) n = 0;
-                    if (n > count - 1) n = count - 1;
-                    t->tap[k][i] = (uint8_t)(n * step + i % step - t->offset);
-                    t->weight[k][i] = w[k];
+        int fits = 0;
+        for (int window = 16; window <= 32 && !fits; window += 16) {
+            const int limit = (int)v0_src_width - window;
+            f->window[uv] = (unsigned)window;
+            fits = 1;
+            for (int x = 0; x < (int)width; x += 16) {
+                struct v0_taps *t = &f->taps[uv][x / 16];
+                for (int i = 0; i < 16; ++i) {
+                    int pos = (2 * ((x + i) / step) + 1) * count - dest;
+                    if (pos < 0) pos = 0;
+                    int a = pos / (2 * dest);
+                    if (!i) {
+                        int first = (a > 0 ? a - 1 : 0) * step;
+                        t->offset = (unsigned)(first < limit ? first : limit);
+                    }
+                    uint8_t w[4];
+                    v0_cubic((double)(pos % (2 * dest)) / (2 * dest), w);
+                    for (int k = 0; k < 4; ++k) {
+                        int n = a - 1 + k;
+                        if (n < 0) n = 0;
+                        if (n > count - 1) n = count - 1;
+                        n = n * step + i % step - (int)t->offset;
+                        if (n >= window) fits = 0;
+                        t->tap[k][i] = (uint8_t)n;
+                        t->weight[k][i] = w[k];
+                    }
                 }
             }
         }
@@ -130,21 +143,17 @@ static inline void v0_wide(const uint8_t *in, uint8_t *out, unsigned uv)
 }
 #endif
 
-static inline void v0_horizontal(const struct v0_filter *f, const uint8_t *in,
-                                 uint8_t *out, unsigned uv)
+static inline __attribute__((always_inline)) void v0_horizontal_w(const struct v0_filter *f, const uint8_t *in,
+                                                                  uint8_t *out, unsigned uv, const unsigned window)
 {
-#ifdef __aarch64__
-    if (f->width == 1920 && v0_src_width == 640) {
-        v0_wide(in, out, uv);
-        return;
-    }
-#endif
+    (void)window;
     for (unsigned x = 0; x < f->width; x += 16) {
         const struct v0_taps *t = &f->taps[uv][x / 16];
         const uint8_t *src = in + t->offset;
 #ifdef __aarch64__
-        uint8x16_t a = v0_gather(src, t->tap[0]), b = v0_gather(src, t->tap[1]);
-        uint8x16_t c = v0_gather(src, t->tap[2]), d = v0_gather(src, t->tap[3]);
+        const uint8x16x2_t s = v0_load(src, window);
+        uint8x16_t a = v0_gather(s, t->tap[0], window), b = v0_gather(s, t->tap[1], window);
+        uint8x16_t c = v0_gather(s, t->tap[2], window), d = v0_gather(s, t->tap[3], window);
         vst1q_u8(out + x, V0_CUBIC_NEON(a, b, c, d, vld1q_u8(t->weight[0]), vld1q_u8(t->weight[1]),
                                         vld1q_u8(t->weight[2]), vld1q_u8(t->weight[3]), 6));
 #else
@@ -155,6 +164,19 @@ static inline void v0_horizontal(const struct v0_filter *f, const uint8_t *in,
         }
 #endif
     }
+}
+
+static inline void v0_horizontal(const struct v0_filter *f, const uint8_t *in,
+                                 uint8_t *out, unsigned uv)
+{
+#ifdef __aarch64__
+    if (f->width == 1920 && v0_src_width == 640) {
+        v0_wide(in, out, uv);
+        return;
+    }
+#endif
+    if (f->window[uv] == 32u) v0_horizontal_w(f, in, out, uv, 32u);
+    else v0_horizontal_w(f, in, out, uv, 16u);
 }
 
 /* Vertical Catmull-Rom on quarter phases, in 1/128: rows m (above), a, b, p (below). Phase 0 is
@@ -429,6 +451,7 @@ struct v0_bilinear_taps {
 struct v0_bilinear_map {
     unsigned width;
     int neon_valid;
+    unsigned window[2];             /* as v0_filter's */
     uint16_t y_q[1920];
     uint16_t uv_q[960];
     struct v0_bilinear_taps taps[2][1920 / 16];
@@ -450,23 +473,31 @@ static inline void v0_bilinear_map_init(struct v0_bilinear_map *map, unsigned wi
     for (unsigned uv = 0; uv <= 1u; ++uv) {
         const unsigned step = 1u + uv, count = v0_src_width / step;
         const uint16_t *q = uv ? map->uv_q : map->y_q;
-        for (unsigned x = 0; x < width; x += 16u) {
-            struct v0_bilinear_taps *tap = &map->taps[uv][x / 16u];
-            unsigned first = (q[x / step] >> 2) * step;
-            tap->offset = (uint16_t)(first < (v0_src_width - v0_window()) ? first : (v0_src_width - v0_window()));
-            for (unsigned i = 0; i < 16u; ++i) {
-                unsigned v = q[(x + i) / step], sx = v >> 2;
-                if (sx >= count) sx = count - 1u;
-                unsigned sx1 = sx + 1u < count ? sx + 1u : sx;
-                unsigned a = sx * step + i % step, b = sx1 * step + i % step;
-                if (a < tap->offset || b < tap->offset || a - tap->offset >= v0_window() || b - tap->offset >= v0_window())
-                    return; /* unsupported geometry uses scalar reference */
-                tap->a[i] = (uint8_t)(a - tap->offset);
-                tap->b[i] = (uint8_t)(b - tap->offset);
-                tap->frac[i] = (uint8_t)(v & 3u);
-                tap->nearest[i] = tap->frac[i] >= 2u ? tap->b[i] : tap->a[i];
+        int fits = 0;
+        for (unsigned window = 16u; window <= 32u && !fits; window += 16u) {
+            const unsigned limit = v0_src_width - window;
+            map->window[uv] = window;
+            fits = 1;
+            for (unsigned x = 0; x < width && fits; x += 16u) {
+                struct v0_bilinear_taps *tap = &map->taps[uv][x / 16u];
+                unsigned first = (q[x / step] >> 2) * step;
+                tap->offset = (uint16_t)(first < limit ? first : limit);
+                for (unsigned i = 0; i < 16u; ++i) {
+                    unsigned v = q[(x + i) / step], sx = v >> 2;
+                    if (sx >= count) sx = count - 1u;
+                    unsigned sx1 = sx + 1u < count ? sx + 1u : sx;
+                    unsigned a = sx * step + i % step, b = sx1 * step + i % step;
+                    tap->frac[i] = (uint8_t)(v & 3u);
+                    if (!tap->frac[i] && b - tap->offset >= window) b = a;   /* weight 0: no wider window for it */
+                    if (a < tap->offset || b < tap->offset || a - tap->offset >= window || b - tap->offset >= window)
+                        fits = 0;
+                    tap->a[i] = (uint8_t)(a - tap->offset);
+                    tap->b[i] = (uint8_t)(b - tap->offset);
+                    tap->nearest[i] = tap->frac[i] >= 2u ? tap->b[i] : tap->a[i];
+                }
             }
         }
+        if (!fits) return;              /* unsupported geometry uses scalar reference */
     }
     map->neon_valid = 1;
 }
@@ -474,7 +505,8 @@ static inline void v0_bilinear_map_init(struct v0_bilinear_map *map, unsigned wi
 /* The active stripe worker owns this optional history. Keep only the
  * horizontal luma results, never a pointer into an old canvas slot.
  * Require both alternating fields to match their own previous parity
- * before taking the missing half-line from the preceding field. */
+ * before taking the missing half-line from the preceding field.
+ * still: 0xff for a group of 16 pixels that stood still, else 0. */
 struct v0_history_line {
     uint32_t field;
     uint8_t y[1920], still[1920/16];
@@ -491,25 +523,49 @@ static inline void v0_history_put(struct v0_history_line *l, uint32_t gen,
 {
     if (l->valid && l->field == gen) return;
     int compare = l->valid && gen - l->field == 2u;
-    for (unsigned x = 0; x < width; x += 16) {
+    unsigned x = 0;
 #ifdef __aarch64__
-        uint8x16_t y = vcombine_u8(vrshrn_n_u16(vld1q_u16(src+x), 2),
-                                   vrshrn_n_u16(vld1q_u16(src+x+8), 2));
-        l->still[x/16] = compare && vmaxvq_u8(vabdq_u8(y, vld1q_u8(l->y+x))) <= 10;
+#define V0_NARROW2(p) vrshrn_high_n_u16(vrshrn_n_u16(vld1q_u16(p), 2), vld1q_u16((p) + 8), 2)
+    /* Four groups at a time: three pairwise maxima leave each group's largest step in one byte
+     * pair, two more in one byte, so the four flags are one compare and one 32-bit store. */
+    const uint8x8_t limit = vdup_n_u8(10);
+    if (compare)
+        for (; x + 64u <= width; x += 64u) {
+            uint8x16_t y[4], s[4];
+            for (unsigned i = 0; i < 4u; ++i) y[i] = V0_NARROW2(src + x + 16u*i);
+            for (unsigned i = 0; i < 4u; ++i) s[i] = vabdq_u8(y[i], vld1q_u8(l->y + x + 16u*i));
+            uint8x16_t m = vpmaxq_u8(vpmaxq_u8(s[0], s[1]), vpmaxq_u8(s[2], s[3]));
+            uint8x8_t n = vpmax_u8(vget_low_u8(m), vget_high_u8(m));
+            n = vcle_u8(vpmax_u8(n, n), limit);
+            __builtin_memcpy(l->still + x/16u, &n, 4u);
+            for (unsigned i = 0; i < 4u; ++i) vst1q_u8(l->y + x + 16u*i, y[i]);
+        }
+    for (; x < width; x += 16) {
+        uint8x16_t y = V0_NARROW2(src + x);
+        l->still[x/16] = compare && vmaxvq_u8(vabdq_u8(y, vld1q_u8(l->y+x))) <= 10 ? 0xffu : 0u;
         vst1q_u8(l->y+x, y);
+    }
+#undef V0_NARROW2
 #else
+    for (; x < width; x += 16) {
         int same = compare;
         for (unsigned i = x; i < x+16; ++i) {
             int y = (src[i]+2) >> 2;
             if (compare && (y - l->y[i] > 10 || l->y[i] - y > 10)) same = 0;
             l->y[i] = (uint8_t)y;
         }
-        l->still[x/16] = (uint8_t)same;
-#endif
+        l->still[x/16] = same ? 0xffu : 0u;
     }
+#endif
     l->field = gen;
     l->valid = 1;
 }
+
+/* What replaces the midpoint of two source rows where the picture stands still: the row of the
+ * preceding field that lies between them. A group takes it when all three flags are set. */
+struct v0_between {
+    const uint8_t *y, *still[3];
+};
 
 /* Two horizontal rows in Q2 (0..1020); never round before vertical
  * interpolation. A pair of adjacent source rows always maps to distinct
@@ -545,24 +601,32 @@ static inline void v0_side_bars(uint8_t *row, unsigned pad, unsigned uv, uint8_t
     if (bars) bars[y] = 1u;
 }
 
-static inline void v0_bilinear_horizontal(const struct v0_bilinear_map *map,
-                                          const uint8_t *in, unsigned uv, uint16_t *out)
-{
 #ifdef __aarch64__
+static inline __attribute__((always_inline)) void v0_bilinear_horizontal_w(const struct v0_bilinear_taps *t, unsigned width,
+                                                                           const uint8_t *in, uint16_t *out,
+                                                                           const unsigned window)
+{
     const uint8x16_t four = vdupq_n_u8(4u);
-    const unsigned width = map->width;
 #ifdef __clang__
 #pragma clang loop unroll_count(2)
 #endif
-    for (unsigned x = 0; x < width; x += 16u) {
-        const struct v0_bilinear_taps *t = &map->taps[uv][x / 16u];
-        uint8x16_t a = v0_gather(in + t->offset, t->a);
-        uint8x16_t b = v0_gather(in + t->offset, t->b);
+    for (unsigned x = 0; x < width; x += 16u, ++t) {
+        const uint8x16x2_t s = v0_load(in + t->offset, window);
+        uint8x16_t a = v0_gather(s, t->a, window), b = v0_gather(s, t->b, window);
         uint8x16_t frac = vld1q_u8(t->frac), inv = vsubq_u8(four, frac);
         vst1q_u16(out + x, vmlal_u8(vmull_u8(vget_low_u8(a), vget_low_u8(inv)),
                                    vget_low_u8(b), vget_low_u8(frac)));
         vst1q_u16(out + x + 8u, vmlal_high_u8(vmull_high_u8(a, inv), b, frac));
     }
+}
+#endif
+
+static inline void v0_bilinear_horizontal(const struct v0_bilinear_map *map,
+                                          const uint8_t *in, unsigned uv, uint16_t *out)
+{
+#ifdef __aarch64__
+    if (map->window[uv] == 32u) v0_bilinear_horizontal_w(map->taps[uv], map->width, in, out, 32u);
+    else v0_bilinear_horizontal_w(map->taps[uv], map->width, in, out, 16u);
 #else
     /* Host uses exactly the same tap map, including the bounded gathers. */
     for (unsigned x = 0; x < map->width; x += 16u) {
@@ -581,6 +645,23 @@ static inline void v0_bilinear_horizontal(const struct v0_bilinear_map *map,
  * whole 64-byte lines before the next row's store, so the writes still merge. */
 #define V0_BILINEAR_GROUP 6u
 #ifdef __aarch64__
+/* The four flags of the 64 pixels from x on (a multiple of 16), one per byte. */
+static inline uint32_t v0_still4(const struct v0_between *t, unsigned x)
+{
+    uint32_t a, b, c;
+    __builtin_memcpy(&a, t->still[0] + x/16u, 4u);
+    __builtin_memcpy(&b, t->still[1] + x/16u, 4u);
+    __builtin_memcpy(&c, t->still[2] + x/16u, 4u);
+    return a & b & c;
+}
+/* h[0], h[1]: the midpoints (Q2) of the 16 pixels from x on */
+static inline __attribute__((always_inline)) void v0_between16(const struct v0_between *t, unsigned x, uint16x8_t h[2])
+{
+    if (!(t->still[0][x/16u] & t->still[1][x/16u] & t->still[2][x/16u])) return;
+    const uint8x16_t y = vld1q_u8(t->y + x);
+    h[0] = vshll_n_u8(vget_low_u8(y), 2);
+    h[1] = vshll_high_n_u8(y, 2);
+}
 #define V0_BILINEAR_BLOCK(n) do {                                                               \
         uint16x8_t p[2*(n)], q[2*(n)], h[2*(n)];                                                \
         for (unsigned i = 0; i < 2u*(n); ++i) {                                                 \
@@ -588,6 +669,7 @@ static inline void v0_bilinear_horizontal(const struct v0_bilinear_map *map,
             q[i] = vld1q_u16(b + x + 8u*i);                                                     \
             h[i] = vhaddq_u16(p[i], q[i]);                                                      \
         }                                                                                       \
+        if (mid) for (unsigned i = 0; i < (n); ++i) v0_between16(mid, x + 16u*i, h + 2u*i);     \
         for (unsigned k = 0; k < cnt; ++k) {                                                    \
             uint8_t *o = outs[k] + x;                                                           \
             switch (w1[k]) {                                                                    \
@@ -609,9 +691,9 @@ static inline void v0_bilinear_horizontal(const struct v0_bilinear_map *map,
 /* An uncropped NTSC row pair usually spans phases 0,1,2,3, with one
  * phase optionally repeated. Emit the four distinct rows in full cache
  * lines. A fifth row reuses the result without reading back VIDEO0. */
-static inline unsigned v0_four_phases(const uint16_t *a, const uint16_t *b, unsigned width,
-                                       const unsigned *phase, uint8_t *const *out,
-                                       unsigned cnt, unsigned x)
+static inline __attribute__((always_inline)) unsigned v0_four_phases(const uint16_t *a, const uint16_t *b,
+                                       unsigned width, const unsigned *phase, uint8_t *const *out,
+                                       unsigned cnt, unsigned x, const struct v0_between *mid)
 {
     if (cnt < 4 || cnt > 5 || phase[0] != 0 || phase[cnt - 1] != 3) return x;
     unsigned extra = 4; /* 0..3 name the repeated phase, 4 means none */
@@ -624,11 +706,20 @@ static inline unsigned v0_four_phases(const uint16_t *a, const uint16_t *b, unsi
     uint8_t *copy = extra < 4 ? out[extra + 1] : NULL;
     for (; x + 64u <= width; x += 64u) {
         uint8x16_t r0[4], r1[4], r2[4], r3[4];
+        const uint32_t still = mid ? v0_still4(mid, x) : 0u;
         for (unsigned i = 0; i < 4; ++i) {
             unsigned j = x + 16u * i;
             uint16x8_t p = vld1q_u16(a + j), q = vld1q_u16(b + j);
             uint16x8_t u = vld1q_u16(a + j + 8), v = vld1q_u16(b + j + 8);
-            uint16x8_t h = vhaddq_u16(p, q), k = vhaddq_u16(u, v);
+            uint16x8_t h, k;
+            if (still >> (8u * i) & 1u) {
+                const uint8x16_t y = vld1q_u8(mid->y + j);
+                h = vshll_n_u8(vget_low_u8(y), 2);
+                k = vshll_high_n_u8(y, 2);
+            } else {
+                h = vhaddq_u16(p, q);
+                k = vhaddq_u16(u, v);
+            }
             r0[i] = vrshrn_high_n_u16(vrshrn_n_u16(p, 2), u, 2);
             r1[i] = vrshrn_high_n_u16(vrshrn_n_u16(vaddq_u16(p, h), 3), vaddq_u16(u, k), 3);
             r2[i] = vrshrn_high_n_u16(vrshrn_n_u16(h, 2), k, 2);
@@ -651,24 +742,37 @@ static inline unsigned v0_four_phases(const uint16_t *a, const uint16_t *b, unsi
 }
 #endif
 
-static inline void v0_bilinear_vertical(const uint16_t *a, const uint16_t *b, unsigned width,
-                                        const unsigned *w1, uint8_t *const *outs, unsigned cnt)
+static inline __attribute__((always_inline)) void v0_bilinear_vertical_mid(const uint16_t *a, const uint16_t *b,
+                                        unsigned width, const unsigned *w1, uint8_t *const *outs, unsigned cnt,
+                                        const struct v0_between *mid)
 {
     unsigned x = 0;
 #ifdef __aarch64__
     /* up to a 64-byte line of the output first (the rows' stride is a multiple of 64) */
     while (x + 16u <= width && (((uintptr_t)outs[0] + x) & 63u)) V0_BILINEAR_BLOCK(1);
-    x = v0_four_phases(a, b, width, w1, outs, cnt, x);
+    x = v0_four_phases(a, b, width, w1, outs, cnt, x, mid);
     while (x + 64u <= width) V0_BILINEAR_BLOCK(4);
     while (x + 16u <= width) V0_BILINEAR_BLOCK(1);
 #endif
     for (unsigned k = 0; k < cnt; ++k)
-        for (unsigned i = x; i < width; ++i)
-            outs[k][i] = (uint8_t)((a[i] * (4u - w1[k]) + b[i] * w1[k] + 8u) >> 4);
+        for (unsigned i = x; i < width; ++i) {
+            const unsigned g = i / 16u;
+            const unsigned h = mid && (mid->still[0][g] & mid->still[1][g] & mid->still[2][g])
+                ? mid->y[i] * 4u : (unsigned)(a[i] + b[i]) >> 1;
+            const unsigned v = w1[k] == 0u ? a[i] * 2u : w1[k] == 1u ? a[i] + h : w1[k] == 2u ? h * 2u : b[i] + h;
+            outs[k][i] = (uint8_t)((v + 4u) >> 3);
+        }
 }
 
-/* Use a Q2 midpoint. Moving groups keep the current field's spatial
- * midpoint. The two surrounding rows must already be ready. */
+static inline void v0_bilinear_vertical(const uint16_t *a, const uint16_t *b, unsigned width,
+                                        const unsigned *w1, uint8_t *const *outs, unsigned cnt)
+{
+    v0_bilinear_vertical_mid(a, b, width, w1, outs, cnt, NULL);
+}
+
+/* The bilinear rows with, where the picture stands still, the preceding field's row as their
+ * midpoint. Moving groups keep the current field's spatial midpoint, so they equal
+ * v0_bilinear_vertical. The two surrounding rows must already be ready. */
 static inline void v0_adaptive_vertical(struct v0_history *hist, uint32_t gen,
                                         int shift, unsigned r, const uint16_t *a, const uint16_t *b,
                                         unsigned width, const unsigned *phase, uint8_t *const *out,
@@ -683,22 +787,8 @@ static inline void v0_adaptive_vertical(struct v0_history *hist, uint32_t gen,
         v0_bilinear_vertical(a, b, width, phase, out, count);
         return;
     }
-    uint16_t mid[1920];
-    for (unsigned x = 0; x < width; x += 16) {
-        unsigned k = x/16;
-        int still = cur->still[k] && cur[1].still[k] && prev->still[k];
-        for (unsigned i = x; i < x+16; ++i)
-            mid[i] = still ? prev->y[i]*4u : (a[i]+b[i]) >> 1;
-    }
-    unsigned w[2][V0_BILINEAR_GROUP], n[2] = {0, 0};
-    uint8_t *dst[2][V0_BILINEAR_GROUP];
-    for (unsigned i = 0; i < count; ++i) {
-        unsigned high = phase[i] >= 2u;
-        w[high][n[high]] = (phase[i] & 1u) * 2u;
-        dst[high][n[high]++] = out[i];
-    }
-    if (n[0]) v0_bilinear_vertical(a, mid, width, w[0], dst[0], n[0]);
-    if (n[1]) v0_bilinear_vertical(mid, b, width, w[1], dst[1], n[1]);
+    const struct v0_between mid = { prev->y, { cur->still, cur[1].still, prev->still } };
+    v0_bilinear_vertical_mid(a, b, width, phase, out, count, &mid);
 }
 
 static inline const uint16_t *v0_bilinear_get_row(struct v0_bilinear_rows *rows,
@@ -867,10 +957,13 @@ static inline void v0_resample_causal(unsigned width, const uint8_t *src,
             memset(cached + 1920u - pad, uv ? 128 : 16, pad);
 #ifdef __aarch64__
             if (map && map->width == width && map->neon_valid) {
-                for (unsigned x = 0; x < width; x += 16u) {
-                    const struct v0_bilinear_taps *t = &map->taps[uv][x/16u];
-                    vst1q_u8(out+x, v0_gather(in+t->offset, t->nearest));
-                }
+                const struct v0_bilinear_taps *t = map->taps[uv];
+                if (map->window[uv] == 32u)
+                    for (unsigned x = 0; x < width; x += 16u, ++t)
+                        vst1q_u8(out+x, v0_gather(v0_load(in+t->offset, 32u), t->nearest, 32u));
+                else
+                    for (unsigned x = 0; x < width; x += 16u, ++t)
+                        vst1q_u8(out+x, v0_gather(v0_load(in+t->offset, 16u), t->nearest, 16u));
             } else
 #endif
             {

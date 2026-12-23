@@ -38,6 +38,12 @@
 /* Process lifetime, set before building the sampling tables. Only the
  * direct NV12 path supports wider rows. The public fb ABI remains 640. */
 static int g_decode_width = CVBS_OUT_W;
+/* From 1152 pixels the colour (p, q, u, v) is kept once per pixel pair: NV12 stores no more. The
+ * chroma low-pass takes a faster pole there (rk_pq_chroma_pole), about the same bandwidth in
+ * time. Not below: at 960 pixels half the columns would fold the mixer's 2 fsc product (PAL
+ * 8.87 MHz) back onto the colour. */
+static inline int rk_chroma_half(void) { return g_decode_width > 1024; }
+static inline int rk_chroma_cols(void) { return g_decode_width >> rk_chroma_half(); }
 
 /* RAVEN STREAM: the continuous FM_S8 stream (rk_cvbs_feed). */
 static struct {
@@ -846,6 +852,7 @@ static struct {
     int16_t bc[RK_FX_BURST], bs[RK_FX_BURST];                 /* Q14 subcarrier at sample i */
     int32_t alpha;                                            /* video LPF, Q15 */
     int32_t taps[RK_FX_TAPS];                                 /* its first taps, Q15, sum 1 */
+    int16_t pole[4];                                          /* the same taps as rk_fx_lpf's factors, Q15 */
     uint8_t clk[256];
     int first_click;                                          /* smallest |code| that clicks */
 } TX;
@@ -907,6 +914,11 @@ static void rk_fx_tables(const fm_cvbs_demod_t *d, uint32_t fs_hz, int is_pal)
         int32_t total = 0;
         for (int t = 1; t < RK_FX_TAPS; t++) { TX.taps[t] = rk_fx_round(w[t] / sum * 32768.0f); total += TX.taps[t]; }
         TX.taps[0] = 32768 - total;
+        const float p1 = 1.0f - d->lpf_alpha, p2 = p1 * p1;
+        TX.pole[0] = rk_fx_q15(p1);
+        TX.pole[1] = rk_fx_q15(p2);
+        TX.pole[2] = rk_fx_q15(p2 * p2);
+        TX.pole[3] = rk_fx_q15(d->lpf_alpha / sum);
     }
     if (TX.fs == fs_hz && TX.pal == is_pal && TX.width == g_decode_width) return;
     const float fs = (float)fs_hz, us_to_s = fs * 1e-6f;
@@ -983,31 +995,45 @@ static inline uint32_t rk_fx_level(int32_t acc, const struct rk_fx_mat *m, int32
 }
 
 /* NEON gather tables (per standard): pixels 8g..8g+7 read their six samples (low and high of
- * the three positions) from lb[base[g] .. base[g] + 32) with one table lookup each. At 15.36 MS/s
- * the six stay within 16 samples (8 pixels + a carrier period), two table registers. High/Full can use three or four. */
+ * the three positions) with one table lookup each.
+ * wide 0: all six within lb[base .. base + 16), two table registers for all. Every width at
+ *         15.36 MS/s: 8 pixels and a carrier period.
+ * wide 1: each position has its own 16 samples (three pairs of registers): at higher rates the
+ *         carrier period is longer, but 8 pixels of 1.6 samples or less still fit.
+ * wide 2: each position its own 24 samples: narrow pictures at a high rate. */
 static struct {
     uint32_t fs;
     int pal, ok, wide;
-    int16_t base[RK_FIELD_MAX_WIDTH / 8];
+    int16_t base[RK_FIELD_MAX_WIDTH / 8][3];
     uint8_t idx[RK_FIELD_MAX_WIDTH / 8][6][16];
 } TN;
 
 static void rk_fx_gather_tables(void)
 {
+    const int16_t *const pos[3] = { TX.i0, TX.ip, TX.in };
+    const int groups = g_decode_width / 8;
     TN.ok = 1;
-    TN.wide = 0;
-    for (int g = 0; g < g_decode_width / 8; g++) {
-        int base = TX.ip[8 * g] < TX.i0[8 * g] ? TX.ip[8 * g] : TX.i0[8 * g];
-        TN.base[g] = (int16_t)base;
-        for (int k = 0; k < 8; k++) {
-            const int x = 8 * g + k;
-            const int pos[3] = { TX.i0[x], TX.ip[x], TX.in[x] };
-            for (int j = 0; j < 3; j++) {
-                for (int h = 0; h < 2; h++) {
-                    int e = pos[j] + h - base;          /* element 0..31 of the window */
-                    if (e < 0 || e > 31 || base + 32 > 2048) TN.ok = 0;
-                    if (e > 23) TN.wide = 2;
-                    else if (e > 15 && !TN.wide) TN.wide = 1;
+    TN.wide = rk_chroma_half();             /* rk_fx_comb_chroma has no wide 0 for these */
+    /* the narrowest window that holds every group */
+    for (int g = 0; g < groups; g++) {
+        const int x = 8 * g;
+        const int base = TX.ip[x] < TX.i0[x] ? TX.ip[x] : TX.i0[x];
+        for (int j = 0; j < 3; j++) {
+            if (pos[j][x + 7] + 1 - base > 15 && !TN.wide) TN.wide = 1;
+            if (pos[j][x + 7] + 1 - pos[j][x] > 15) TN.wide = 2;
+        }
+    }
+    const int reach = TN.wide == 2 ? 24 : 16;
+    for (int g = 0; g < groups; g++) {
+        const int x = 8 * g;
+        for (int j = 0; j < 3; j++) {
+            const int base = TN.wide ? pos[j][x] : TX.ip[x] < TX.i0[x] ? TX.ip[x] : TX.i0[x];
+            TN.base[g][j] = (int16_t)base;
+            if (base < 0 || base + reach > 2048) TN.ok = 0;
+            for (int h = 0; h < 2; h++) {
+                for (int k = 0; k < 8; k++) {
+                    const int e = pos[j][x + k] + h - base;
+                    if (e < 0 || e >= reach) TN.ok = 0;
                     TN.idx[g][2 * j + h][2 * k] = (uint8_t)(2 * e);
                     TN.idx[g][2 * j + h][2 * k + 1] = (uint8_t)(2 * e + 1);
                 }
@@ -1021,6 +1047,7 @@ static void rk_fx_gather_tables(void)
  * >> 15). The prefix uses TX's existing positions (NEON gathers); the suffix uses one clamped position.
  * When cp/cq are non-NULL, fuses chroma mixing (p = c*cos >> 14, q = c*sin >> 14) while ccol is
  * already in NEON registers, avoiding a second 1,280 B pass over ccol.
+ * half (rk_chroma_half): one p, q per pixel pair, the mean of its two products.
  * small: |lb| <= 16382 on this line, so |c| fits 15 bits and (c cos + 2^13) >> 14 is one SQRDMULH. */
 #define RK_FX_SMALL_PEAK 115   /* codes: 115 * 25939 / 256 * 45964 / 32768 (the FIR's L1 norm) < 16382 */
 static inline __attribute__((always_inline)) void
@@ -1028,24 +1055,33 @@ rk_fx_comb_chroma_v(const int16_t *lb, const int16_t *i0, const int16_t *f0, con
                               const int16_t *fp, const int16_t *in, const int16_t *fn,
                               int prefix, const int16_t tail[8], const int16_t *cc, const int16_t *cs,
                               int16_t *ycol, int16_t *ccol, int16_t *cp, int16_t *cq,
-                              const int wide, const int small)
+                              const int wide, const int small, const int half)
 {
     int x = 0;
+    int32_t ph = 0, qh = 0;                 /* half: the even pixel's products */
     (void)wide; (void)small;
 #if RK_NEON
     if (TN.ok) {
         for (int g = 0; x + 8 <= prefix; g++, x += 8) {
-            const uint8_t *w = (const uint8_t *)(lb + TN.base[g]);
             int16x8_t v[6];
             if (wide == 2) {
-                const uint8x16x4_t t = {{ vld1q_u8(w), vld1q_u8(w + 16), vld1q_u8(w + 32), vld1q_u8(w + 48) }};
                 RK_UNROLL_ALL
-                for (int j = 0; j < 6; j++) v[j] = vreinterpretq_s16_u8(vqtbl4q_u8(t, vld1q_u8(TN.idx[g][j])));
+                for (int j = 0; j < 3; j++) {
+                    const uint8_t *w = (const uint8_t *)(lb + TN.base[g][j]);
+                    const uint8x16x3_t t = { { vld1q_u8(w), vld1q_u8(w + 16), vld1q_u8(w + 32) } };
+                    v[2 * j] = vreinterpretq_s16_u8(vqtbl3q_u8(t, vld1q_u8(TN.idx[g][2 * j])));
+                    v[2 * j + 1] = vreinterpretq_s16_u8(vqtbl3q_u8(t, vld1q_u8(TN.idx[g][2 * j + 1])));
+                }
             } else if (wide) {
-                const uint8x16x3_t t = { { vld1q_u8(w), vld1q_u8(w + 16), vld1q_u8(w + 32) } };
                 RK_UNROLL_ALL
-                for (int j = 0; j < 6; j++) v[j] = vreinterpretq_s16_u8(vqtbl3q_u8(t, vld1q_u8(TN.idx[g][j])));
+                for (int j = 0; j < 3; j++) {
+                    const uint8_t *w = (const uint8_t *)(lb + TN.base[g][j]);
+                    const uint8x16x2_t t = { { vld1q_u8(w), vld1q_u8(w + 16) } };
+                    v[2 * j] = vreinterpretq_s16_u8(vqtbl2q_u8(t, vld1q_u8(TN.idx[g][2 * j])));
+                    v[2 * j + 1] = vreinterpretq_s16_u8(vqtbl2q_u8(t, vld1q_u8(TN.idx[g][2 * j + 1])));
+                }
             } else {
+                const uint8_t *w = (const uint8_t *)(lb + TN.base[g][0]);
                 const uint8x16x2_t t = { { vld1q_u8(w), vld1q_u8(w + 16) } };
                 RK_UNROLL_ALL
                 for (int j = 0; j < 6; j++) v[j] = vreinterpretq_s16_u8(vqtbl2q_u8(t, vld1q_u8(TN.idx[g][j])));
@@ -1060,7 +1096,12 @@ rk_fx_comb_chroma_v(const int16_t *lb, const int16_t *i0, const int16_t *f0, con
             if (ccol) vst1q_s16(ccol + x, k);
             if (cp) {
                 int16x8_t c = vld1q_s16(cc + x), s = vld1q_s16(cs + x);
-                if (small) {
+                if (half) {
+                    vst1_s16(cp + x / 2, vqrshrn_n_s32(vpaddq_s32(vmull_s16(vget_low_s16(k), vget_low_s16(c)),
+                                                                  vmull_high_s16(k, c)), 15));
+                    vst1_s16(cq + x / 2, vqrshrn_n_s32(vpaddq_s32(vmull_s16(vget_low_s16(k), vget_low_s16(s)),
+                                                                  vmull_high_s16(k, s)), 15));
+                } else if (small) {
                     const int16x8_t k2 = vaddq_s16(k, k);
                     vst1q_s16(cp + x, vqrdmulhq_s16(k2, c));
                     vst1q_s16(cq + x, vqrdmulhq_s16(k2, s));
@@ -1083,7 +1124,16 @@ rk_fx_comb_chroma_v(const int16_t *lb, const int16_t *i0, const int16_t *f0, con
         int16_t k = (int16_t)(raw - ya);
         ycol[x] = (int16_t)ya;
         if (ccol) ccol[x] = k;
-        if (cp) {
+        if (cp && half) {
+            const int32_t pk = (int32_t)k * (use_tail ? tail[6] : cc[x]), qk = (int32_t)k * (use_tail ? tail[7] : cs[x]);
+            if (x & 1) {
+                const int32_t pv = (ph + pk + 16384) >> 15, qv = (qh + qk + 16384) >> 15;
+                cp[x / 2] = (int16_t)(pv > 32767 ? 32767 : pv < -32768 ? -32768 : pv);
+                cq[x / 2] = (int16_t)(qv > 32767 ? 32767 : qv < -32768 ? -32768 : qv);
+            }
+            ph = pk;
+            qh = qk;
+        } else if (cp) {
             int32_t pv = ((int32_t)k * (use_tail ? tail[6] : cc[x]) + 8192) >> 14;
             int32_t qv = ((int32_t)k * (use_tail ? tail[7] : cs[x]) + 8192) >> 14;
             cp[x] = (int16_t)(pv > 32767 ? 32767 : pv < -32768 ? -32768 : pv);
@@ -1097,11 +1147,15 @@ static void rk_fx_comb_chroma(const int16_t *lb, const int16_t *i0, const int16_
                               int prefix, const int16_t tail[8], const int16_t *cc, const int16_t *cs,
                               int16_t *ycol, int16_t *ccol, int16_t *cp, int16_t *cq, int small)
 {
-#define RK_COMB(W, S) rk_fx_comb_chroma_v(lb, i0, f0, ip, fp, in, fn, prefix, tail, cc, cs, ycol, ccol, cp, cq, W, S)
-    if (TN.wide == 2) RK_COMB(2, 0);
-    else if (TN.wide) RK_COMB(1, 0);
-    else if (small) RK_COMB(0, 1);
-    else RK_COMB(0, 0);
+#define RK_COMB(W, S, H) rk_fx_comb_chroma_v(lb, i0, f0, ip, fp, in, fn, prefix, tail, cc, cs, ycol, ccol, cp, cq, W, S, H)
+    if (rk_chroma_half()) {
+        if (TN.wide == 2) RK_COMB(2, 0, 1);
+        else RK_COMB(1, 0, 1);              /* these widths come with the high rates only */
+    } else if (TN.wide == 2) RK_COMB(2, 0, 0);
+    else if (TN.wide && small) RK_COMB(1, 1, 0);
+    else if (TN.wide) RK_COMB(1, 0, 0);
+    else if (small) RK_COMB(0, 1, 0);
+    else RK_COMB(0, 0, 0);
 #undef RK_COMB
 }
 
@@ -1189,11 +1243,12 @@ static inline __attribute__((always_inline)) struct rk_uv8 rk_fx_rot8(const int1
 static void rk_fx_rotate(const int16_t *cp, const int16_t *cq, int32_t bc2, int32_t bs2, int vneg,
                          int32_t *ucol, int32_t *vcol)
 {
+    const int cols = rk_chroma_cols();
     int x = 0;
     const int32_t vs = vneg ? -1 : 1;
 #if RK_NEON
     const int32x4_t hi = vdupq_n_s32(65535), lo = vdupq_n_s32(-65535);
-    for (; x + 8 <= g_decode_width; x += 8) {
+    for (; x + 8 <= cols; x += 8) {
         int16x8_t p8 = vld1q_s16(cp + x), q8 = vld1q_s16(cq + x);
         /* Burst unit-vector coefficients are bounded by 2.45*4096; keep
          * the same 32-bit accumulator and round, without widening the inputs first. */
@@ -1208,7 +1263,7 @@ static void rk_fx_rotate(const int16_t *cp, const int16_t *cq, int32_t bc2, int3
         vst1q_s32(vcol + x + 4, vminq_s32(hi, vmaxq_s32(lo, vh)));
     }
 #endif
-    for (; x < g_decode_width; x++) {
+    for (; x < cols; x++) {
         int32_t u = ((int32_t)cp[x] * bc2 + (int32_t)cq[x] * bs2 + 2048) >> 12;
         int32_t v = vs * (((int32_t)cp[x] * bs2 - (int32_t)cq[x] * bc2 + 2048) >> 12);
         ucol[x] = u > 65535 ? 65535 : u < -65535 ? -65535 : u;
@@ -1244,12 +1299,76 @@ static inline uint8x8_t rk_fx_pairs(uint8x8_t l, uint8x8_t h, const struct rk_fx
 }
 #endif
 
+/* The row's chroma pairs x .. x + 15 into o->uv, with the even row above where there is one. */
+#if RK_NEON
+static inline void rk_nv12_pairs8(struct rk_nv12_out *o, int x, uint8x8x2_t uv)
+{
+    if (o->top) {
+        uint8x8x2_t h = vld2_u8(o->hist + x);
+        uv.val[0] = vrhadd_u8(h.val[0], uv.val[0]);
+        uv.val[1] = vrhadd_u8(h.val[1], uv.val[1]);
+    } else if (o->hist) {
+        vst2_u8(o->hist + x, uv);
+    }
+    vst2_u8(o->uv + x, uv);
+}
+#endif
+
+/* rk_fx_yuv_nv12 with one u, v per pixel pair (rk_chroma_half) */
+static void rk_fx_yuv_nv12_half(const int16_t *ycol, const int32_t *ucol, const int32_t *vcol,
+                                const struct rk_fx_mat *m, struct rk_nv12_out *o)
+{
+    int x = 0;
+#if RK_NEON
+    const struct rk_fx_lev lv = rk_fx_lev_of(m);
+    for (; x + 16 <= g_decode_width; x += 16) {
+        const int32x4_t ul = vld1q_s32(ucol + x / 2), uh = vld1q_s32(ucol + x / 2 + 4);
+        const int32x4_t vl = vld1q_s32(vcol + x / 2), vh = vld1q_s32(vcol + x / 2 + 4);
+        const int32x4_t kl = vmlaq_n_s32(vmulq_n_s32(ul, m->ku), vl, m->kv);     /* the pairs' share of Y */
+        const int32x4_t kh = vmlaq_n_s32(vmulq_n_s32(uh, m->ku), vh, m->kv);
+        const int16x8_t y0 = vld1q_s16(ycol + x), y1 = vld1q_s16(ycol + x + 8);
+        const int16_t ky = (int16_t)m->ky;
+        const uint8x8_t a = rk_fx_level8(vmlal_n_s16(vzip1q_s32(kl, kl), vget_low_s16(y0), ky),
+                                         vmlal_high_n_s16(vzip2q_s32(kl, kl), y0, ky), &lv, lv.y_base);
+        const uint8x8_t b = rk_fx_level8(vmlal_n_s16(vzip1q_s32(kh, kh), vget_low_s16(y1), ky),
+                                         vmlal_high_n_s16(vzip2q_s32(kh, kh), y1, ky), &lv, lv.y_base);
+        vst1q_u8(o->y + x, vminq_u8(lv.y_hi, vmaxq_u8(lv.lo, vcombine_u8(a, b))));
+        const uint8x8_t cb = rk_fx_level8(vmlaq_n_s32(vmulq_n_s32(ul, m->bu), vl, m->bv),
+                                          vmlaq_n_s32(vmulq_n_s32(uh, m->bu), vh, m->bv), &lv, lv.c_base);
+        const uint8x8_t cr = rk_fx_level8(vmlaq_n_s32(vmulq_n_s32(ul, m->ru), vl, m->rv),
+                                          vmlaq_n_s32(vmulq_n_s32(uh, m->ru), vh, m->rv), &lv, lv.c_base);
+        const uint8x16_t c = vminq_u8(lv.c_hi, vmaxq_u8(lv.lo, vcombine_u8(cb, cr)));
+        rk_nv12_pairs8(o, x, (uint8x8x2_t){ { vget_low_u8(c), vget_high_u8(c) } });
+    }
+#endif
+    for (; x + 2 <= g_decode_width; x += 2) {
+        const int32_t u = ucol[x / 2], v = vcol[x / 2], k = m->ku * u + m->kv * v;
+        uint32_t cb = rk_fx_level(m->bu * u + m->bv * v, m, 128, 16, 240);
+        uint32_t cr = rk_fx_level(m->ru * u + m->rv * v, m, 128, 16, 240);
+        o->y[x]     = (uint8_t)rk_fx_level(m->ky * ycol[x] + k, m, 16, 16, 235);
+        o->y[x + 1] = (uint8_t)rk_fx_level(m->ky * ycol[x + 1] + k, m, 16, 16, 235);
+        if (o->top) {
+            cb = (o->hist[x] + cb + 1u) >> 1;
+            cr = (o->hist[x + 1] + cr + 1u) >> 1;
+        } else if (o->hist) {
+            o->hist[x] = (uint8_t)cb;
+            o->hist[x + 1] = (uint8_t)cr;
+        }
+        o->uv[x] = (uint8_t)cb;
+        o->uv[x + 1] = (uint8_t)cr;
+    }
+}
+
 /* Fused BT.709 matrix + NV12 4:2:0 subsampling: writes luma directly to o->y and interleaved
  * rounded-mean chroma directly to o->uv (eliminates y8/cb8/cr8 intermediate buffers and memcpy). */
 static void rk_fx_yuv_nv12(const int16_t *ycol, const int32_t *ucol, const int32_t *vcol,
                            const struct rk_fx_mat *m, struct rk_nv12_out *o)
 {
     int x = 0;
+    if (ucol && rk_chroma_half()) {
+        rk_fx_yuv_nv12_half(ycol, ucol, vcol, m, o);
+        return;
+    }
 #if RK_NEON
     const struct rk_fx_lev lv = rk_fx_lev_of(m);
     const uint8x8_t m128 = vdup_n_u8(128);
@@ -1287,14 +1406,7 @@ static void rk_fx_yuv_nv12(const int16_t *ycol, const int32_t *ucol, const int32
             uv.val[0] = m128;
             uv.val[1] = m128;
         }
-        if (o->top) {
-            uint8x8x2_t h = vld2_u8(o->hist + x);
-            uv.val[0] = vrhadd_u8(h.val[0], uv.val[0]);
-            uv.val[1] = vrhadd_u8(h.val[1], uv.val[1]);
-        } else if (o->hist) {
-            vst2_u8(o->hist + x, uv);
-        }
-        vst2_u8(o->uv + x, uv);
+        rk_nv12_pairs8(o, x, uv);
     }
 #endif
     for (; x + 2 <= g_decode_width; x += 2) {
@@ -1362,14 +1474,7 @@ static inline __attribute__((always_inline)) void rk_fx_rot_yuv_nv12(const int16
         uint8x8x2_t uv;
         uv.val[0] = rk_fx_pairs(cbl[0], cbl[1], &lv);
         uv.val[1] = rk_fx_pairs(crl[0], crl[1], &lv);
-        if (o->top) {
-            uint8x8x2_t h = vld2_u8(o->hist + x);
-            uv.val[0] = vrhadd_u8(h.val[0], uv.val[0]);
-            uv.val[1] = vrhadd_u8(h.val[1], uv.val[1]);
-        } else if (o->hist) {
-            vst2_u8(o->hist + x, uv);
-        }
-        vst2_u8(o->uv + x, uv);
+        rk_nv12_pairs8(o, x, uv);
     }
 #endif
     for (; x + 2 <= g_decode_width; x += 2) {
@@ -1579,32 +1684,43 @@ static unsigned rk_pq_declick(const uint8_t *src, int16_t *dst, int cnt)
 
 /* Picture: chroma low-pass forward and then backward (zero phase: the colour stays on its pixels
  * instead of trailing ~2 pixels right). The pole is a shift, so the serial loop has no multiply:
- * 1/4 per pass, 1/8 from half the level up. */
+ * 1/4 per pass, 1/8 from half the level up. With one column per pixel pair 3/8 and 1/4: over two
+ * pixels a pole of 1/4 is 7/16, but 1/2 lets the mixer's 2 fsc product through on flat colour, and
+ * one of 1/8 is 15/64. The pole in eighths. */
+static inline int rk_pq_chroma_pole(int level)
+{
+    if (rk_chroma_half()) return level >= RK_PQ_ONE / 2 ? 2 : 3;
+    return level >= RK_PQ_ONE / 2 ? 1 : 2;
+}
+/* 3/8: (h + (h >> 1) + 1) >> 1 with h = (x - f) >> 1; |x|, |f| <= 18200, so 16 bits hold it */
+static inline int32_t rk_pq_chroma_step(int32_t f, int32_t x, int pole)
+{
+    if (pole != 3) return f + ((x - f + (pole == 1 ? 4 : 2)) >> (pole == 1 ? 3 : 2));
+    const int32_t h = (x - f) >> 1;
+    return f + ((h + (h >> 1) + 1) >> 1);
+}
 static inline __attribute__((always_inline)) void rk_pq_chroma_run(int16_t *ucol, int16_t *vcol, int level, int width)
 {
-    const int sh = level >= RK_PQ_ONE / 2 ? 3 : 2, rnd = 1 << (sh - 1);
+    const int pole = rk_pq_chroma_pole(level);
     int32_t uf = 0, vf = 0;
     for (int x = 0; x < width; x++) {
-        uf += ((int32_t)ucol[x] - uf + rnd) >> sh;
-        vf += ((int32_t)vcol[x] - vf + rnd) >> sh;
-        ucol[x] = (int16_t)uf;
-        vcol[x] = (int16_t)vf;
+        ucol[x] = (int16_t)(uf = rk_pq_chroma_step(uf, ucol[x], pole));
+        vcol[x] = (int16_t)(vf = rk_pq_chroma_step(vf, vcol[x], pole));
     }
     for (int x = width - 1; x >= 0; x--) {
-        uf += ((int32_t)ucol[x] - uf + rnd) >> sh;
-        vf += ((int32_t)vcol[x] - vf + rnd) >> sh;
-        ucol[x] = (int16_t)uf;
-        vcol[x] = (int16_t)vf;
+        ucol[x] = (int16_t)(uf = rk_pq_chroma_step(uf, ucol[x], pole));
+        vcol[x] = (int16_t)(vf = rk_pq_chroma_step(vf, vcol[x], pole));
     }
 }
 
-/* Keep constant loop bounds at the default and maximum widths. This also
+/* Keep constant loop bounds at the default width and at 800 and 1600 pixels (800 columns). This also
  * lets clang unroll the serial filter when a worker gets just one row. */
 static void rk_pq_chroma(int16_t *ucol, int16_t *vcol, int level)
 {
-    if (g_decode_width == CVBS_OUT_W) rk_pq_chroma_run(ucol, vcol, level, CVBS_OUT_W);
-    else if (g_decode_width == RK_FIELD_MAX_WIDTH) rk_pq_chroma_run(ucol, vcol, level, RK_FIELD_MAX_WIDTH);
-    else rk_pq_chroma_run(ucol, vcol, level, g_decode_width);
+    const int cols = rk_chroma_cols();
+    if (cols == CVBS_OUT_W) rk_pq_chroma_run(ucol, vcol, level, CVBS_OUT_W);
+    else if (cols == RK_FIELD_MAX_WIDTH / 2) rk_pq_chroma_run(ucol, vcol, level, RK_FIELD_MAX_WIDTH / 2);
+    else rk_pq_chroma_run(ucol, vcol, level, cols);
 }
 #if RK_NEON
 /* 8 x 8 transpose of 16-bit lanes */
@@ -1632,14 +1748,22 @@ static inline void rk_transpose8(int16x8_t v[8])
  * so the lines are the lanes. Same integers: with h = (x - f) >> 1 (SHSUB, cannot overflow),
  * (x - f + 2^(sh-1)) >> sh == (h + 2^(sh-2)) >> (sh - 1), a rounding shift (SRSRA).
  * Walk the width x 8 scratch forward and back to avoid recalculating
- * offsets for each lane at runtime widths. Duplicate columns are valid. */
-#define RK_CHROMA8(SH) do { \
+ * offsets for each lane at runtime widths. Duplicate columns are valid.
+ * STEP(f, x): rk_pq_chroma_step at a pole of 1, 2 or 3 eighths. */
+#define RK_CHROMA_STEP1(f, x) vrsraq_n_s16(f, vhsubq_s16(x, f), 2)
+#define RK_CHROMA_STEP2(f, x) vrsraq_n_s16(f, vhsubq_s16(x, f), 1)
+static inline int16x8_t rk_chroma_step3(int16x8_t f, int16x8_t x)
+{
+    const int16x8_t h = vhsubq_s16(x, f);
+    return vrsraq_n_s16(f, vsraq_n_s16(h, h, 1), 1);
+}
+#define RK_CHROMA8(STEP) do { \
     for (int x = 0; x < width; x += 8) { \
         int16x8_t v[8]; \
         for (int k = 0; k < 8; k++) v[k] = vld1q_s16(col[k] + x); \
         rk_transpose8(v); \
         for (int k = 0; k < 8; k++) { \
-            f = vrsraq_n_s16(f, vhsubq_s16(v[k], f), (SH) - 1); \
+            f = STEP(f, v[k]); \
             vst1q_s16(tmp, f); tmp += 8; \
         } \
     } \
@@ -1647,22 +1771,26 @@ static inline void rk_transpose8(int16x8_t v[8])
         int16x8_t v[8]; \
         for (int k = 7; k >= 0; k--) { \
             tmp -= 8; \
-            f = vrsraq_n_s16(f, vhsubq_s16(vld1q_s16(tmp), f), (SH) - 1); \
+            f = STEP(f, vld1q_s16(tmp)); \
             v[k] = f; \
         } \
         rk_transpose8(v); \
         for (int k = 0; k < 8; k++) vst1q_s16(col[k] + x, v[k]); \
     } \
 } while (0)
-_Static_assert(RK_FIELD_MAX_WIDTH % 8 == 0, "rk_pq_chroma8 works on blocks of 8 pixels");
+_Static_assert(RK_FIELD_MAX_WIDTH % 16 == 0, "rk_pq_chroma8 works on blocks of 8 columns");
 static void rk_pq_chroma8(int16_t *const col[8], int16_t *tmp, int level)
 {
-    const int width = g_decode_width;
+    const int width = rk_chroma_cols();
     int16x8_t f = vdupq_n_s16(0);
-    if (level >= RK_PQ_ONE / 2) RK_CHROMA8(3);
-    else RK_CHROMA8(2);
+    const int pole = rk_pq_chroma_pole(level);
+    if (pole == 1) RK_CHROMA8(RK_CHROMA_STEP1);
+    else if (pole == 2) RK_CHROMA8(RK_CHROMA_STEP2);
+    else RK_CHROMA8(rk_chroma_step3);
 }
 #undef RK_CHROMA8
+#undef RK_CHROMA_STEP1
+#undef RK_CHROMA_STEP2
 #endif
 
 /* Picture: chroma noise is new on every line, so after the horizontal filter it still shows as
@@ -1682,6 +1810,7 @@ static inline __attribute__((always_inline)) void rk_pq_chroma_rows(const int16_
                                                                     int32_t bs2, const int vneg, const int mix,
                                                                     int32_t limit, int32_t keep)
 {
+    const int cols = rk_chroma_cols();
     int x = 0;
 #if RK_NEON
     const int32x4_t vlim = vdupq_n_s32(limit);
@@ -1697,7 +1826,7 @@ static inline __attribute__((always_inline)) void rk_pq_chroma_rows(const int16_
         } \
     } while (0)
     RK_UNROLL2
-    for (; x + 8 <= g_decode_width; x += 8) {
+    for (; x + 8 <= cols; x += 8) {
         struct rk_uv8 o = rk_fx_rot8(cp + x, cq + x, (int16_t)bc2, (int16_t)bs2, vneg);
         if (mix) {
             RK_ROW4(o.ul, o.vl, x);
@@ -1708,7 +1837,7 @@ static inline __attribute__((always_inline)) void rk_pq_chroma_rows(const int16_
     }
 #undef RK_ROW4
 #endif
-    for (; x < g_decode_width; x++) {
+    for (; x < cols; x++) {
         int32_t u = rk_fx_rot_u(cp[x], cq[x], bc2, bs2), v = rk_fx_rot_v(cp[x], cq[x], bc2, bs2, vneg);
         const int32_t du = g_pq_vc.u[x] - u, dv = g_pq_vc.v[x] - v;
         if (mix == 1) {
@@ -1816,7 +1945,7 @@ static void rk_pq_vertical_y(uint8_t *y, const struct rk_line_rec *r, int level)
 static inline __attribute__((always_inline)) void rk_pq_luma_detail_v(int16_t *ycol, const int16_t *ccol, const int16_t *cc, const int16_t *cs,
                               int short_x, int16_t short_c, int16_t short_s,
                               int16_t bc2, int16_t bs2, const int32_t *ucol, const int32_t *vcol, const int vneg,
-                              int level)
+                              int level, const int half)
 {
     /* FM noise rises with frequency and the notch took the most of it: the detail comes back
      * in full on a clean field and fades out by half the level range */
@@ -1833,22 +1962,38 @@ static inline __attribute__((always_inline)) void rk_pq_luma_detail_v(int16_t *y
     RK_UNROLL2
     for (; x + 8 <= lim; x += 8) {
         const int16x8_t c = vld1q_s16(cc + x), s = vld1q_s16(cs + x);
-        const int16x8_t nu = vcombine_s16(vrshrn_n_s32(vmlal_n_s16(vmull_n_s16(vget_low_s16(c), bn), vget_low_s16(s), sn), 14),
-                                          vrshrn_n_s32(vmlal_high_n_s16(vmull_high_n_s16(c, bn), s, sn), 14));
-        const int16x8_t nv = vcombine_s16(vrshrn_n_s32(vmlsl_n_s16(vmull_n_s16(vget_low_s16(c), sn), vget_low_s16(s), bn), 14),
-                                          vrshrn_n_s32(vmlsl_high_n_s16(vmull_high_n_s16(c, sn), s, bn), 14));
-        const int16x8_t u = vcombine_s16(vrshrn_n_s32(vld1q_s32(ucol + x), 2), vrshrn_n_s32(vld1q_s32(ucol + x + 4), 2));
-        const int16x8_t v = vcombine_s16(vrshrn_n_s32(vld1q_s32(vcol + x), 2), vrshrn_n_s32(vld1q_s32(vcol + x + 4), 2));
-        int32x4_t cl = vmull_s16(vget_low_s16(u), vget_low_s16(nu)), ch = vmull_high_s16(u, nu);
-        if (vneg) {
-            cl = vmlsl_s16(cl, vget_low_s16(v), vget_low_s16(nv));
-            ch = vmlsl_high_s16(ch, v, nv);
-        } else {
-            cl = vmlal_s16(cl, vget_low_s16(v), vget_low_s16(nv));
-            ch = vmlal_high_s16(ch, v, nv);
-        }
-        const int16x8_t col = vcombine_s16(vqrshrn_n_s32(cl, 9), vqrshrn_n_s32(ch, 9));
         const int16x8_t k = vld1q_s16(ccol + x), y = vld1q_s16(ycol + x);
+        int32x4_t cl, ch;
+        int16x8_t col;
+        if (half) {
+            /* the same sum with the pair's colour turned first: c (u bn + v sn) + s (u sn - v bn) */
+            const int16x4_t u = vrshrn_n_s32(vld1q_s32(ucol + x / 2), 2);
+            const int16x4_t v = vrshrn_n_s32(vld1q_s32(vcol + x / 2), 2);
+            int32x4_t al = vmull_n_s16(u, bn), bl = vmull_n_s16(u, sn);
+            al = vneg ? vmlsl_n_s16(al, v, sn) : vmlal_n_s16(al, v, sn);
+            bl = vneg ? vmlal_n_s16(bl, v, bn) : vmlsl_n_s16(bl, v, bn);
+            const int16x4_t a = vqrshrn_n_s32(al, 11), b = vqrshrn_n_s32(bl, 11);
+            cl = vmlal_s16(vmull_s16(vget_low_s16(c), vzip1_s16(a, a)), vget_low_s16(s), vzip1_s16(b, b));
+            ch = vmlal_s16(vmull_s16(vget_high_s16(c), vzip2_s16(a, a)), vget_high_s16(s), vzip2_s16(b, b));
+            col = vcombine_s16(vqrshrn_n_s32(cl, 12), vqrshrn_n_s32(ch, 12));
+        } else {
+            const int16x8_t nu = vcombine_s16(vrshrn_n_s32(vmlal_n_s16(vmull_n_s16(vget_low_s16(c), bn), vget_low_s16(s), sn), 14),
+                                              vrshrn_n_s32(vmlal_high_n_s16(vmull_high_n_s16(c, bn), s, sn), 14));
+            const int16x8_t nv = vcombine_s16(vrshrn_n_s32(vmlsl_n_s16(vmull_n_s16(vget_low_s16(c), sn), vget_low_s16(s), bn), 14),
+                                              vrshrn_n_s32(vmlsl_high_n_s16(vmull_high_n_s16(c, sn), s, bn), 14));
+            const int16x8_t u = vcombine_s16(vrshrn_n_s32(vld1q_s32(ucol + x), 2), vrshrn_n_s32(vld1q_s32(ucol + x + 4), 2));
+            const int16x8_t v = vcombine_s16(vrshrn_n_s32(vld1q_s32(vcol + x), 2), vrshrn_n_s32(vld1q_s32(vcol + x + 4), 2));
+            cl = vmull_s16(vget_low_s16(u), vget_low_s16(nu));
+            ch = vmull_high_s16(u, nu);
+            if (vneg) {
+                cl = vmlsl_s16(cl, vget_low_s16(v), vget_low_s16(nv));
+                ch = vmlsl_high_s16(ch, v, nv);
+            } else {
+                cl = vmlal_s16(cl, vget_low_s16(v), vget_low_s16(nv));
+                ch = vmlal_high_s16(ch, v, nv);
+            }
+            col = vcombine_s16(vqrshrn_n_s32(cl, 9), vqrshrn_n_s32(ch, 9));
+        }
         int32x4_t dl, dh;                  /* (k - col) * keep, rounded, / 256 */
         if (keep == RK_PQ_ONE) {
             dl = vsubl_s16(vget_low_s16(k), vget_low_s16(col));
@@ -1865,8 +2010,15 @@ static inline __attribute__((always_inline)) void rk_pq_luma_detail_v(int16_t *y
         const int16_t sx = x < lim ? cs[x] : short_s;
         const int16_t nu = (int16_t)((cx * bn + sx * sn + 8192) >> 14);
         const int16_t nv = (int16_t)((cx * sn - sx * bn + 8192) >> 14);
-        const int16_t u = (int16_t)((ucol[x] + 2) >> 2), v = (int16_t)(vs * (int16_t)((vcol[x] + 2) >> 2));
+        const int cx2 = half ? x / 2 : x;
+        const int16_t u = (int16_t)((ucol[cx2] + 2) >> 2), v = (int16_t)(vs * (int16_t)((vcol[cx2] + 2) >> 2));
         int32_t col = (u * nu + v * nv + 256) >> 9;
+        if (half) {
+            int32_t a = (u * bn + v * sn + 1024) >> 11, b = (u * sn - v * bn + 1024) >> 11;
+            a = a > 32767 ? 32767 : a < -32768 ? -32768 : a;
+            b = b > 32767 ? 32767 : b < -32768 ? -32768 : b;
+            col = (cx * a + sx * b + 2048) >> 12;
+        }
         col = col > 32767 ? 32767 : col < -32768 ? -32768 : col;
         const int32_t y = ycol[x] + (((ccol[x] - col) * keep + 128) >> 8);
         ycol[x] = (int16_t)(y > 32767 ? 32767 : y < -32768 ? -32768 : y);
@@ -1878,8 +2030,13 @@ static void rk_pq_luma_detail(int16_t *ycol, const int16_t *ccol, const int16_t 
                               int16_t bc2, int16_t bs2, const int32_t *ucol, const int32_t *vcol, int vneg,
                               int level)
 {
-    if (vneg) rk_pq_luma_detail_v(ycol, ccol, cc, cs, short_x, short_c, short_s, bc2, bs2, ucol, vcol, 1, level);
-    else rk_pq_luma_detail_v(ycol, ccol, cc, cs, short_x, short_c, short_s, bc2, bs2, ucol, vcol, 0, level);
+#define RK_DETAIL(N, H) rk_pq_luma_detail_v(ycol, ccol, cc, cs, short_x, short_c, short_s, bc2, bs2, ucol, vcol, N, level, H)
+    if (rk_chroma_half()) {
+        if (vneg) RK_DETAIL(1, 1);
+        else RK_DETAIL(0, 1);
+    } else if (vneg) RK_DETAIL(1, 0);
+    else RK_DETAIL(0, 0);
+#undef RK_DETAIL
 }
 
 /* docs/NEON-AUDIT.md, "Two decode workers": a line is decoded in two halves.
@@ -1910,7 +2067,7 @@ struct rk_front_scratch {
  * short-line subcarrier clamping is represented by (short_x, short_c, short_s) instead of 2.5 KiB. */
 struct rk_front {
     int16_t ya[RK_FIELD_MAX_WIDTH], ccol[RK_FIELD_MAX_WIDTH];       /* comb luma (blank not yet taken off), chroma */
-    int16_t cp[RK_FIELD_MAX_WIDTH], cq[RK_FIELD_MAX_WIDTH];         /* chroma x cos / x sin, low-passed */
+    int16_t cp[RK_FIELD_MAX_WIDTH], cq[RK_FIELD_MAX_WIDTH];         /* chroma x cos / x sin, low-passed (rk_chroma_cols) */
     uint16_t short_x;                               /* g_decode_width on nominal lines; clamp index if short */
     int16_t short_c, short_s;                       /* clamped subcarrier value for x >= short_x */
     float blank_f, inv;                             /* the line's own levels (C2) */
@@ -1990,6 +2147,43 @@ static void rk_fx_unblank(const int16_t *ya, int32_t blank, int16_t *ycol)
         int32_t yv = ya[x] - blank;
         ycol[x] = (int16_t)(yv > 32767 ? 32767 : yv < -32768 ? -32768 : yv);
     }
+}
+
+/* The video LPF at High and Full, where no detail filter follows the porch: the eight taps
+ * a p^t factor into a (1 + p z^-1)(1 + p^2 z^-2)(1 + p^4 z^-4), three multiplies in 16-bit lanes
+ * instead of eight in 32. Every sum stays below 12970 / alpha < 24400. Writes out[0..n-1] from
+ * x[-7..n-1]; the NEON loop reads from x[-8]. */
+static inline int32_t rk_fx_mulq15(int32_t a, int32_t b) { return (a * b + 16384) >> 15; }
+static inline int32_t rk_fx_lpf2(const int16_t *x)
+{
+    const int32_t a = x[0] + rk_fx_mulq15(x[-1], TX.pole[0]), b = x[-2] + rk_fx_mulq15(x[-3], TX.pole[0]);
+    return a + rk_fx_mulq15(b, TX.pole[1]);
+}
+static void rk_fx_lpf(const int16_t *x, int16_t *out, int n)
+{
+    int j = 0;
+#if RK_NEON
+    if (n >= 8) {
+        const int16x8_t k = vcombine_s16(vld1_s16(TX.pole), vdup_n_s16(0));
+        int16x8_t x0 = vld1q_s16(x - 8), z = vdupq_n_s16(0);
+        /* the lanes these two still miss (x[-9] and before) reach no output */
+        int16x8_t y0 = vaddq_s16(x0, vqrdmulhq_laneq_s16(vextq_s16(z, x0, 7), k, 0));
+        int16x8_t w0 = vaddq_s16(y0, vqrdmulhq_laneq_s16(vextq_s16(z, y0, 6), k, 1));
+        RK_UNROLL2
+        for (; j + 8 <= n; j += 8) {
+            const int16x8_t x1 = vld1q_s16(x + j);
+            const int16x8_t y1 = vaddq_s16(x1, vqrdmulhq_laneq_s16(vextq_s16(x0, x1, 7), k, 0));
+            const int16x8_t w1 = vaddq_s16(y1, vqrdmulhq_laneq_s16(vextq_s16(y0, y1, 6), k, 1));
+            const int16x8_t v1 = vaddq_s16(w1, vqrdmulhq_laneq_s16(vextq_s16(w0, w1, 4), k, 2));
+            vst1q_s16(out + j, vqrdmulhq_laneq_s16(v1, k, 3));
+            x0 = x1;
+            y0 = y1;
+            w0 = w1;
+        }
+    }
+#endif
+    for (; j < n; j++)
+        out[j] = (int16_t)rk_fx_mulq15(rk_fx_lpf2(x + j) + rk_fx_mulq15(rk_fx_lpf2(x + j - 4), TX.pole[2]), TX.pole[3]);
 }
 
 static void rk_line_front(const struct rk_line_rec *r, struct rk_front *f, struct rk_front_scratch *s, int level)
@@ -2097,10 +2291,14 @@ static void rk_line_front(const struct rk_line_rec *r, struct rk_front *f, struc
             19386, 16136, 2021, -1945, -2396, -1991, -266, 1823
         };
         int j = 0;
+        if (r->sample_rate_hz != 15360000u) {
+            rk_fx_lpf(xs, lb + lo, hi - lo);
+            j = hi - lo;
+        }
         while (j < hi - lo) {
             /* 128 + lo = sample 140, between porch end and first Y tap. */
-            int active = r->sample_rate_hz == 15360000u && j >= 128;
-            int stop = !active && r->sample_rate_hz == 15360000u && hi-lo > 128 ? 128 : hi-lo;
+            int active = j >= 128;
+            int stop = !active && hi-lo > 128 ? 128 : hi-lo;
             const int32_t *h = active ? detail : TX.taps;
 #if RK_NEON
             /* the taps stay in one register (by-element MACs), the loop over them is unrolled */
@@ -2248,7 +2446,7 @@ static void rk_line_front(const struct rk_line_rec *r, struct rk_front *f, struc
         } else {
             /* the float path's 1-pole chroma LPF (0.70 / 0.30) */
             int32_t pf = 0, qf = 0;
-            for (int x = 0; x < g_decode_width; x++) {
+            for (int x = 0; x < rk_chroma_cols(); x++) {
                 pf += (((int32_t)cp[x] - pf) * 9830 + 16384) >> 15;
                 qf += (((int32_t)cq[x] - qf) * 9830 + 16384) >> 15;
                 cp[x] = (int16_t)pf;
@@ -2366,7 +2564,7 @@ static void rk_line_back(fm_cvbs_demod_t *d, const struct rk_line_rec *r, struct
         }
         const int32_t bc2 = rk_fx_round(cg * burst_cos * 4096.0f);
         const int32_t bs2 = rk_fx_round(cg * burst_sin * 4096.0f);
-        if (nv12 && !pq_on) {
+        if (nv12 && !pq_on && !rk_chroma_half()) {
             /* No stateful chroma PQ filter: fuse rotation directly into NV12 output (skips ucol/vcol). */
             bc2_saved = bc2;
             bs2_saved = bs2;
@@ -3112,7 +3310,7 @@ static void rk_cvbs_skip(fm_cvbs_demod_t *d, uint32_t n)
     d->prev_q = 0;
 }
 
-/* ---- Phase C2: the sync stage at 3.84 MS/s ----
+/* ---- Phase C2: the sync stage at 3.84 MS/s (Full: groups of 8, so 3.84 again; High: 5.12) ----
  *
  * The float sync (removed in C4) ran a 450 kHz low-pass, a level tracker and a leaky pulse
  * integrator on every one of the 15.36 M samples a second. Here each block's FM_S8 bytes become Q12 radians once (the
@@ -3126,20 +3324,22 @@ static void rk_cvbs_skip(fm_cvbs_demod_t *d, uint32_t n)
  * finer than the 4-sample group. Groups are counted from the stream start or the last gap; a
  * group a job boundary cuts waits for the next job, so jobs can end anywhere (#21 F11). */
 #define RK_FS_RING  4096u            /* groups kept for the line level windows (~4.3 ms) */
-#define RK_FS_DELAY 3.15f            /* full-rate samples: the float path's edge (calibrated) */
+#define RK_FS_DELAY 3.15f            /* samples at 15.36 MS/s: the float path's edge (calibrated) */
+#define RK_FS_STEP_MAX 8u
 static struct {
     int32_t sl, prev_sl;             /* sync low-pass, Q12 */
     int32_t slev, wlev;              /* sync tip and white, Q20 */
     int32_t init;                    /* level warm-up groups */
+    uint32_t step;                   /* samples in a group: 4, or 8 at Full (30.72 MS/s) */
     int32_t a4;                      /* the 450 kHz pole at the group rate, Q15 */
     int32_t run;                     /* the pulse integrator, full-rate samples */
     uint64_t edge;                   /* stream index of the current run's threshold crossing,
                                       * rounded: integer, as a float loses whole samples past
                                       * 2^24 (~1.1 s) and its round-up could pass `now` */
-    int16_t tail[3];                 /* samples of a group a job boundary cut */
+    int16_t tail[RK_FS_STEP_MAX - 1u];   /* samples of a group a job boundary cut (Q12; codes at Full) */
     unsigned ntail;
-    int32_t last;                    /* declick: the last good Q12 value */
-    int16_t ring[RK_FS_RING];        /* group means: group k covers base + 4k .. base + 4k + 3 */
+    int32_t last;                    /* declick: the last good value, as tail */
+    int16_t ring[RK_FS_RING];        /* group means: group k starts at base + step k */
     uint64_t base;                   /* stream index of group 0 (the stream start or a gap's end) */
     uint32_t groups;                 /* groups since base */
     int rebase;                      /* a gap: base moves to the next group */
@@ -3148,16 +3348,18 @@ static struct {
     /* per standard (rk_fs_consts): the float path's limits, in samples */
     float k_nom, k_fly, k_ph_lock, k_ph_free, k_lock_win, k_vp_lo, k_vp_hi;
     int32_t k_min_hsync, k_broad, k_rearm, k_train;
+    float delay;                     /* RK_FS_DELAY at this rate */
     uint32_t k_fs;
-} g_fs = { .a4 = 0, .rebase = 1 };
-#define RK_FS_TILE_GROUPS 64u   /* 256 FM_S8 samples -> 64 group means (128 B on stack; no g_fs_q) */
+} g_fs = { .step = 4u, .a4 = 0, .rebase = 1 };
+#define RK_FS_TILE_GROUPS 64u   /* 256 FM_S8 samples (Full: 512) -> 64 group means (128 B on stack; no g_fs_q) */
 
-/* Mean of the group means whose 4 samples lie in [from, to), in radians. */
+/* Mean of the group means whose samples all lie in [from, to), in radians. */
 static float rk_fs_mean(uint64_t from, uint64_t to, float fallback)
 {
-    if (g_fs.rebase || to <= from || to < g_fs.base + 4u) return fallback;
-    uint64_t k0 = from > g_fs.base ? (from - g_fs.base + 3u) >> 2 : 0u;
-    uint64_t k1 = (to - g_fs.base) >> 2;
+    const uint32_t step = g_fs.step, sh = step == 8u ? 3u : 2u;
+    if (g_fs.rebase || to <= from || to < g_fs.base + step) return fallback;
+    uint64_t k0 = from > g_fs.base ? (from - g_fs.base + step - 1u) >> sh : 0u;
+    uint64_t k1 = (to - g_fs.base) >> sh;
     if (k1 > g_fs.groups) k1 = g_fs.groups;
     if (g_fs.groups > RK_FS_RING && k0 < g_fs.groups - RK_FS_RING) k0 = g_fs.groups - RK_FS_RING;
     if (k0 >= k1) return fallback;
@@ -3225,6 +3427,46 @@ static inline void rk_fs_group_means(const uint8_t *src, int16_t *means, uint32_
     *lastp = last;
 }
 
+/* The same for groups of 8 (Full). The declick works on the signed codes and each group's sum is
+ * scaled once: (sum * 25939 + 2^10) >> 11, Q12. sgn is +-1 here. */
+#define RK_FS_CODE_Q12 25939
+static inline int16_t rk_fs_mean8(int32_t sum) { return (int16_t)((sum * RK_FS_CODE_Q12 + 1024) >> 11); }
+static inline void rk_fs_group_means8(const uint8_t *src, int16_t *means, uint32_t ng,
+                                      int32_t sgn, int declick, int32_t *lastp)
+{
+    const int check_clk = declick && TX.first_click <= 255;
+    int32_t last = *lastp;
+    uint32_t g = 0;
+    while (g < ng) {
+        uint32_t end = ng;
+#if RK_NEON
+        if (g + 8u <= ng) {
+            const int8x16_t a = vld1q_s8((const int8_t *)src), b = vld1q_s8((const int8_t *)src + 16);
+            const int8x16_t c = vld1q_s8((const int8_t *)src + 32), e = vld1q_s8((const int8_t *)src + 48);
+            const uint8x16_t top = vmaxq_u8(vmaxq_u8(vreinterpretq_u8_s8(vabsq_s8(a)), vreinterpretq_u8_s8(vabsq_s8(b))),
+                                            vmaxq_u8(vreinterpretq_u8_s8(vabsq_s8(c)), vreinterpretq_u8_s8(vabsq_s8(e))));
+            if (!check_clk || (int)vmaxvq_u8(top) < TX.first_click) {
+                const int16x8_t s = vpaddq_s16(vpaddq_s16(vpaddlq_s8(a), vpaddlq_s8(b)),
+                                               vpaddq_s16(vpaddlq_s8(c), vpaddlq_s8(e)));
+                /* |sum| <= 1024, so sum << 4 fits and SQRDMULH is the scalar's rounded product */
+                vst1q_s16(means + g, vqrdmulhq_n_s16(vshlq_n_s16(s, 4), (int16_t)(sgn * RK_FS_CODE_Q12)));
+                last = sgn * (int8_t)src[63];
+                g += 8u;
+                src += 64;
+                continue;
+            }
+            end = g + 8u;
+        }
+#endif
+        for (; g < end; g++, src += 8) {
+            int32_t sum = 0;
+            for (int i = 0; i < 8; i++) sum += rk_fx_q12_one(src[i], sgn * 256, check_clk, &last);   /* x 256 >> 8: the code */
+            means[g] = rk_fs_mean8(sum);
+        }
+    }
+    *lastp = last;
+}
+
 /* The float path's limits for this rate and line length (they change with the standard). */
 static void rk_fs_consts(const fm_cvbs_demod_t *d)
 {
@@ -3232,6 +3474,7 @@ static void rk_fs_consts(const fm_cvbs_demod_t *d)
     const float fs = (float)d->sample_rate_hz, nom = d->nom_line_samples;
     g_fs.k_nom = nom;
     g_fs.k_fs = d->sample_rate_hz;
+    g_fs.delay = RK_FS_DELAY * (fs / 15360000.0f);
     g_fs.k_fly = nom * 1.06f;
     g_fs.k_ph_lock = nom * 0.78f;
     g_fs.k_ph_free = nom * 0.55f;
@@ -3303,7 +3546,8 @@ static inline int32_t rk_fs_thr_lock(const fm_cvbs_demod_t *d)
 static void rk_fs_event(fm_cvbs_demod_t *d, int32_t thr)
 {
     const uint64_t now = g_st.vp_samp;
-    const int32_t vs = g_fs.sl;
+    const int32_t vs = g_fs.sl, step = (int32_t)g_fs.step;
+    const float fstep = (float)step;
 
     if (vs < thr) {
         if (g_fs.run == 0) {
@@ -3311,14 +3555,14 @@ static void rk_fs_event(fm_cvbs_demod_t *d, int32_t thr)
             float t = 1.0f;
             if (g_fs.prev_sl > thr && g_fs.prev_sl != vs)
                 t = (float)(g_fs.prev_sl - thr) / (float)(g_fs.prev_sl - vs);
-            /* the crossing relative to now - 4, rounded to the nearest sample (floor of +0.5) */
-            const float rel = 4.0f * t - 2.5f - RK_FS_DELAY + 0.5f;
+            /* the crossing relative to now - step, rounded to the nearest sample (floor of +0.5) */
+            const float rel = fstep * t - 0.5f * (fstep + 1.0f) - g_fs.delay + 0.5f;
             int32_t k = (int32_t)rel;
             if ((float)k > rel) k--;
-            const uint64_t back = (uint64_t)(4 - k);   /* rel in -5.15..-1.15: back 6..10 */
+            const uint64_t back = (uint64_t)((int32_t)g_fs.step - k);   /* step 4: rel in -5.15..-1.15, back 6..10 */
             g_fs.edge = now >= back ? now - back : 0u;
         }
-        g_fs.run += 4;
+        g_fs.run += step;
         d->sync_run = g_fs.run;
         if (!d->in_sync && g_fs.run >= g_fs.k_min_hsync) {
             d->in_sync = 1;
@@ -3328,7 +3572,7 @@ static void rk_fs_event(fm_cvbs_demod_t *d, int32_t thr)
             if (edge > now) edge = now;
             if (d->hsync_locked && min_phase_ok && d->hsync_count >= 8u && d->vsync_count >= 2u &&
                 d->missed_hsync == 0) {
-                float pred_pos = d->line_pos + 4.0f - (float)(now - edge);
+                float pred_pos = d->line_pos + fstep - (float)(now - edge);
                 float err = pred_pos - g_fs.k_nom;
                 if (err < -g_fs.k_lock_win || err > g_fs.k_lock_win)
                     min_phase_ok = 0;
@@ -3340,7 +3584,7 @@ static void rk_fs_event(fm_cvbs_demod_t *d, int32_t thr)
                 d->white_level = (float)g_fs.wlev * (1.0f / 1048576.0f);
                 if (d->hsync_locked && g_st.render) rk_fs_line(d, edge);
                 g_st.line_start = edge;
-                d->line_pos = (float)(now - edge) - 4.0f;     /* +4 below */
+                d->line_pos = (float)(now - edge) - fstep;    /* + step below */
                 d->cur_line++;
                 if (g_st.on && d->cur_line >= (d->detected_std == CVBS_STD_PAL ? 313 : 263)) {
                     d->cur_line = 0;
@@ -3354,7 +3598,7 @@ static void rk_fs_event(fm_cvbs_demod_t *d, int32_t thr)
                 d->missed_hsync = 0;
                 if (d->vsync_cooldown > 0) d->vsync_cooldown--;
             } else if (!d->hsync_locked) {
-                d->line_pos = (float)(now - edge) - 4.0f;     /* re-phase the flywheel (RAVEN FIX) */
+                d->line_pos = (float)(now - edge) - fstep;    /* re-phase the flywheel (RAVEN FIX) */
             }
         }
         int vsync_hit = (g_fs.run >= g_fs.k_train);
@@ -3408,7 +3652,7 @@ static void rk_fs_event(fm_cvbs_demod_t *d, int32_t thr)
             rk_fs_consts(d);
         }
     } else {
-        g_fs.run -= 8;
+        g_fs.run -= 2 * step;
         if (g_fs.run <= 0) {
             g_fs.run = 0;
             d->in_sync = 0;
@@ -3421,7 +3665,7 @@ static void rk_fs_event(fm_cvbs_demod_t *d, int32_t thr)
     d->sync_int = (float)g_fs.run;
 
     /* the flywheel: a line without an H-sync ends at 1.06 lines */
-    d->line_pos += 4.0f;
+    d->line_pos += fstep;
     if (d->line_pos >= g_fs.k_fly) {
         g_st.last_edge_valid = 0;
         d->sync_level = (float)g_fs.slev * (1.0f / 1048576.0f);
@@ -3456,7 +3700,8 @@ static void rk_fs_event(fm_cvbs_demod_t *d, int32_t thr)
  * here. Stops after the first group under thr; returns the groups taken, *prev: sl before the
  * last one. */
 static inline uint32_t rk_fs_quiet(const int16_t *means, uint32_t n, int32_t a4, int32_t thr, int32_t *slp,
-                                   int32_t *slevp, int32_t *wlevp, float *line_pos, int32_t *prev)
+                                   int32_t *slevp, int32_t *wlevp, float *line_pos, int32_t *prev,
+                                   float fstep)
 {
     int32_t sl = *slp, slev = *slevp, wlev = *wlevp, was = sl;
     float pos = *line_pos;
@@ -3491,7 +3736,7 @@ static inline uint32_t rk_fs_quiet(const int16_t *means, uint32_t n, int32_t a4,
         wlev += (int32_t)(((int64_t)dw * kw) >> 24);
 #endif
         if (sl < thr) break;               /* rk_fs_event moves the line position for this one */
-        pos += 4.0f;
+        pos += fstep;
     }
 #if RK_NEON
     slev = vget_lane_s32(levels, 0);
@@ -3505,7 +3750,7 @@ static inline uint32_t rk_fs_quiet(const int16_t *means, uint32_t n, int32_t a4,
     return i;
 }
 
-/* ng precomputed 4-sample Q12 group means. The common group (no pulse running, above the
+/* ng precomputed Q12 group means. The common group (no pulse running, above the
  * threshold, the flywheel not due) only filters and counts; anything else goes through rk_fs_event. */
 static void rk_fs_groups(fm_cvbs_demod_t *d, const int16_t *means, uint32_t ng)
 {
@@ -3513,7 +3758,9 @@ static void rk_fs_groups(fm_cvbs_demod_t *d, const int16_t *means, uint32_t ng)
     const int32_t a4 = g_fs.a4;
     int32_t thr_lock = rk_fs_thr_lock(d);
     float line_pos = d->line_pos;
-    float fly = g_fs.k_fly - 4.0f;
+    const uint32_t step = g_fs.step;
+    const float fstep = (float)step, per_step = 1.0f / fstep;
+    float fly = g_fs.k_fly - fstep;
     uint32_t gi = g_fs.groups;
     uint64_t vp = g_st.vp_samp;
     int quiet = g_fs.run == 0;
@@ -3529,24 +3776,24 @@ static void rk_fs_groups(fm_cvbs_demod_t *d, const int16_t *means, uint32_t ng)
         int32_t prev, thr;
         if (quiet && thr_lock != INT32_MIN && g_fs.init >= 32 && line_pos < fly) {
             /* groups that surely stay short of the flywheel (one spare for the float's rounding) */
-            const uint32_t room = (uint32_t)((fly - line_pos) * 0.25f), left = ng - i;
+            const uint32_t room = (uint32_t)((fly - line_pos) * per_step), left = ng - i;
             if (room > 1u) {
                 const uint32_t n = rk_fs_quiet(means + i, room - 1u < left ? room - 1u : left, a4, thr_lock,
-                                               &sl, &slev, &wlev, &line_pos, &prev);
+                                               &sl, &slev, &wlev, &line_pos, &prev, fstep);
                 i += n;
                 gi += n;
-                vp += 4u * n;
+                vp += step * n;
                 if (sl >= thr_lock) continue;
                 thr = thr_lock;
                 goto event;
             }
         }
         gi++;
-        vp += 4u;
+        vp += step;
         prev = sl;
         thr = rk_fs_filter(means[i++], &sl, &slev, &wlev, a4, thr_lock);
         if (quiet && sl >= thr && line_pos < fly) {
-            line_pos += 4.0f;
+            line_pos += fstep;
             continue;
         }
     event:
@@ -3560,7 +3807,7 @@ static void rk_fs_groups(fm_cvbs_demod_t *d, const int16_t *means, uint32_t ng)
         rk_fs_event(d, thr);
         line_pos = d->line_pos;
         thr_lock = rk_fs_thr_lock(d);
-        fly = g_fs.k_fly - 4.0f;   /* the standard can change */
+        fly = g_fs.k_fly - fstep;   /* the standard can change */
         quiet = g_fs.run == 0;
     }
     g_fs.sl = sl;
@@ -3576,8 +3823,9 @@ static void rk_fs_run(fm_cvbs_demod_t *d, const uint8_t *p, uint32_t n)
 {
     rk_fx_tables_sync(d, d->sample_rate_hz, d->detected_std == CVBS_STD_PAL);
     if (!g_fs.a4 || g_fs.k_fs != d->sample_rate_hz) {
-        const float pole = 1.0f - d->sync_lpf_alpha;
-        g_fs.a4 = rk_fx_round((1.0f - pole * pole * pole * pole) * 32768.0f);
+        const float pole = 1.0f - d->sync_lpf_alpha, p4 = pole * pole * pole * pole;
+        g_fs.step = d->sample_rate_hz > 25000000u ? 8u : 4u;
+        g_fs.a4 = rk_fx_round((1.0f - (g_fs.step == 8u ? p4 * p4 : p4)) * 32768.0f);
     }
     uint64_t td = rk_tick();
     uint64_t decode_before = g_decode_ticks, scale_before = g_scale_ticks, wait_before = g_wait_ticks;
@@ -3587,33 +3835,35 @@ static void rk_fs_run(fm_cvbs_demod_t *d, const uint8_t *p, uint32_t n)
         g_fs.groups = 0;
     }
     rk_fs_consts(d);
-    const int32_t sgn = d->invert_fm ? -25939 : 25939;
+    const uint32_t step = g_fs.step;
+    const int full = step == 8u;                /* tail and last hold codes, not Q12 */
+    const int32_t one = d->invert_fm ? -1 : 1;
+    const int32_t sgn = one * (full ? 256 : RK_FS_CODE_Q12);
     const int declick = g_st.declick;
     uint32_t k = 0;
     if (g_fs.ntail) {
-        int16_t grp[4];
-        unsigned t = g_fs.ntail;
-        for (unsigned i = 0; i < t; i++) grp[i] = g_fs.tail[i];
-        while (t < 4u && k < n) grp[t++] = rk_fx_q12_one(p[k++], sgn, declick, &g_fs.last);
-        if (t < 4u) {
-            for (unsigned i = g_fs.ntail; i < t; i++) g_fs.tail[i] = grp[i];
-            g_fs.ntail = t;
+        while (g_fs.ntail < step - 1u && k < n)
+            g_fs.tail[g_fs.ntail++] = rk_fx_q12_one(p[k++], sgn, declick, &g_fs.last);
+        if (k == n) {
             uint64_t total = rk_tick() - td;
             rk_prof_add(RK_CVBS_PROF_SYNC, total - (g_decode_ticks - decode_before) -
                                                (g_scale_ticks - scale_before) - (g_wait_ticks - wait_before));
             return;
         }
+        int32_t sum = rk_fx_q12_one(p[k++], sgn, declick, &g_fs.last);
+        for (uint32_t i = 0; i < step - 1u; i++) sum += g_fs.tail[i];
         g_fs.ntail = 0;
-        int16_t m0 = (int16_t)((grp[0] + grp[1] + grp[2] + grp[3] + 2) >> 2);
+        const int16_t m0 = full ? rk_fs_mean8(sum) : (int16_t)((sum + 2) >> 2);
         rk_fs_groups(d, &m0, 1);
     }
     int16_t means[RK_FS_TILE_GROUPS];
-    uint32_t ng = (n - k) / 4u;
+    uint32_t ng = (n - k) / step;
     while (ng) {
         uint32_t cg = ng < RK_FS_TILE_GROUPS ? ng : RK_FS_TILE_GROUPS;
-        rk_fs_group_means(p + k, means, cg, sgn, declick, &g_fs.last);
+        if (full) rk_fs_group_means8(p + k, means, cg, one, declick, &g_fs.last);
+        else rk_fs_group_means(p + k, means, cg, sgn, declick, &g_fs.last);
         rk_fs_groups(d, means, cg);
-        k += cg * 4u;
+        k += cg * step;
         ng -= cg;
     }
     for (; k < n; k++) g_fs.tail[g_fs.ntail++] = rk_fx_q12_one(p[k], sgn, declick, &g_fs.last);

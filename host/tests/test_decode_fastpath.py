@@ -162,13 +162,107 @@ static void test_quiet(void)
             if (ref < thr) break;
             expected += 4.0f;
         }
-        assert(rk_fs_quiet(samples, 256, a4, thr, &sl, &slev, &wlev, &pos, &prev) == n);
+        assert(rk_fs_quiet(samples, 256, a4, thr, &sl, &slev, &wlev, &pos, &prev, 4.0f) == n);
         assert(sl == ref && slev == low && wlev == high && pos == expected && prev == last);
     }
 }
 
+/* High and Full: the factored low-pass against its scalar form at every tail length, the full
+ * input range included, and against the eight taps it stands for. */
+static void test_lpf(void)
+{
+    static fm_cvbs_demod_t demod;
+    const uint32_t rates[] = {20480000u, 30720000u};
+    int16_t in[16 + 200], out[200];
+    uint32_t seed = 5;
+    for (int r = 0; r < 2; ++r) {
+        fm_cvbs_init(&demod, rates[r], 1);
+        rk_fx_tables(&demod, rates[r], 0);
+        for (int n = 0; n < 200; ++n) {
+            for (int i = 0; i < 216; ++i) {
+                seed = 1664525u * seed + 1013904223u;
+                in[i] = (int16_t)(n % 3 == 0 ? 12970 : n % 3 == 1 ? (seed >> 31 ? 12970 : -12970)
+                                                     : (int)((seed >> 8) % 25941u) - 12970);
+            }
+            const int16_t *x = in + 16;
+            rk_fx_lpf(x, out, n);
+            for (int j = 0; j < n; ++j) {
+                int32_t v = rk_fx_lpf2(x + j) + rk_fx_mulq15(rk_fx_lpf2(x + j - 4), TX.pole[2]);
+                assert(v >= -32768 && v <= 32767);
+                assert(out[j] == rk_fx_mulq15(v, TX.pole[3]));
+                int64_t acc = 16384;
+                for (int t = 0; t < RK_FX_TAPS; ++t) acc += (int64_t)TX.taps[t] * x[j - t];
+                int d = out[j] - (int)(acc >> 15);
+                assert(d >= -4 && d <= 4);           /* Q12: one FM code is 101 */
+            }
+        }
+    }
+}
+
+/* Full: the means of 8 codes, vectors and the click fallback, against the scalar definition */
+static void test_means8(void)
+{
+    static fm_cvbs_demod_t demod;
+    fm_cvbs_init(&demod, 30720000u, 1);
+    rk_fx_tables(&demod, 30720000u, 0);
+    uint8_t raw[8 * 37];
+    int16_t got[37];
+    uint32_t seed = 9;
+    for (int t = 0; t < 400; ++t) {
+        const int dc = t & 1, sgn = t & 2 ? -1 : 1, wild = t % 5 == 0;
+        for (unsigned i = 0; i < sizeof raw; ++i) {
+            seed = 1664525u * seed + 1013904223u;
+            raw[i] = (uint8_t)(wild || (seed >> 9) % 300u == 0 ? seed >> 24 : (seed >> 24) % 161u - 80u);
+        }
+        int32_t last = t - 200, ref = last;
+        rk_fs_group_means8(raw, got, 37, sgn, dc, &last);
+        for (unsigned g = 0; g < 37; ++g) {
+            int32_t sum = 0;
+            for (unsigned i = 0; i < 8; ++i) {
+                const uint8_t c = raw[8 * g + i];
+                if (!(dc && TX.clk[c])) ref = sgn * (int8_t)c;
+                sum += dc && TX.clk[c] ? ref : sgn * (int8_t)c;
+            }
+            assert(got[g] == (int16_t)((sum * 25939 + 1024) >> 11));
+        }
+        assert(last == ref);
+    }
+}
+
+/* One colour per pixel pair: a batch's filter against a line at a time, both poles */
+static void test_chroma_half(void)
+{
+    static struct rk_front batch[4], ref[4];
+    static struct rk_front_scratch scratch;
+    struct rk_front *f[4] = { &batch[0], &batch[1], &batch[2], &batch[3] };
+    const int widths[] = {1152, 1280, 1600};
+    uint32_t seed = 21;
+    for (int t = 0; t < 24; ++t) {
+        g_decode_width = widths[t % 3];
+        assert(rk_chroma_half() && rk_chroma_cols() == widths[t % 3] / 2);
+        for (int l = 0; l < 4; ++l) {
+            for (int x = 0; x < RK_FIELD_MAX_WIDTH; ++x) {
+                seed = 1664525u * seed + 1013904223u;
+                batch[l].cp[x] = (int16_t)(t & 1 ? (int)((seed >> 8) % 36401u) - 18200 : seed >> 31 ? 18200 : -18200);
+                batch[l].cq[x] = (int16_t)((int)((seed >> 4) % 36401u) - 18200);
+            }
+            batch[l].level = t & 2 ? RK_PQ_ONE : 0;
+            batch[l].lpf = 1;
+            ref[l] = batch[l];
+            rk_pq_chroma(ref[l].cp, ref[l].cq, ref[l].level);
+        }
+        rk_front_chroma(f, 4, &scratch);
+        for (int l = 0; l < 4; ++l)
+            assert(!memcmp(batch[l].cp, ref[l].cp, sizeof ref[l].cp) && !memcmp(batch[l].cq, ref[l].cq, sizeof ref[l].cq));
+    }
+    g_decode_width = CVBS_OUT_W;
+}
+
 int main(void)
 {
+    test_chroma_half();
+    test_lpf();
+    test_means8();
     test_quiet();
     test_q12();
     test_luma();

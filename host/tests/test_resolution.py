@@ -54,15 +54,17 @@ static void scale(unsigned panel)
     v0_filter_init(&f, panel);
     v0_bilinear_map_init(&map, panel);
     assert(map.neon_valid);
+    /* one table register wherever the panel is 1920 wide */
+    assert(panel != 1920 || (map.window[0] == 16 && map.window[1] == 16));
     for (unsigned plane = 0; plane <= 1; ++plane) {
         for (unsigned g = 0; g < panel/16; ++g) {
 #ifdef __aarch64__
             if (panel == 1920 && width == 640) break; /* dedicated 3x kernel */
 #endif
             const struct v0_taps *t = &f.taps[plane][g];
-            assert(t->offset + v0_window() <= width);
+            assert(t->offset + f.window[plane] <= width);
             for (int k = 0; k < 4; ++k)
-                for (int i = 0; i < 16; ++i) assert(t->tap[k][i] < v0_window());
+                for (int i = 0; i < 16; ++i) assert(t->tap[k][i] < f.window[plane]);
         }
         unsigned h = height >> plane, end = 1080 >> plane;
         uint8_t *p = plane ? src.uv : src.y;
@@ -108,9 +110,75 @@ static void adaptive(void)
     assert(values[2][16] == 130); /* gap invalidates history */
 }
 
+/* The one-pass adaptive rows against their definition: a row on the outer quarter interpolates
+ * towards the midpoint, which is the preceding field's row where all three rows stood still. */
+static void adaptive_reference(void)
+{
+    static struct v0_history hist;
+    static uint16_t a[1920], b[1920];
+    static uint8_t got[V0_BILINEAR_GROUP][1920 + 64] __attribute__((aligned(64)));
+    static const unsigned phases[][5] = {{0,1,2,3,3}, {0,0,1,2,3}, {0,1,2,3}, {1,2,3}, {2}, {0,1,1,2,3}, {0,1,2,2,3}};
+    static const unsigned counts[] = {5, 5, 4, 3, 1, 5, 5};
+    uint32_t seed = 3;
+    unsigned moving = 0, still = 0;
+    memset(&hist, 0, sizeof hist);
+    for (unsigned gen = 1; gen < 260; ++gen) {
+        const unsigned w = gen & 2 ? 1440 : 1920, pad = w == 1440 ? 48 : 0, upper = gen & 1;
+        const unsigned k = gen % 7;
+        uint8_t *out[V0_BILINEAR_GROUP];
+        for (unsigned i = 0; i < counts[k]; ++i) out[i] = got[i] + pad;
+        for (unsigned x = 0; x < 1920; ++x) {
+            seed = seed * 1664525u + 1013904223u;
+            /* steps around the limit of 10 in some groups, larger ones in others */
+            unsigned noise = (seed >> 24) % (x / 16 % 5 == gen % 5 ? 200u : 43u);
+            a[x] = (uint16_t)(300 + (x * 7) % 400 + noise);
+            b[x] = (uint16_t)(200 + (x * 5) % 500 + noise);
+        }
+        v0_adaptive_vertical(&hist, gen, upper ? -1 : 1, upper ? 1 : 0, a, b, w, phases[k], out, counts[k]);
+        const struct v0_history_line *cur = hist.line[!upper] + upper;
+        const struct v0_history_line *prev = hist.line[upper] + 1;
+        const int use = prev->valid && gen - prev->field == 1;
+        for (unsigned x = 0; x < w; ++x) {
+            const int s = use && cur[0].still[x/16] && cur[1].still[x/16] && prev->still[x/16];
+            const unsigned mid = s ? prev->y[x] * 4u : (a[x] + b[x]) >> 1;
+            if (s) ++still; else ++moving;
+            for (unsigned i = 0; i < counts[k]; ++i) {
+                const unsigned p = phases[k][i], lo = p < 2 ? a[x] : mid, hi = p < 2 ? mid : b[x], f = (p & 1) * 2;
+                assert(out[i][x] == (uint8_t)((lo * (4 - f) + hi * f + 8) >> 4));
+            }
+        }
+    }
+    assert(still > 10000 && moving > 10000);
+}
+
+/* However the stream is cut into blocks, the fields are the same (Full: groups of 8). */
+static uint64_t decode_hash;
+static void hash_sink(const struct rk_cvbs_line *l)
+{
+    (void)l;
+    for (unsigned x = 1; x <= width; ++x) decode_hash = (decode_hash ^ y[x]) * 1099511628211ull ^ uv[x];
+}
+static uint64_t decode(unsigned n, unsigned rate, int pal, unsigned seed)
+{
+    decode_hash = 1469598103934665603ull;
+    fm_cvbs_init(&d, rate, 1);
+    d.force_std = d.detected_std = pal ? CVBS_STD_PAL : CVBS_STD_NTSC;
+    if (pal) d.nom_line_samples = rate / 15625.0f;
+    rk_cvbs_set_line_sink(hash_sink);
+    for (unsigned i = 0, k; i < n; i += k) {
+        seed = seed * 1664525u + 1013904223u;
+        k = seed & 1 ? 4064 : 401 + (seed >> 8) % 3000;
+        if (k > n - i) k = n - i;
+        rk_cvbs_feed(&d, input + i, k, !i, 0);
+    }
+    rk_cvbs_feed_flush(&d);
+    return decode_hash;
+}
+
 int main(int argc, char **argv)
 {
     adaptive();
+    adaptive_reference();
     assert(argc == 5);
     width = atoi(argv[1]);
     int pal = atoi(argv[2]);
@@ -133,6 +201,8 @@ int main(int argc, char **argv)
         rk_cvbs_feed(&d, input+i, n-i > 4064 ? 4064 : n-i, !i, 0);
     rk_cvbs_feed_flush(&d);
     assert(lines > height*2 && chroma > height);
+    if (rate != 15360000 && (width == 640 || width == 1152))
+        assert(decode(n, rate, pal, 1) == decode(n, rate, pal, 77));
     scale(1440);
     scale(1920);
     return 0;
