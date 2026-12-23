@@ -67,6 +67,16 @@ int main(void) {
     assert(c.sampling == 1 && rk_session_width(&c) == 1024);
     rk_conf_parse(&c, "sampling=2\ndecode_width=1600\nrf_bw=10\n");
     assert(c.sampling == 2 && c.decode_width == 1600 && rk_session_width(&c) == 800);
+    /* The high-res saver keeps the chosen width; only the session's own is held at 1280. */
+    rk_conf_parse(&c, NULL); assert(c.hires_saver == RK_HIRES_OFF);
+    rk_conf_parse(&c, "hires_saver=4\n"); assert(c.hires_saver == RK_HIRES_OFF);
+    rk_conf_parse(&c, "sampling=2\ndecode_width=1600\nhires_saver=3\n");
+    assert(c.hires_saver == RK_HIRES_BOTH && c.decode_width == 1600 && rk_session_width(&c) == 1600);
+    assert(rk_hires_width(1600, RK_HIRES_OFF) == 1600 && rk_hires_width(1600, RK_HIRES_COLOUR) == 1600);
+    assert(rk_hires_width(1600, RK_HIRES_CAP) == 1280 && rk_hires_width(1440, RK_HIRES_BOTH) == 1280);
+    assert(rk_hires_width(1280, RK_HIRES_CAP) == 1280 && rk_hires_width(800, RK_HIRES_BOTH) == 800);
+    assert(!rk_hires_quarter(1600, RK_HIRES_CAP) && rk_hires_quarter(1280, RK_HIRES_BOTH));
+    assert(rk_hires_quarter(1600, RK_HIRES_COLOUR) && !rk_hires_quarter(1152, RK_HIRES_BOTH));
     rk_conf_parse(&c, "sampling=-1\ndecode_width=1440\n");
     assert(c.sampling == 0 && rk_session_width(&c) == 800);
     assert(rk_sampling_width(1, 800, 1) == 960 && rk_sampling_width(1, 1024, 1) == 640);
@@ -150,6 +160,7 @@ int main(void) {
         c.rf_bw = i % 2;
         c.sampling = i % 3;
         c.deinterlace = i % 2;
+        c.hires_saver = 3 - i;
         c.decode_width = rk_sampling_width(c.sampling, 640, -1);
         assert(rk_conf_save(&c) == 0);
         rk_conf_t loaded;
@@ -157,7 +168,7 @@ int main(void) {
         assert(loaded.topbar == modes[i]);
         assert(loaded.low_latency == RK_LAT_JIT);
         assert(loaded.rf_bw == c.rf_bw);
-        assert(loaded.deinterlace == c.deinterlace);
+        assert(loaded.deinterlace == c.deinterlace && loaded.hires_saver == 3 - i);
         assert(loaded.sampling == c.sampling && loaded.decode_width == c.decode_width);
     }
     return 0;

@@ -20,6 +20,8 @@ extern "C" {
 /* Set once after installing the NV12 target, before starting the workers.
  * Returns the active stride in bytes (one luma byte per pixel). */
 unsigned rk_cvbs_set_width(unsigned width);
+/* From 1280 pixels: filter the colour once per four pixels instead of two. Before the first feed. */
+void rk_cvbs_set_chroma_quarter(int on);
 
 /* ---- The hook's CMD_IQ_STREAM_BLK stream ----
  * fmt 5 (FM_S8): one byte per sample, the signed FM discriminator output of the M7, 127 codes per

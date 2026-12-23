@@ -858,7 +858,7 @@ static u8 g_field_written[288];
 static u64 g_canvas_frame_copy_bytes;
 /* The shared field stride is fixed before worker creation. Preview and file
  * canvases keep their original 640 x 360 geometry. */
-static u32 g_field_width = RK_CANVAS_WIDTH;
+static u32 g_field_width = RK_CANVAS_WIDTH, g_chroma_columns = RK_CANVAS_WIDTH;
 static u32 g_rows_from_prev, g_rows_black, g_bridged_pairs;
 
 static int begin_direct_field(u32 source_id)
@@ -2919,7 +2919,7 @@ static void render_canvas(int preview_only)
 static void write_bench_status(void)
 {
     /* A sparse CSV row has at most seven 32-bit numbers. Keep the buffer off the stack. */
-    static char buf[3328u + RK_BENCH_LATENCY_BINS * 22u + RK_BENCH_AGC_CODES * 4u * 80u];
+    static char buf[3360u + RK_BENCH_LATENCY_BINS * 22u + RK_BENCH_AGC_CODES * 4u * 80u];
     char *p = buf;
     p = p_str(p, "schema=1\nstarted_ms="); p = p_u64(p, S.t_start);
     p = p_str(p, "\nmonotonic_ms="); p = p_u64(p, now_ms());
@@ -2961,6 +2961,7 @@ static void write_bench_status(void)
     p = p_str(p, "\nusb_blocks="); p = p_u64(p, ld_acq(&g_rx_blocks));
     p = p_str(p, "\nusb_window_blocks="); p = p_u64(p, g_usb_window_blocks);
     p = p_str(p, "\ndecode_width="); p = p_u64(p, g_field_width);
+    p = p_str(p, "\nchroma_columns="); p = p_u64(p, g_chroma_columns);
     p = p_str(p, "\nusb_block_bytes="); p = p_u64(p, rk_fm_block_bytes(ld_acq(&g_stream_modes)));
     p = p_str(p, "\nusb_windows="); p = p_u64(p, ld_acq(&g_usb_windows));
     const char *spacing_prefix[] = {"usb_within", "usb_boundary"};
@@ -3113,7 +3114,7 @@ static void write_status(void)
     static u32 last_blocks, last_fields, last_drops, last_resync, last_rx_away, last_gap_overrun;
     static u32 last_gap_away, last_gap_other, last_shed, last_req_err, last_skipped;
     /* Each scan entry can use five frequency digits, a signed 16-bit level and separators. */
-    char buf[4800 + MAX_SCAN * sizeof("65535:-32768,")], *p = buf;
+    char buf[4832 + MAX_SCAN * sizeof("65535:-32768,")], *p = buf;
     p = p_str(p, "mode="); p = p_str(p, S.mode == MODE_ANALOG ? "analog" : (S.mode == MODE_SCANNING ? "scanning" : "digital"));
     p = p_str(p, "\ndemod=");
     p = p_str(p, ldi(&g_quad_failed) ? "unavailable" : "quadversity");
@@ -3190,6 +3191,7 @@ static void write_status(void)
     p = p_str(p, "\nsampling_requested="); p = p_u64(p, g_sampling);
     p = p_str(p, "\nsampling_fallback="); p = p_u64(p, ld_acq(&g_sampling_fallback));
     p = p_str(p, "\ndecode_width="); p = p_u64(p, g_field_width);
+    p = p_str(p, "\nchroma_columns="); p = p_u64(p, g_chroma_columns);
     p = p_str(p, "\nbw_mhz="); p = p_u64(p, g_bw_cur == RK_BW_CODE_20M ? 20u : (g_bw_cur == RK_BW_CODE_10M ? 10u : 0u));
     p = p_str(p, "\nbw20_bridged_pairs="); p = p_u64(p, ld_acq(&g_bridged_pairs));
     if (g_shared_canvas) {
@@ -3713,7 +3715,7 @@ int c_main(int argc, char **argv)
 {
     u32 start_freq = 0u;
     int canvas_fd = -1;
-    u32 decode_width = RK_CANVAS_WIDTH;
+    u32 decode_width = RK_CANVAS_WIDTH, chroma_quarter = 0;
     for (int i = 1; i < argc; i++) {
         if (streq(argv[i], "--ipc") && i + 1 < argc) {
             if (slen(argv[i + 1]) >= sizeof(g_ipc_dir)) return 2;
@@ -3721,6 +3723,7 @@ int c_main(int argc, char **argv)
         }
         else if (streq(argv[i], "--help")) { usage(); return 0; }
         else if (streq(argv[i], "--freq") && i + 1 < argc) { start_freq = parse_u32(argv[++i], NULL); }
+        else if (streq(argv[i], "--chroma-quarter") && i + 1 < argc) { chroma_quarter = parse_u32(argv[++i], NULL); }
         else if (streq(argv[i], "--sampling") && i + 1 < argc) { g_sampling = parse_u32(argv[++i], NULL); }
         else if (streq(argv[i], "--decode-width") && i + 1 < argc) { decode_width = parse_u32(argv[++i], NULL); }
         else if (streq(argv[i], "--canvas-fd") && i + 1 < argc) { canvas_fd = (int)parse_u32(argv[++i], NULL); }
@@ -3779,6 +3782,8 @@ int c_main(int argc, char **argv)
     rk_cvbs_set_line_sink(scale_decoded_line);
     rk_cvbs_set_nv12_target(nv12_line_target);
     if (g_canvas_viewer) g_field_width = rk_cvbs_set_width(decode_width);
+    g_chroma_columns = g_field_width / (chroma_quarter && g_field_width >= 1280u ? 4u : g_field_width > 1024u ? 2u : 1u);
+    rk_cvbs_set_chroma_quarter(chroma_quarter != 0u);
     load_config_files();
     if (!g_sync_field_end) rk_cvbs_set_field_end(field_end_async);
     if (!g_cfg_have) out_str("warning: no l1c.cfg yet - RF commands wait for l1c.cfg\n");

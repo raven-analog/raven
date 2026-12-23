@@ -420,14 +420,19 @@ void raven_draw_experimental(tg_ui *ui, const raven_model *m, int sel)
         ROW_CHOICE, sel == RAVEN_EXP_SAMPLING, m->rf_bw ? RV_TEXT : RV_MUTED); y += ROW_H;
     char resolution[32];
     snprintf(resolution, sizeof resolution, "%d px%s", m->decode_width,
-             m->decode_width == 640 ? " (Standard)" : "");
+             m->decode_width == 640 ? " (Standard)" :
+             m->decode_width > 1280 && (m->hires_saver & 1) ? " (runs 1280)" : "");
     row(ui, MENU_X, y, MENU_W, ROW_H, "Resolution", resolution,
         ROW_CHOICE, sel == RAVEN_EXP_RESOLUTION, RV_TEXT); y += ROW_H;
+    static const char *const saver[] = {"Off", "Max 1280 px", "1/4 colour", "1280 + 1/4 colour"};
+    row(ui, MENU_X, y, MENU_W, ROW_H, "High-res saver", saver[m->hires_saver & 3],     /* 1280 px and up */
+        ROW_CHOICE, sel == RAVEN_EXP_HIRES, m->decode_width >= 1280 ? RV_TEXT : RV_MUTED); y += ROW_H;
     row(ui, MENU_X, y, MENU_W, ROW_H, "Deinterlacing", m->deinterlace ? "Adaptive" : "Off",
         ROW_CHOICE, sel == RAVEN_EXP_DEINTERLACE, RV_TEXT); y += ROW_H;
     hint(ui, MENU_X, y + 24, MENU_W, sel == RAVEN_EXP_DEINTERLACE ?
          "Reopen Analog to apply deinterlacing" : sel == RAVEN_EXP_SAMPLING ?
          (!m->rf_bw ? "High and Full require 20 MHz" : "Reopen Analog to apply sampling") :
+         sel == RAVEN_EXP_HIRES ? (m->decode_width < 1280 ? "For 1280 px and up" : "Reopen Analog to apply high-res saver") :
          sel == RAVEN_EXP_RESOLUTION ? "Reopen Analog to apply resolution" : "‹ › change   BACK receiver");
 }
 #endif

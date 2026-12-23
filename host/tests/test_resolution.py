@@ -156,6 +156,7 @@ static uint64_t decode_hash;
 static void hash_sink(const struct rk_cvbs_line *l)
 {
     (void)l;
+    assert(!y[0] && !uv[0] && !y[width+1] && !uv[width+1]);
     for (unsigned x = 1; x <= width; ++x) decode_hash = (decode_hash ^ y[x]) * 1099511628211ull ^ uv[x];
 }
 static uint64_t decode(unsigned n, unsigned rate, int pal, unsigned seed)
@@ -203,6 +204,14 @@ int main(int argc, char **argv)
     assert(lines > height*2 && chroma > height);
     if (rate != 15360000 && (width == 640 || width == 1152))
         assert(decode(n, rate, pal, 1) == decode(n, rate, pal, 77));
+    if (width >= 1280) {                        /* the high-res saver's colour columns */
+        const uint64_t pairs = decode(n, rate, pal, 1);
+        rk_cvbs_set_chroma_quarter(1);
+        const uint64_t quarter = decode(n, rate, pal, 1);
+        assert(quarter != pairs && quarter == decode(n, rate, pal, 77));
+        rk_cvbs_set_chroma_quarter(0);
+        assert(decode(n, rate, pal, 1) == pairs);
+    }
     scale(1440);
     scale(1920);
     return 0;

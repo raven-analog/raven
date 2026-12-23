@@ -297,7 +297,7 @@ static int receiver_mode(enum demod_choice *choice, int *tune_error)
 
 static char receiver_error[192];
 static int session_sampling;
-static int session_deinterlace;
+static int session_deinterlace, session_quarter;
 
 /* Workers are mutually exclusive. Bind and invalidate history before
  * starting the selected worker, never during a stripe. */
@@ -460,7 +460,8 @@ static pid_t start_installed_receiver(struct menu_start *start)
             execl(daemon_path, "rk_analogd", "--ipc", RK_ANALOG_IPC, "--live",
                   "--canvas-fd", canvas_arg, "--canvas-event", event_arg,
                   "--decode-width", width_arg, "--sampling",
-                  session_sampling == 2 ? "2" : session_sampling == 1 ? "1" : "0", (char *)NULL);
+                  session_sampling == 2 ? "2" : session_sampling == 1 ? "1" : "0",
+                  "--chroma-quarter", session_quarter ? "1" : "0", (char *)NULL);
         execl(daemon_path, "rk_analogd", "--ipc", RK_ANALOG_IPC, "--live", (char *)NULL);
         dprintf(STDERR_FILENO, "exec rk_analogd failed (errno %d)\n", errno);
         _exit(127);
@@ -1026,7 +1027,8 @@ static int run_video0_loop(struct menu_start *start, int lock_fd)
     rk_conf_t session;
     (void)rk_conf_load(&session);
     /* One geometry for this viewer, its daemon and all their workers. */
-    v0_src_width = (unsigned)rk_session_width(&session);
+    v0_src_width = (unsigned)rk_hires_width(rk_session_width(&session), session.hires_saver);
+    session_quarter = rk_hires_quarter((int)v0_src_width, session.hires_saver);
     session_deinterlace = session.deinterlace;
     session_sampling = session.rf_bw ? session.sampling : 0;
     unsigned fixed_height = session.low_latency == RK_LAT_PHASELOCK ? (session.std == 2 ? 288u : 240u) : 0u;

@@ -484,8 +484,92 @@ static void test_picture_widths(void)
     g_decode_width = CVBS_OUT_W;
 }
 
+/* One colour column per four pixels: the decimator and the way back against their definitions, at
+ * every width that has them, and what of the mixer's 2 fsc product comes through. */
+static void test_chroma_quarter(void)
+{
+    static const int widths[] = {1280, 1440, 1600};
+    static const int32_t taps[4] = {RK_DEC_T0, RK_DEC_T1, RK_DEC_T2, RK_DEC_T3};
+    static int16_t c[2][RK_FIELD_MAX_WIDTH / 2 + 8], in[2][RK_FIELD_MAX_WIDTH / 2], ref[2][RK_FIELD_MAX_WIDTH / 4];
+    static int16_t out[2][RK_FIELD_MAX_WIDTH / 2 + 8];
+    static int32_t wide[RK_FIELD_MAX_WIDTH / 4], wout[RK_FIELD_MAX_WIDTH / 2];
+    uint32_t seed = 23;
+    assert(taps[0] + taps[1] + taps[2] + taps[3] == 32768);
+    rk_cvbs_set_chroma_quarter(1);
+    g_decode_width = 1152;
+    assert(!rk_chroma_quarter() && rk_chroma_cols() == 576);
+    g_decode_width = 640;
+    assert(!rk_chroma_quarter() && rk_chroma_cols() == 640);
+    for (int t = 0; t < 60; ++t) {
+        const int w = g_decode_width = widths[t % 3], pairs = w / 2, cols = w / 4, strong = t & 1;
+        assert(rk_chroma_quarter() && rk_chroma_cols() == cols && cols % 8 == 0);
+        for (int k = 0; k < 2; ++k) {
+            for (int x = 0; x < pairs + 8; ++x) {
+                seed = 1664525u * seed + 1013904223u;
+                c[k][x] = (int16_t)(t % 4 < 2 ? (seed >> 31 ? 18200 : -18200) : (int)((seed >> 8) % 36401u) - 18200);
+                if (x < pairs) in[k][x] = c[k][x];
+                out[k][x] = 31000;
+            }
+            for (int x = 0; x < cols; ++x) {
+                int32_t a = 0;
+                for (int j = 0; j < 4; ++j) {
+                    const int l = 2 * x - j, r = 2 * x + 1 + j;
+                    a += (((in[k][l < 0 ? 0 : l] + in[k][r >= pairs ? pairs - 1 : r]) >> 1) * taps[j] + 16384) >> 15;
+                }
+                assert(a >= -18203 && a <= 18203);
+                ref[k][x] = (int16_t)a;
+            }
+            if (strong) {
+                static int16_t one[RK_FIELD_MAX_WIDTH / 4];
+                memcpy(one, ref[k], sizeof one);
+#define AT(X) one[(X) < 0 ? 0 : (X) >= cols ? cols - 1 : (X)]
+                for (int x = 0; x < cols; ++x)
+                    ref[k][x] = (int16_t)(((((AT(x - 1) + AT(x + 1)) >> 1) * RK_DEC_BOX + 16384) >> 15) +
+                                          ((((AT(x - 2) + AT(x + 2)) >> 1) * RK_DEC_BOX + 16384) >> 15) +
+                                          ((one[x] * (32768 - 2 * RK_DEC_BOX) + 16384) >> 15));
+#undef AT
+            }
+        }
+        int16_t past[2][8];
+        for (int k = 0; k < 2; ++k) memcpy(past[k], c[k] + pairs, sizeof past[k]);
+        rk_chroma_decimate(c[0], c[1], cols, strong);
+        for (int k = 0; k < 2; ++k) {
+            assert(!memcmp(c[k], ref[k], (unsigned)cols * sizeof c[k][0]));
+            assert(!memcmp(c[k] + pairs, past[k], sizeof past[k]));
+        }
+#if RK_NEON
+        rk_chroma_expand16(c[0], c[1], out[0], out[1], cols);
+#endif
+        for (int k = 0; k < 2; ++k) {
+            for (int x = 0; x < cols; ++x) wide[x] = ref[k][x];
+            rk_chroma_expand32(wide, wout, cols);
+            for (int x = 0; x < pairs; ++x) {
+                const int v = wide[x / 2], n = x & 1 ? (x / 2 + 1 < cols ? x / 2 + 1 : x / 2) : (x / 2 ? x / 2 - 1 : 0);
+                assert(wout[x] == v + ((((wide[n] - v) >> 1) + 1) >> 1));
+#if RK_NEON
+                assert(out[k][x] == wout[x]);
+#endif
+            }
+#if RK_NEON
+            assert(out[k][pairs] == 31000);
+#endif
+        }
+    }
+    for (int t = 0; t < 6; ++t) {                   /* 16000 of the 2 fsc product, as pairs leave the mixer */
+        const int w = g_decode_width = widths[t % 3];
+        const float turn = TWO_PI_F * (t < 3 ? 2.0f * 3.579545f * 52.4f : 2.0f * 4.433619f * 52.0f) * 2.0f / (float)w;
+        for (int x = 0; x < w / 2; ++x)
+            c[0][x] = c[1][x] = (int16_t)(16000.0f * __builtin_sinf(turn * (float)x));
+        rk_chroma_decimate(c[0], c[1], w / 4, 0);
+        for (int x = 4; x < w / 4 - 4; ++x) assert(c[0][x] > -900 && c[0][x] < 900);
+    }
+    rk_cvbs_set_chroma_quarter(0);
+    g_decode_width = CVBS_OUT_W;
+}
+
 int main(void)
 {
+    test_chroma_quarter();
     test_picture_widths();
     test_fir();
     test_means4();

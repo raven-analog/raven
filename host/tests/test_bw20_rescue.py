@@ -223,6 +223,9 @@ def test_bw20_and_rescue_integration_invariants():
     assert "set-usb-blocks %d" in view and "set-usb-blocks %d" in menu
     assert "RK_FM_4K_BLOCK_FLAG" in hook and "requested == 4u" in daemon
     assert "RAVEN_EXP_MARGIN" in menu and '"Scanout margin"' in ui_c
+    # The high-res saver: saved by the menu, turned into the session's width and a daemon argument.
+    assert "RAVEN_EXP_HIRES" in menu and '"High-res saver"' in ui_c
+    assert '"--chroma-quarter"' in view and '"--chroma-quarter"' in daemon and "rk_hires_width(" in view
     assert "session.margin_us" in view and "rk_margin_next" in menu
     assert "c->rf_bw = 1;" in conf
     assert "rf_bw=%s" in conf

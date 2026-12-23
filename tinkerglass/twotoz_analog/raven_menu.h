@@ -228,6 +228,7 @@ static void vm_sync_conf(struct view_menu *vm)
     vm->m.deinterlace = vm->conf.deinterlace;
     vm->m.sampling = vm->conf.rf_bw ? vm->conf.sampling : 0;
     vm->m.decode_width = rk_session_width(&vm->conf);
+    vm->m.hires_saver = vm->conf.hires_saver;
 }
 
 /* --- actions ---------------------------------------------------------------------------- */
@@ -604,6 +605,9 @@ static void vm_exp_key(struct view_menu *vm, enum vm_key k)
     } else if (vm->exp_sel == RAVEN_EXP_RESOLUTION) {
         vm->m.decode_width = vm->conf.decode_width =
             rk_sampling_width(vm->m.sampling, vm->m.decode_width, k == VM_LEFT ? -1 : 1);
+    } else if (vm->exp_sel == RAVEN_EXP_HIRES) {
+        if (vm->m.decode_width < 1280) return;
+        vm->m.hires_saver = vm->conf.hires_saver = (vm->conf.hires_saver + (k == VM_LEFT ? 3 : 1)) % 4;
     } else if (vm->exp_sel == RAVEN_EXP_MARGIN) {
         vm->m.margin_us = vm->conf.margin_us = rk_margin_next(vm->conf.margin_us, k == VM_LEFT ? -1 : 1);
     } else {

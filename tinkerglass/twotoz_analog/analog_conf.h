@@ -143,6 +143,7 @@ typedef struct {
     int deinterlace;  /* opt-in motion-adaptive luma */
     int sampling;     /* 0 Standard, 1 High, 2 Full. Saved even at 10 MHz. */
     int decode_width; /* G3, applied when opening Analog */
+    int hires_saver;  /* RK_HIRES_*: less decoder work from 1280 pixels up, applied when opening Analog */
     int margin_us;  /* PhaseLock scanout target, 400..1200 us */
     int lock_ppm;   /* experimental: PhaseLock's largest panel clock trim, 100..300 ppm (default 200) */
 } rk_conf_t;
@@ -190,6 +191,25 @@ static inline int rk_sampling_width(int mode, int width, int dir)
 static inline int rk_session_width(const rk_conf_t *c)
 {
     return rk_sampling_width(c->rf_bw ? c->sampling : 0, c->decode_width, 0);
+}
+
+/* Experimental: cheaper settings for the widths from 1280 pixels up. The chosen width stays saved. */
+enum { RK_HIRES_OFF = 0, RK_HIRES_CAP = 1, RK_HIRES_COLOUR = 2, RK_HIRES_BOTH = 3 };   /* bits */
+
+static inline int rk_hires_normalize(int mode)
+{
+    return mode >= RK_HIRES_OFF && mode <= RK_HIRES_BOTH ? mode : RK_HIRES_OFF;
+}
+
+/* The width a session decodes at. */
+static inline int rk_hires_width(int width, int mode)
+{
+    return (mode & RK_HIRES_CAP) && width > 1280 ? 1280 : width;
+}
+
+static inline int rk_hires_quarter(int width, int mode)
+{
+    return (mode & RK_HIRES_COLOUR) && width >= 1280;
 }
 
 static inline int rk_usb_kib_normalize(int kib)
@@ -428,6 +448,7 @@ static inline void rk_conf_parse(rk_conf_t *c, const char *text)
     c->deinterlace = 0;
     c->sampling = 0;
     c->decode_width = 640;
+    c->hires_saver = RK_HIRES_OFF;
     c->margin_us = 1200;
     if (!text) return;
 
@@ -477,6 +498,7 @@ static inline void rk_conf_parse(rk_conf_t *c, const char *text)
     c->deinterlace = rk_kv_int(text, "deinterlace", 0) == 1;
     c->sampling = rk_sampling_normalize(rk_kv_int(text, "sampling", 0));
     c->decode_width = rk_sampling_width(c->sampling, rk_kv_int(text, "decode_width", 640), 0);
+    c->hires_saver = rk_hires_normalize(rk_kv_int(text, "hires_saver", 0));
 #endif
     c->margin_us = rk_margin_normalize(rk_kv_int(text, "scanout_us", 1200));
 }
@@ -506,7 +528,7 @@ static inline int rk_conf_save(const rk_conf_t *c)
     const char *std_str = c->std == 2 ? "pal" : (c->std == 1 ? "ntsc" : "auto");
     int len = snprintf(buf, sizeof buf,
         "mode=1\nband=%c\nchannel=%d\nfreq_mhz=%d\nlocked=%d\nrf_assist=%d\nstd=%s\nscan_all=%d\ntopbar=%s\nosd_mode=%s\naspect=%s\n"
-        "picture=%s\nrf_bw=%s\nlow_latency=%d\nphaselock_ppm=%d\nusb_kib=%d\nscanout_us=%d\ndecode_width=%d\nsampling=%d\ndeinterlace=%d\n",
+        "picture=%s\nrf_bw=%s\nlow_latency=%d\nphaselock_ppm=%d\nusb_kib=%d\nscanout_us=%d\ndecode_width=%d\nsampling=%d\ndeinterlace=%d\nhires_saver=%d\n",
         RK_BAND_LETTERS[b], ch, freq, c->locked ? 1 : 0,
         c->rf_assist ? 1 : 0, std_str, c->scan_all ? 1 : 0,
         c->topbar == 0 ? "off" : c->topbar == 1 ? "auto" : c->topbar == 3 ? "rapid" : "on",
@@ -515,7 +537,8 @@ static inline int rk_conf_save(const rk_conf_t *c)
         rk_rf_bw_name(c->rf_bw),
         rk_latency_normalize(c->low_latency), rk_lock_ppm_normalize(c->lock_ppm),
         rk_usb_kib_normalize(c->usb_kib), rk_margin_normalize(c->margin_us),
-        rk_sampling_width(c->sampling, c->decode_width, 0), rk_sampling_normalize(c->sampling), !!c->deinterlace);
+        rk_sampling_width(c->sampling, c->decode_width, 0), rk_sampling_normalize(c->sampling), !!c->deinterlace,
+        rk_hires_normalize(c->hires_saver));
     int rc = (len > 0 && (size_t)len < sizeof buf) ? rk_write_atomic(path, buf, (size_t)len) : -1;
 #ifndef _WIN32
     if (lfd >= 0) close(lfd);
