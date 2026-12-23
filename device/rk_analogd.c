@@ -852,6 +852,9 @@ static int g_field_prev = -1;          /* the previous finished field (held), or
 static u32 g_canvas_reserved[RK_CANVAS_SLOTS], g_canvas_ready, g_canvas_no_slot;
 static u8 g_field_written[288];
 static u64 g_canvas_frame_copy_bytes;
+/* The shared field stride is fixed before worker creation. Preview and file
+ * canvases keep their original 640 x 360 geometry. */
+static u32 g_field_width = RK_CANVAS_WIDTH;
 static u32 g_rows_from_prev, g_rows_black, g_bridged_pairs;
 
 static int begin_direct_field(u32 source_id)
@@ -909,8 +912,8 @@ static int nv12_line_target(const struct rk_cvbs_line *l, u8 **y, u8 **uv)
     int slot = begin_direct_field(l->frames_completed);
     if (slot < 0) return 0;
     struct rk_nv12_pixels *pixels = direct_field_pixels((unsigned)slot);
-    *y = pixels->y + row * RK_CANVAS_WIDTH;
-    *uv = pixels->uv + (row / 2u) * RK_CANVAS_WIDTH;
+    *y = pixels->y + row * g_field_width;
+    *uv = pixels->uv + (row / 2u) * g_field_width;
     g_field_written[row] = 1u;
     return 1;
 }
@@ -1038,7 +1041,7 @@ static void jit_offer_row(const struct rk_cvbs_line *l, unsigned slot_idx,
 
     const u8 *cur_y = direct_field_pixels(slot_idx)->y;
     const u8 *prev_y = (g_field_prev >= 0) ? direct_field_pixels((unsigned)g_field_prev)->y : NULL;
-    uint16_t sad = prev_y ? rk_jit_luma_sad(cur_y, prev_y, first, end, RK_CANVAS_WIDTH) : 0u;
+    uint16_t sad = prev_y ? rk_jit_luma_sad(cur_y, prev_y, first, end, g_field_width) : 0u;
     struct rk_jit_band b = {
         .field = field,
         .slot_gen = __atomic_load_n(&g_shared_canvas->beam.slot_gen[slot_idx], __ATOMIC_RELAXED),
@@ -1073,7 +1076,7 @@ static void scale_decoded_line(const struct rk_cvbs_line *l)
     if (g_bw_cur == RK_BW_CODE_20M && (row & 1u) && row >= 5u &&
         l->hsync_locked && l->missed_hsync < 2 && ldi(&g_stream_synced) &&
         rk_canvas_bridge_pair(direct_field_pixels((unsigned)g_field_work),
-                              g_field_written, l->out_h, row - 3u)) {
+                              g_field_written, l->out_h, row - 3u, g_field_width)) {
         __atomic_add_fetch(&g_bridged_pairs, 1u, __ATOMIC_RELAXED);
         jit_offer_row(l, (unsigned)g_field_work, row - 2u, l->out_h, l->frames_completed);
     }
@@ -1091,16 +1094,16 @@ static int finish_direct_field(unsigned out_h, u32 source_id)
     if (height > sizeof(g_field_written)) height = sizeof(g_field_written);
     for (unsigned row = 0; row < height; row++) {
         if (g_field_written[row]) continue;
-        u8 *y = pixels->y + row * RK_CANVAS_WIDTH;
-        if (prev) memcpy(y, prev->y + row * RK_CANVAS_WIDTH, RK_CANVAS_WIDTH);
-        else memset(y, 16, RK_CANVAS_WIDTH);
+        u8 *y = pixels->y + row * g_field_width;
+        if (prev) memcpy(y, prev->y + row * g_field_width, g_field_width);
+        else memset(y, 16, g_field_width);
         if (prev) g_rows_from_prev++;
         else g_rows_black++;
         /* the chroma row once, when neither of its luma rows was decoded */
         if ((row & 1u) && !g_field_written[row - 1u]) {
-            u8 *uv = pixels->uv + (row / 2u) * RK_CANVAS_WIDTH;
-            if (prev) memcpy(uv, prev->uv + (row / 2u) * RK_CANVAS_WIDTH, RK_CANVAS_WIDTH);
-            else memset(uv, 128, RK_CANVAS_WIDTH);
+            u8 *uv = pixels->uv + (row / 2u) * g_field_width;
+            if (prev) memcpy(uv, prev->uv + (row / 2u) * g_field_width, g_field_width);
+            else memset(uv, 128, g_field_width);
         }
     }
     drop_prev_field();
@@ -1834,7 +1837,7 @@ static void field_done(u32 frames_completed, unsigned out_h, int rendered, u64 r
             u32 source = synced ? seq : 0u;
             struct rk_canvas_header *header = &g_shared_canvas->frames[nx].hdr;
             header->magic = RK_NV12_MAGIC;
-            header->w = RK_CANVAS_WIDTH;
+            header->w = g_field_width;
             header->h = out_h;
             header->seq = __atomic_add_fetch(&g_canvas_seq, 1u, __ATOMIC_RELAXED);
             header->mode = MODE_ANALOG;
@@ -2774,21 +2777,22 @@ static void scan_keepalive(void)
     u32 slot = rk_canvas_reserve(g_shared_canvas, g_canvas_reserved);
     if (!slot) return;
     struct rk_nv12_frame *f = &g_shared_canvas->frames[slot - 1u];
-    u32 h = RK_CANVAS_HEIGHT;
+    u32 h = RK_CANVAS_HEIGHT, w = CW;
     if (front && front <= RK_CANVAS_SLOTS && front != slot) {
         const struct rk_nv12_frame *src = &g_shared_canvas->frames[front - 1u];
         h = rk_canvas_valid_height(src->hdr.h) ? src->hdr.h : RK_CANVAS_HEIGHT;
+        w = h == RK_CANVAS_HEIGHT ? CW : g_field_width;
         int dim = src->hdr.mode != MODE_SCANNING;
         const u8 *sy = src->pixels.y, *suv = src->pixels.uv;
         u8 *dy = f->pixels.y, *duv = f->pixels.uv;
-        for (u32 i = 0; i < h * CW; i++) dy[i] = dim ? (u8)(16 + ((int)sy[i] - 16) * 2 / 5) : sy[i];
-        for (u32 i = 0; i < h / 2u * CW; i++) duv[i] = dim ? (u8)(128 + ((int)suv[i] - 128) * 2 / 5) : suv[i];
+        for (u32 i = 0; i < h * w; i++) dy[i] = dim ? (u8)(16 + ((int)sy[i] - 16) * 2 / 5) : sy[i];
+        for (u32 i = 0; i < h / 2u * w; i++) duv[i] = dim ? (u8)(128 + ((int)suv[i] - 128) * 2 / 5) : suv[i];
     } else {
         blank_slot(&f->pixels);
     }
     struct rk_canvas_header *header = &f->hdr;
     header->magic = RK_NV12_MAGIC;
-    header->w = CW;
+    header->w = w;
     header->h = h;
     header->seq = __atomic_add_fetch(&g_canvas_seq, 1u, __ATOMIC_RELAXED);
     header->mode = MODE_SCANNING;
@@ -2845,7 +2849,7 @@ static void render_canvas(int preview_only)
 
     struct rk_canvas_header *header = &frame->hdr;
     header->magic = RK_NV12_MAGIC;
-    header->w = CW;
+    header->w = has_video ? g_field_width : CW;
     header->h = height;
     header->seq = __atomic_add_fetch(&g_canvas_seq, 1u, __ATOMIC_RELAXED);
     header->mode = S.mode;
@@ -2940,6 +2944,7 @@ static void write_bench_status(void)
     p = p_str(p, "\nshed="); p = p_u64(p, ld_acq(&st_shed));
     p = p_str(p, "\nusb_blocks="); p = p_u64(p, ld_acq(&g_rx_blocks));
     p = p_str(p, "\nusb_window_blocks="); p = p_u64(p, g_usb_window_blocks);
+    p = p_str(p, "\ndecode_width="); p = p_u64(p, g_field_width);
     p = p_str(p, "\nusb_block_bytes="); p = p_u64(p, rk_fm_block_bytes(ld_acq(&g_stream_modes)));
     p = p_str(p, "\nusb_windows="); p = p_u64(p, ld_acq(&g_usb_windows));
     const char *spacing_prefix[] = {"usb_within", "usb_boundary"};
@@ -3678,6 +3683,7 @@ int c_main(int argc, char **argv)
 {
     u32 start_freq = 0u;
     int canvas_fd = -1;
+    u32 decode_width = RK_CANVAS_WIDTH;
     for (int i = 1; i < argc; i++) {
         if (streq(argv[i], "--ipc") && i + 1 < argc) {
             if (slen(argv[i + 1]) >= sizeof(g_ipc_dir)) return 2;
@@ -3685,6 +3691,7 @@ int c_main(int argc, char **argv)
         }
         else if (streq(argv[i], "--help")) { usage(); return 0; }
         else if (streq(argv[i], "--freq") && i + 1 < argc) { start_freq = parse_u32(argv[++i], NULL); }
+        else if (streq(argv[i], "--decode-width") && i + 1 < argc) { decode_width = parse_u32(argv[++i], NULL); }
         else if (streq(argv[i], "--canvas-fd") && i + 1 < argc) { canvas_fd = (int)parse_u32(argv[++i], NULL); }
         else if (streq(argv[i], "--canvas-event") && i + 1 < argc) { g_canvas_event = (int)parse_u32(argv[++i], NULL); }
         else if (streq(argv[i], "--live")) { S.live = 1; }
@@ -3740,6 +3747,7 @@ int c_main(int argc, char **argv)
     canvas_path_setup();
     rk_cvbs_set_line_sink(scale_decoded_line);
     rk_cvbs_set_nv12_target(nv12_line_target);
+    if (g_canvas_viewer) g_field_width = rk_cvbs_set_width(decode_width);
     load_config_files();
     if (!g_sync_field_end) rk_cvbs_set_field_end(field_end_async);
     if (!g_cfg_have) out_str("warning: no l1c.cfg yet - RF commands wait for l1c.cfg\n");

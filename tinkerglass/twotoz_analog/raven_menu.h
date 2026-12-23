@@ -225,6 +225,7 @@ static void vm_sync_conf(struct view_menu *vm)
     vm->m.lock_ppm = vm->conf.lock_ppm;
     vm->m.usb_kib = vm->conf.usb_kib;
     vm->m.margin_us = vm->conf.margin_us;
+    vm->m.decode_width = vm->conf.decode_width;
 }
 
 /* --- actions ---------------------------------------------------------------------------- */
@@ -587,6 +588,9 @@ static void vm_exp_key(struct view_menu *vm, enum vm_key k)
     }
     if (vm->exp_sel == RAVEN_EXP_LOCK_PPM) {
         vm->m.lock_ppm = vm->conf.lock_ppm = rk_lock_ppm_next(vm->conf.lock_ppm, k == VM_LEFT ? -1 : 1);
+    } else if (vm->exp_sel == RAVEN_EXP_RESOLUTION) {
+        vm->m.decode_width = vm->conf.decode_width =
+            rk_resolution_next(vm->conf.decode_width, k == VM_LEFT ? -1 : 1);
     } else if (vm->exp_sel == RAVEN_EXP_MARGIN) {
         vm->m.margin_us = vm->conf.margin_us = rk_margin_next(vm->conf.margin_us, k == VM_LEFT ? -1 : 1);
     } else {

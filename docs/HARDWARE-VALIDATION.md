@@ -107,6 +107,16 @@ request falls back to 8, 16 or 32 KiB according to the radio's capabilities.
 At 15.36 MS/s, collecting the payload takes 1.065, 0.531 or 0.265 ms at
 16, 8 or 4 KiB. Each halving doubles the block rate. Compare CPU, CP overruns,
 `st_gap_overrun`, frame rate and backlog at 20 MHz before reducing the margin.
+On G3, change **Receiver > Experimental > Resolution** and reopen Analog.
+Check that `decode_width` reports the saved value (640 by default, 704, 720,
+768 or 800). The choice sets the decoded samples per active line. Fields
+remain 240 lines for NTSC and 288 for PAL. The panel mode stays unchanged.
+Compare each width against 640 with the same source, bandwidth and margin.
+Check the right edge, colour alignment, 4:3 and 16:9, OSD, retuning and
+signal recovery, including the 640 × 360 scan preview. Record frame rate,
+late stripes, dropped fields and decoder CPU time in JIT and PhaseLock.
+Confirm N3 still uses 640 and has no resolution control.
+
 Test NTSC and PAL at 1.2 ms first, then lower **Scanout margin** one step
 at a time. Watch for late rows, tearing and changes in p99 under fades.
 Check `busy_skipped` in view.stats while testing VIDEO0 contention. A busy

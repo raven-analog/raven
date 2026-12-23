@@ -413,7 +413,13 @@ void raven_draw_experimental(tg_ui *ui, const raven_model *m, int sel)
     snprintf(margin, sizeof margin, "%d.%d ms", m->margin_us / 1000, (m->margin_us / 100) % 10);
     row(ui, MENU_X, y, MENU_W, ROW_H, "Scanout margin", margin,
         ROW_CHOICE, sel == RAVEN_EXP_MARGIN, m->display_mode == 4 ? RV_TEXT : RV_MUTED); y += ROW_H;
-    hint(ui, MENU_X, y + 24, MENU_W, "‹ › change   BACK receiver");
+    char resolution[32];
+    snprintf(resolution, sizeof resolution, "%d px%s", m->decode_width,
+             m->decode_width == 640 ? " (Standard)" : "");
+    row(ui, MENU_X, y, MENU_W, ROW_H, "Resolution", resolution,
+        ROW_CHOICE, sel == RAVEN_EXP_RESOLUTION, RV_TEXT); y += ROW_H;
+    hint(ui, MENU_X, y + 24, MENU_W, sel == RAVEN_EXP_RESOLUTION ?
+         "Reopen Analog to apply resolution" : "‹ › change   BACK receiver");
 }
 #endif
 

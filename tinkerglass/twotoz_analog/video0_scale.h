@@ -25,7 +25,10 @@ static inline uint8_t v0_cubic_px(int m, int a, int b, int p, const uint8_t w[4]
     return (uint8_t)(v < 0 ? 0 : v > 255 ? 255 : v);
 }
 
-/* Horizontal taps for 640 -> 1440 or 1920. Each group of 16 output bytes
+/* Set once by the VIDEO0 viewer, before initializing any tap caches. */
+static unsigned v0_src_width = 640u;
+
+/* Horizontal taps for packed video -> 1440 or 1920. Each group of 16 output bytes
  * comes from one bounded vector load. Interleaved chroma uses pair indices. */
 struct v0_taps {
     uint8_t tap[4][16], weight[4][16];
@@ -42,10 +45,10 @@ static inline void v0_filter_init(struct v0_filter *f, unsigned width)
     if (f->width == width) return;
     f->width = width;
 #ifdef __aarch64__
-    if (width == 1920) return;
+    if (width == 1920 && v0_src_width == 640) return;
 #endif
     for (unsigned uv = 0; uv <= 1; ++uv) {
-        int step = 1 + uv, count = 640 / step, dest = (int)width / step;
+        int step = 1 + uv, count = (int)v0_src_width / step, dest = (int)width / step;
         for (int x = 0; x < (int)width; x += 16) {
             struct v0_taps *t = &f->taps[uv][x / 16];
             for (int i = 0; i < 16; ++i) {
@@ -54,7 +57,7 @@ static inline void v0_filter_init(struct v0_filter *f, unsigned width)
                 int a = pos / (2 * dest);
                 if (!i) {
                     int first = (a > 0 ? a - 1 : 0) * step;
-                    t->offset = first < 624 ? first : 624;
+                    t->offset = first < (int)v0_src_width - 16 ? first : (int)v0_src_width - 16;
                 }
                 uint8_t w[4];
                 v0_cubic((double)(pos % (2 * dest)) / (2 * dest), w);
@@ -120,7 +123,7 @@ static inline void v0_horizontal(const struct v0_filter *f, const uint8_t *in,
                                  uint8_t *out, unsigned uv)
 {
 #ifdef __aarch64__
-    if (f->width == 1920) {
+    if (f->width == 1920 && v0_src_width == 640) {
         v0_wide(in, out, uv);
         return;
     }
@@ -229,7 +232,7 @@ static inline void v0_detail_k(const uint8_t *in, uint8_t *out, unsigned floor_v
     out[1] = in[1];
 #ifdef __aarch64__
     const uint8x16_t floor = vdupq_n_u8((uint8_t)floor_v), cap = vdupq_n_u8((uint8_t)cap_v);
-    for (; x + 16 <= 638; x += 16) {
+    for (; x + 16 <= v0_src_width - 2u; x += 16) {
         uint8x16_t a = vld1q_u8(in+x-2), b = vld1q_u8(in+x+2), c = vld1q_u8(in+x);
         uint8x16_t avg = vrhaddq_u8(a,b);
         uint8x16_t d = vminq_u8(cap, vshrq_n_u8(vqsubq_u8(vabdq_u8(c,avg),floor),1));
@@ -240,7 +243,7 @@ static inline void v0_detail_k(const uint8_t *in, uint8_t *out, unsigned floor_v
         vst1q_u8(out+x,vbslq_u8(vcgtq_u8(c,avg),plus,minus));
     }
 #endif
-    for (; x < 638; ++x) {
+    for (; x < v0_src_width - 2u; ++x) {
         int a = in[x-2], b = in[x+2], c = in[x];
         int delta = c - (a+b+1)/2;
         int d = ((delta < 0 ? -delta : delta) - (int)floor_v)/2;
@@ -249,8 +252,8 @@ static inline void v0_detail_k(const uint8_t *in, uint8_t *out, unsigned floor_v
         if (d > room) d = room;
         out[x] = d <= 0 ? c : delta > 0 ? c+d : c-d;
     }
-    out[638] = in[638];
-    out[639] = in[639];
+    out[v0_src_width - 2u] = in[v0_src_width - 2u];
+    out[v0_src_width - 1u] = in[v0_src_width - 1u];
 }
 
 /* Field parity (docs/PICTURE-PLAN.md): where the field being scaled sits, in quarter field lines
@@ -359,8 +362,8 @@ static inline void v0_resample_cached(const struct v0_filter *f, const uint8_t *
                 continue;
             }
             if (rc) rc->misses++;
-            const uint8_t *line = src_base ? (src_base + i*640) : (src + (i-first)*640);
-            uint8_t detail[640] __attribute__((aligned(64)));
+            const uint8_t *line = src_base ? (src_base + i*v0_src_width) : (src + (i-first)*v0_src_width);
+            uint8_t detail[800] __attribute__((aligned(64)));
             if (!uv && d_cap) {
                 v0_detail_k(line, detail, d_floor, d_cap);
                 line = detail;
@@ -425,22 +428,22 @@ static inline void v0_bilinear_map_init(struct v0_bilinear_map *map, unsigned wi
 {
     if (!map || map->width == width || !width || width > 1920u || (width & 1u)) return;
     for (unsigned x = 0; x < width; ++x)
-        map->y_q[x] = (uint16_t)((x * 640u * 4u + width / 2u) / width);
+        map->y_q[x] = (uint16_t)((x * v0_src_width * 4u + width / 2u) / width);
     unsigned cw = width / 2u;
     for (unsigned x = 0; x < cw; ++x)
-        map->uv_q[x] = (uint16_t)((x * 320u * 4u + cw / 2u) / cw);
+        map->uv_q[x] = (uint16_t)((x * (v0_src_width / 2u) * 4u + cw / 2u) / cw);
     map->width = width;
     map->neon_valid = 0;
     /* A group of 16 outputs must fit in one bounded 16-byte source load.
      * UV uses pairs, so U and V are gathered from the same pair phase. */
     if (width < 1280u || (width & 15u)) return;
     for (unsigned uv = 0; uv <= 1u; ++uv) {
-        const unsigned step = 1u + uv, count = 640u / step;
+        const unsigned step = 1u + uv, count = v0_src_width / step;
         const uint16_t *q = uv ? map->uv_q : map->y_q;
         for (unsigned x = 0; x < width; x += 16u) {
             struct v0_bilinear_taps *tap = &map->taps[uv][x / 16u];
             unsigned first = (q[x / step] >> 2) * step;
-            tap->offset = (uint16_t)(first < 624u ? first : 624u);
+            tap->offset = (uint16_t)(first < (v0_src_width - 16u) ? first : (v0_src_width - 16u));
             for (unsigned i = 0; i < 16u; ++i) {
                 unsigned v = q[(x + i) / step], sx = v >> 2;
                 if (sx >= count) sx = count - 1u;
@@ -568,7 +571,7 @@ static inline const uint16_t *v0_bilinear_get_row(struct v0_bilinear_rows *rows,
 {
     const unsigned slot = row & 1u;
     if (rows->tag[slot] != row) {
-        v0_bilinear_horizontal(map, base + (size_t)row * 640u, uv, rows->row[slot]);
+        v0_bilinear_horizontal(map, base + (size_t)row * v0_src_width, uv, rows->row[slot]);
         rows->tag[slot] = row;
     }
     return rows->row[slot];
@@ -617,8 +620,8 @@ static inline void v0_resample_bilinear_with_cache(unsigned out_width, const uin
         unsigned r0 = (unsigned)q / 4u;
         unsigned r1 = (r0 + 1u < max_row) ? (r0 + 1u) : r0;
         unsigned w1 = (unsigned)q & 3u, w0 = 4u - w1;
-        const uint8_t *in0 = src_base + (size_t)r0 * 640u;
-        const uint8_t *in1 = src_base + (size_t)r1 * 640u;
+        const uint8_t *in0 = src_base + (size_t)r0 * v0_src_width;
+        const uint8_t *in1 = src_base + (size_t)r1 * v0_src_width;
         int need_blend = active && active(ctx, y, uv);
         uint8_t scratch[1920];
         uint8_t *out = need_blend ? (scratch + pad) : (dst + (size_t)y * stride + pad);
@@ -649,10 +652,10 @@ static inline void v0_resample_bilinear_with_cache(unsigned out_width, const uin
         } else if (uv) {
             unsigned cw = out_width / 2u;
             for (unsigned cx = 0; cx < cw; cx++) {
-                uint32_t sx_q = xq ? xq[cx] : (cx * 320u * 4u + cw / 2u) / cw;
+                uint32_t sx_q = xq ? xq[cx] : (cx * (v0_src_width / 2u) * 4u + cw / 2u) / cw;
                 unsigned sx = sx_q >> 2;
-                if (sx >= 320u) sx = 319u;
-                unsigned sx1 = (sx + 1u < 320u) ? (sx + 1u) : sx;
+                if (sx >= (v0_src_width / 2u)) sx = (v0_src_width / 2u - 1u);
+                unsigned sx1 = (sx + 1u < (v0_src_width / 2u)) ? (sx + 1u) : sx;
                 unsigned xf = sx_q & 3u, xf0 = 4u - xf;
                 for (unsigned p = 0; p < 2u; p++) {
                     unsigned a = (in0[2u * sx + p] * xf0 + in0[2u * sx1 + p] * xf) * w0;
@@ -662,10 +665,10 @@ static inline void v0_resample_bilinear_with_cache(unsigned out_width, const uin
             }
         } else {
             for (unsigned ox = 0; ox < out_width; ox++) {
-                uint32_t sx_q = xq ? xq[ox] : (ox * 640u * 4u + out_width / 2u) / out_width;
+                uint32_t sx_q = xq ? xq[ox] : (ox * v0_src_width * 4u + out_width / 2u) / out_width;
                 unsigned sx = sx_q >> 2;
-                if (sx >= 640u) sx = 639u;
-                unsigned sx1 = (sx + 1u < 640u) ? (sx + 1u) : sx;
+                if (sx >= v0_src_width) sx = v0_src_width - 1u;
+                unsigned sx1 = (sx + 1u < v0_src_width) ? (sx + 1u) : sx;
                 unsigned xf = sx_q & 3u, xf0 = 4u - xf;
                 unsigned a = (in0[sx] * xf0 + in0[sx1] * xf) * w0;
                 unsigned b = (in1[sx] * xf0 + in1[sx1] * xf) * w1;
@@ -712,7 +715,7 @@ static inline void v0_resample_causal(unsigned width, const uint8_t *src,
         if (r < (int)first) r = (int)first;
         if (r >= (int)end) r = (int)end - 1;
         if ((unsigned)r != last) {
-            const uint8_t *in = src + (size_t)r * 640u;
+            const uint8_t *in = src + (size_t)r * v0_src_width;
             uint8_t *out = cached + pad;
             memset(cached, uv ? 128 : 16, pad);
             memset(cached + 1920u - pad, uv ? 128 : 16, pad);
@@ -725,7 +728,7 @@ static inline void v0_resample_causal(unsigned width, const uint8_t *src,
             } else
 #endif
             {
-                unsigned step = 1u + uv, count = 640u / step, cw = width / step;
+                unsigned step = 1u + uv, count = v0_src_width / step, cw = width / step;
                 const uint16_t *xq = map && map->width == width ? (uv ? map->uv_q : map->y_q) : NULL;
                 for (unsigned x = 0; x < cw; ++x) {
                     unsigned sxq = xq ? xq[x] : (x * count * 4u + cw/2u)/cw;

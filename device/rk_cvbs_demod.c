@@ -35,6 +35,10 @@
 #endif
 #include "rk_decode_math.h"
 
+/* Process lifetime, set before building the sampling tables. Only the
+ * direct NV12 path supports wider rows. The public fb ABI remains 640. */
+static int g_decode_width = CVBS_OUT_W;
+
 /* RAVEN STREAM: the continuous FM_S8 stream (rk_cvbs_feed). */
 static struct {
     int on;          /* the demod runs on the stream */
@@ -293,8 +297,8 @@ static int rk_pq_level_for(uint32_t field)
     return 0;
 }
 
-/* Horizontal luma low-pass, per level step: symmetric 7 taps (Q14, sum 16384) on the 640 pixels
- * (12.2 MHz pixel rate). Gaussian, sigma 0.30 .. 1.10 pixels: -3 dB from ~5.4 down to ~1.5 MHz. */
+/* Horizontal luma low-pass, per level step: symmetric 7 taps (Q14, sum 16384) on active pixels
+ * (rates below for the 640 default). Gaussian, sigma 0.30 .. 1.10 pixels: -3 dB from ~5.4 down to ~1.5 MHz. */
 #define RK_PQ_STEPS 8
 static int16_t g_pq_taps[RK_PQ_STEPS + 1][4];
 
@@ -328,10 +332,10 @@ static void rk_pq_luma(int16_t *ycol, int level)
     rk_pq_tables();
     const int32_t t0 = g_pq_taps[k][0], t1 = g_pq_taps[k][1], t2 = g_pq_taps[k][2], t3 = g_pq_taps[k][3];
     /* Edge-padded L1-hot buffer avoids loop-carried dependencies and enables branchless 8-wide NEON. */
-    int16_t src[CVBS_OUT_W + 6];
-    __builtin_memcpy(src + 3, ycol, CVBS_OUT_W * sizeof(int16_t));
+    int16_t src[RK_FIELD_MAX_WIDTH + 6];
+    __builtin_memcpy(src + 3, ycol, g_decode_width * sizeof(int16_t));
     src[0] = src[1] = src[2] = ycol[0];
-    src[CVBS_OUT_W + 3] = src[CVBS_OUT_W + 4] = src[CVBS_OUT_W + 5] = ycol[CVBS_OUT_W - 1];
+    src[g_decode_width + 3] = src[g_decode_width + 4] = src[g_decode_width + 5] = ycol[g_decode_width - 1];
     const int16_t *s = src + 3;
     const unsigned pairs = rk_decode_luma_pairs((int16_t)t2, (int16_t)t3);
     int x = 0;
@@ -339,7 +343,7 @@ static void rk_pq_luma(int16_t *ycol, int level)
     /* Specialize once per line, not per pixel. Zero coefficients were previously
      * still loaded and multiplied at the low picture levels. */
 #define RK_LUMA_KERNEL(PAIRS) do { \
-    for (; x + 8 <= CVBS_OUT_W; x += 8) { \
+    for (; x + 8 <= g_decode_width; x += 8) { \
         int16x8_t c0 = vld1q_s16(s + x); \
         int32x4_t al = vmull_n_s16(vget_low_s16(c0), (int16_t)t0); \
         int32x4_t ah = vmull_high_n_s16(c0, (int16_t)t0); \
@@ -360,7 +364,7 @@ static void rk_pq_luma(int16_t *ycol, int level)
 #undef RK_LUMA_PAIR
 #undef RK_LUMA_KERNEL
 #endif
-    for (; x < CVBS_OUT_W; x++) {
+    for (; x < g_decode_width; x++) {
         int32_t a = t0 * s[x] + t1 * (s[x - 1] + s[x + 1]);
         if (pairs >= 2u) a += t2 * (s[x - 2] + s[x + 2]);
         if (pairs >= 3u) a += t3 * (s[x - 3] + s[x + 3]);
@@ -713,6 +717,15 @@ void rk_cvbs_set_line_sink(void (*sink)(const struct rk_cvbs_line *l))
 void rk_cvbs_set_nv12_target(int (*target)(const struct rk_cvbs_line *l, uint8_t **y, uint8_t **uv))
 {
     g_nv12_target = target;
+    if (!target) g_decode_width = CVBS_OUT_W;
+}
+
+unsigned rk_cvbs_set_width(unsigned width)
+{
+    if (!g_nv12_target || (width != 704 && width != 720 && width != 768 && width != 800))
+        width = CVBS_OUT_W;
+    g_decode_width = (int)width;
+    return width;
 }
 
 /* Phase B: native NV12 rows. The decoder writes each pixel's luma straight into the row the
@@ -722,7 +735,7 @@ void rk_cvbs_set_nv12_target(int (*target)(const struct rk_cvbs_line *l, uint8_t
  * the packed fb path gave after the sink's vertical average). A row whose partner row is missing
  * in this field writes its own pairs alone. Only the decode thread (or the sync thread in mode
  * 0, never both) touches the history. */
-static uint8_t g_uv_hist[CVBS_OUT_W];
+static uint8_t g_uv_hist[RK_FIELD_MAX_WIDTH];
 static struct { int row; uint32_t field; unsigned out_h; } g_uv_tag = { -1, 0, 0 };
 
 struct rk_nv12_out {
@@ -812,7 +825,7 @@ int rk_cvbs_field_async(void) { return g_field_end && __atomic_load_n(&g_lq.mode
  * rk_line_front reads the bytes back, declicks and
  * low-passes them in fixed point (radians in Q12, the same 1-pole video filter, started
  * RK_FX_WARM samples early: its memory is 0.31^n, so 16 samples reproduce the running filter),
- * measures the burst and decodes the 640 pixels with the float path's sample positions and
+ * measures the burst and decodes the active pixels with the float path's sample positions and
  * filters in integer arithmetic. They equalled the float path (removed in C4) within rounding;
  * integer only, so NEON and plain-C builds give the same bytes. */
 #define RK_FX_WARM   16u
@@ -823,12 +836,12 @@ static inline int32_t rk_fx_round(float v) { return (int32_t)(v + (v < 0.0f ? -0
 
 static struct {
     uint32_t fs;
-    int pal;
+    int pal, width;
     float cr;                              /* click radius the click table was made for */
     float last;                            /* the last pixel's position: the line must reach it */
-    int16_t i0[CVBS_OUT_W], ip[CVBS_OUT_W], in[CVBS_OUT_W];
-    int16_t f0[CVBS_OUT_W], fp[CVBS_OUT_W], fn[CVBS_OUT_W];   /* Q15 fractions */
-    int16_t c[CVBS_OUT_W], s[CVBS_OUT_W];                     /* Q14 subcarrier at the pixel */
+    int16_t i0[RK_FIELD_MAX_WIDTH], ip[RK_FIELD_MAX_WIDTH], in[RK_FIELD_MAX_WIDTH];
+    int16_t f0[RK_FIELD_MAX_WIDTH], fp[RK_FIELD_MAX_WIDTH], fn[RK_FIELD_MAX_WIDTH];   /* Q15 fractions */
+    int16_t c[RK_FIELD_MAX_WIDTH], s[RK_FIELD_MAX_WIDTH];                     /* Q14 subcarrier at the pixel */
     int16_t bc[RK_FX_BURST], bs[RK_FX_BURST];                 /* Q14 subcarrier at sample i */
     int32_t alpha;                                            /* video LPF, Q15 */
     int32_t taps[RK_FX_TAPS];                                 /* its first taps, Q15, sum 1 */
@@ -867,7 +880,7 @@ static void rk_fx_tables(const fm_cvbs_demod_t *d, uint32_t fs_hz, int is_pal);
  * every queued line (decoded with the tables it was queued for). */
 static void rk_fx_tables_sync(const fm_cvbs_demod_t *d, uint32_t fs_hz, int is_pal)
 {
-    if (TX.cr == g_st.click_rad && TX.alpha && TX.fs == fs_hz && TX.pal == is_pal) return;
+    if (TX.cr == g_st.click_rad && TX.alpha && TX.fs == fs_hz && TX.pal == is_pal && TX.width == g_decode_width) return;
     if (g_lq.mode) rk_cvbs_decode_drain();
     rk_fx_tables(d, fs_hz, is_pal);
 }
@@ -894,16 +907,16 @@ static void rk_fx_tables(const fm_cvbs_demod_t *d, uint32_t fs_hz, int is_pal)
         for (int t = 1; t < RK_FX_TAPS; t++) { TX.taps[t] = rk_fx_round(w[t] / sum * 32768.0f); total += TX.taps[t]; }
         TX.taps[0] = 32768 - total;
     }
-    if (TX.fs == fs_hz && TX.pal == is_pal) return;
+    if (TX.fs == fs_hz && TX.pal == is_pal && TX.width == g_decode_width) return;
     const float fs = (float)fs_hz, us_to_s = fs * 1e-6f;
     const float fsc = is_pal ? 4433618.75f : 3579545.45f;
     const float w_sc = TWO_PI_F * fsc / fs;
     const float act_start = (is_pal ? 10.6f : 9.75f) * us_to_s;
     const float act_dur = (is_pal ? 52.0f : 52.4f) * us_to_s;
-    const float step = act_dur / (float)CVBS_OUT_W;
+    const float step = act_dur / (float)g_decode_width;
     const float sc_half_f = 0.5f * fs / fsc;
     const int sc_margin = (int)sc_half_f + 2;
-    for (int x = 0; x < CVBS_OUT_W; x++) {
+    for (int x = 0; x < g_decode_width; x++) {
         float fpos = act_start + (float)x * step;
         if (fpos < (float)sc_margin) fpos = (float)sc_margin;
         rk_fx_pixel(fpos, sc_half_f, w_sc, x, TX.i0, TX.f0, TX.ip, TX.fp, TX.in, TX.fn, TX.c, TX.s);
@@ -915,6 +928,7 @@ static void rk_fx_tables(const fm_cvbs_demod_t *d, uint32_t fs_hz, int is_pal)
     }
     TX.fs = fs_hz;
     TX.pal = is_pal;
+    TX.width = g_decode_width;
     rk_fx_gather_tables();
 }
 
@@ -973,15 +987,15 @@ static inline uint32_t rk_fx_level(int32_t acc, const struct rk_fx_mat *m, int32
 static struct {
     uint32_t fs;
     int pal, ok, wide;
-    int16_t base[CVBS_OUT_W / 8];
-    uint8_t idx[CVBS_OUT_W / 8][6][16];
+    int16_t base[RK_FIELD_MAX_WIDTH / 8];
+    uint8_t idx[RK_FIELD_MAX_WIDTH / 8][6][16];
 } TN;
 
 static void rk_fx_gather_tables(void)
 {
     TN.ok = 1;
     TN.wide = 0;
-    for (int g = 0; g < CVBS_OUT_W / 8; g++) {
+    for (int g = 0; g < g_decode_width / 8; g++) {
         int base = TX.ip[8 * g] < TX.i0[8 * g] ? TX.ip[8 * g] : TX.i0[8 * g];
         TN.base[g] = (int16_t)base;
         for (int k = 0; k < 8; k++) {
@@ -1054,7 +1068,7 @@ rk_fx_comb_chroma_v(const int16_t *lb, const int16_t *i0, const int16_t *f0, con
         }
     }
 #endif
-    for (; x < CVBS_OUT_W; x++) {
+    for (; x < g_decode_width; x++) {
         const int use_tail = x >= prefix;
         int32_t raw = rk_fx_lerp(lb, use_tail ? tail[0] : i0[x], use_tail ? tail[1] : f0[x]);
         int32_t rp = rk_fx_lerp(lb, use_tail ? tail[2] : ip[x], use_tail ? tail[3] : fp[x]);
@@ -1095,7 +1109,7 @@ static void rk_fx_yuv(const int16_t *ycol, const int32_t *ucol, const int32_t *v
     const int32x4_t c16 = vdupq_n_s32(16), c240 = vdupq_n_s32(240);
 #define RK_FX_LEVEL(acc, base, lo, hi) \
     vminq_s32(hi, vmaxq_s32(lo, vaddq_s32(base, vshlq_s32(vaddq_s32(acc, half), sh))))
-    for (; x + 8 <= CVBS_OUT_W; x += 8) {
+    for (; x + 8 <= g_decode_width; x += 8) {
         int16x8_t yy = vld1q_s16(ycol + x);
         int32x4_t al = vmull_n_s16(vget_low_s16(yy), (int16_t)m->ky), ah = vmull_high_n_s16(yy, (int16_t)m->ky);
         int32x4_t bl = vdupq_n_s32(0), bh = bl, cl = bl, ch = bl;
@@ -1126,7 +1140,7 @@ static void rk_fx_yuv(const int16_t *ycol, const int32_t *ucol, const int32_t *v
     }
 #undef RK_FX_LEVEL
 #endif
-    for (; x < CVBS_OUT_W; x++) {
+    for (; x < g_decode_width; x++) {
         int32_t yy = ycol[x], u = ucol ? ucol[x] : 0, v = vcol ? vcol[x] : 0;
         y8[x] = (uint8_t)rk_fx_level(m->ky * yy + m->ku * u + m->kv * v, m, 16, 16, 235);
         cb8[x] = ucol ? (uint8_t)rk_fx_level(m->bu * u + m->bv * v, m, 128, 16, 240) : 128u;
@@ -1172,7 +1186,7 @@ static void rk_fx_rotate(const int16_t *cp, const int16_t *cq, int32_t bc2, int3
     const int32_t vs = vneg ? -1 : 1;
 #if RK_NEON
     const int32x4_t hi = vdupq_n_s32(65535), lo = vdupq_n_s32(-65535);
-    for (; x + 8 <= CVBS_OUT_W; x += 8) {
+    for (; x + 8 <= g_decode_width; x += 8) {
         int16x8_t p8 = vld1q_s16(cp + x), q8 = vld1q_s16(cq + x);
         /* Burst unit-vector coefficients are bounded by 2.45*4096; keep
          * the same 32-bit accumulator and round, without widening the inputs first. */
@@ -1187,7 +1201,7 @@ static void rk_fx_rotate(const int16_t *cp, const int16_t *cq, int32_t bc2, int3
         vst1q_s32(vcol + x + 4, vminq_s32(hi, vmaxq_s32(lo, vh)));
     }
 #endif
-    for (; x < CVBS_OUT_W; x++) {
+    for (; x < g_decode_width; x++) {
         int32_t u = ((int32_t)cp[x] * bc2 + (int32_t)cq[x] * bs2 + 2048) >> 12;
         int32_t v = vs * (((int32_t)cp[x] * bs2 - (int32_t)cq[x] * bc2 + 2048) >> 12);
         ucol[x] = u > 65535 ? 65535 : u < -65535 ? -65535 : u;
@@ -1226,7 +1240,7 @@ static void rk_fx_yuv_nv12(const int16_t *ycol, const int32_t *ucol, const int32
 #if RK_NEON
     const struct rk_fx_lev lv = rk_fx_lev_of(m);
     const uint8x8_t m128 = vdup_n_u8(128);
-    for (; x + 16 <= CVBS_OUT_W; x += 16) {
+    for (; x + 16 <= g_decode_width; x += 16) {
         uint8x8_t yl[2], cbl[2], crl[2];
         RK_UNROLL_ALL
         for (int g = 0; g < 2; g++) {
@@ -1270,7 +1284,7 @@ static void rk_fx_yuv_nv12(const int16_t *ycol, const int32_t *ucol, const int32
         vst2_u8(o->uv + x, uv);
     }
 #endif
-    for (; x + 2 <= CVBS_OUT_W; x += 2) {
+    for (; x + 2 <= g_decode_width; x += 2) {
         int32_t yy0 = ycol[x],     u0 = ucol ? ucol[x]     : 0, v0 = vcol ? vcol[x]     : 0;
         int32_t yy1 = ycol[x + 1], u1 = ucol ? ucol[x + 1] : 0, v1 = vcol ? vcol[x + 1] : 0;
         o->y[x]     = (uint8_t)rk_fx_level(m->ky * yy0 + m->ku * u0 + m->kv * v0, m, 16, 16, 235);
@@ -1311,7 +1325,7 @@ static inline __attribute__((always_inline)) void rk_fx_rot_yuv_nv12(const int16
     int x = 0;
 #if RK_NEON
     const struct rk_fx_lev lv = rk_fx_lev_of(m);
-    for (; x + 16 <= CVBS_OUT_W; x += 16) {
+    for (; x + 16 <= g_decode_width; x += 16) {
         uint8x8_t yl[2], cbl[2], crl[2];
         RK_UNROLL_ALL
         for (int g = 0; g < 2; g++) {
@@ -1345,7 +1359,7 @@ static inline __attribute__((always_inline)) void rk_fx_rot_yuv_nv12(const int16
         vst2_u8(o->uv + x, uv);
     }
 #endif
-    for (; x + 2 <= CVBS_OUT_W; x += 2) {
+    for (; x + 2 <= g_decode_width; x += 2) {
         const int32_t u0 = rk_fx_rot_u(cp[x], cq[x], bc2, bs2), v0 = rk_fx_rot_v(cp[x], cq[x], bc2, bs2, vneg);
         const int32_t u1 = rk_fx_rot_u(cp[x + 1], cq[x + 1], bc2, bs2);
         const int32_t v1 = rk_fx_rot_v(cp[x + 1], cq[x + 1], bc2, bs2, vneg);
@@ -1375,10 +1389,10 @@ static inline __attribute__((always_inline)) void rk_fx_rot_yuv_nv12(const int16
  * its even partner in g_uv_hist writes the rounded mean of both rows' pairs. */
 static __attribute__((unused)) void rk_nv12_row(struct rk_nv12_out *o, const uint8_t *y8, const uint8_t *cb8, const uint8_t *cr8)
 {
-    __builtin_memcpy(o->y, y8, CVBS_OUT_W);
+    __builtin_memcpy(o->y, y8, g_decode_width);
     int k = 0;
 #if RK_NEON
-    for (; k + 16 <= CVBS_OUT_W / 2; k += 16) {
+    for (; k + 16 <= g_decode_width / 2; k += 16) {
         uint8x16x2_t b = vld2q_u8(cb8 + 2 * k), c = vld2q_u8(cr8 + 2 * k);
         uint8x16x2_t uv = { { vrhaddq_u8(b.val[0], b.val[1]), vrhaddq_u8(c.val[0], c.val[1]) } };
         if (o->top) {
@@ -1391,7 +1405,7 @@ static __attribute__((unused)) void rk_nv12_row(struct rk_nv12_out *o, const uin
         vst2q_u8(o->uv + 2 * k, uv);
     }
 #endif
-    for (; k < CVBS_OUT_W / 2; k++) {
+    for (; k < g_decode_width / 2; k++) {
         uint32_t cb = (cb8[2 * k] + cb8[2 * k + 1] + 1u) >> 1, cr = (cr8[2 * k] + cr8[2 * k + 1] + 1u) >> 1;
         if (o->top) {
             o->uv[2 * k] = (uint8_t)((o->hist[2 * k] + cb + 1u) >> 1);
@@ -1502,7 +1516,7 @@ static int rk_ntsc_setup(const int16_t *y, int32_t blank, unsigned row)
         const int pn = 32;
         const int limit = rk_fx_round(g_levels.span.held * (4096.0f * (float)pn * 0.035f));
         int hits = 0;
-        for (int x = 32; x + pn <= CVBS_OUT_W - 32; x += 32) {
+        for (int x = 32; x + pn <= g_decode_width - 32; x += 32) {
             int sum = -pn * blank;
             for (int i = 0; i < pn; i++) sum += y[x+i];
             if (sum <= limit && ++hits == 2) {
@@ -1553,17 +1567,17 @@ static unsigned rk_pq_declick(const uint8_t *src, int16_t *dst, int cnt)
 /* Picture: chroma low-pass forward and then backward (zero phase: the colour stays on its pixels
  * instead of trailing ~2 pixels right). The pole is a shift, so the serial loop has no multiply:
  * 1/4 per pass, 1/8 from half the level up. */
-static void rk_pq_chroma(int16_t *ucol, int16_t *vcol, int level)
+static inline __attribute__((always_inline)) void rk_pq_chroma_run(int16_t *ucol, int16_t *vcol, int level, int width)
 {
     const int sh = level >= RK_PQ_ONE / 2 ? 3 : 2, rnd = 1 << (sh - 1);
     int32_t uf = 0, vf = 0;
-    for (int x = 0; x < CVBS_OUT_W; x++) {
+    for (int x = 0; x < width; x++) {
         uf += ((int32_t)ucol[x] - uf + rnd) >> sh;
         vf += ((int32_t)vcol[x] - vf + rnd) >> sh;
         ucol[x] = (int16_t)uf;
         vcol[x] = (int16_t)vf;
     }
-    for (int x = CVBS_OUT_W - 1; x >= 0; x--) {
+    for (int x = width - 1; x >= 0; x--) {
         uf += ((int32_t)ucol[x] - uf + rnd) >> sh;
         vf += ((int32_t)vcol[x] - vf + rnd) >> sh;
         ucol[x] = (int16_t)uf;
@@ -1571,6 +1585,14 @@ static void rk_pq_chroma(int16_t *ucol, int16_t *vcol, int level)
     }
 }
 
+/* Keep constant loop bounds at the default and maximum widths. This also
+ * lets clang unroll the serial filter when a worker gets just one row. */
+static void rk_pq_chroma(int16_t *ucol, int16_t *vcol, int level)
+{
+    if (g_decode_width == CVBS_OUT_W) rk_pq_chroma_run(ucol, vcol, level, CVBS_OUT_W);
+    else if (g_decode_width == RK_FIELD_MAX_WIDTH) rk_pq_chroma_run(ucol, vcol, level, RK_FIELD_MAX_WIDTH);
+    else rk_pq_chroma_run(ucol, vcol, level, g_decode_width);
+}
 #if RK_NEON
 /* 8 x 8 transpose of 16-bit lanes */
 static inline void rk_transpose8(int16x8_t v[8])
@@ -1596,9 +1618,9 @@ static inline void rk_transpose8(int16x8_t v[8])
 /* rk_pq_chroma on eight columns (four lines' u and v) at once: the filter is serial along a line,
  * so the lines are the lanes. Same integers: with h = (x - f) >> 1 (SHSUB, cannot overflow),
  * (x - f + 2^(sh-1)) >> sh == (h + 2^(sh-2)) >> (sh - 1), a rounding shift (SRSRA).
- * tmp: CVBS_OUT_W x 8. The same column twice is fine (both write the same values). */
+ * tmp: width x 8. The same column twice is fine (both write the same values). */
 #define RK_CHROMA8(SH) do { \
-    for (int x = 0; x < CVBS_OUT_W; x += 8) { \
+    for (int x = 0; x < width; x += 8) { \
         int16x8_t v[8]; \
         for (int k = 0; k < 8; k++) v[k] = vld1q_s16(col[k] + x); \
         rk_transpose8(v); \
@@ -1607,7 +1629,7 @@ static inline void rk_transpose8(int16x8_t v[8])
             vst1q_s16(tmp + 8 * (x + k), f); \
         } \
     } \
-    for (int x = CVBS_OUT_W - 8; x >= 0; x -= 8) { \
+    for (int x = width - 8; x >= 0; x -= 8) { \
         int16x8_t v[8]; \
         for (int k = 7; k >= 0; k--) { \
             f = vrsraq_n_s16(f, vhsubq_s16(vld1q_s16(tmp + 8 * (x + k)), f), (SH) - 1); \
@@ -1617,12 +1639,19 @@ static inline void rk_transpose8(int16x8_t v[8])
         for (int k = 0; k < 8; k++) vst1q_s16(col[k] + x, v[k]); \
     } \
 } while (0)
-_Static_assert(CVBS_OUT_W % 8 == 0, "rk_pq_chroma8 works on blocks of 8 pixels");
-static void rk_pq_chroma8(int16_t *const col[8], int16_t *tmp, int level)
+_Static_assert(RK_FIELD_MAX_WIDTH % 8 == 0, "rk_pq_chroma8 works on blocks of 8 pixels");
+static inline __attribute__((always_inline)) void rk_pq_chroma8_run(int16_t *const col[8], int16_t *tmp, int level, int width)
 {
     int16x8_t f = vdupq_n_s16(0);
     if (level >= RK_PQ_ONE / 2) RK_CHROMA8(3);
     else RK_CHROMA8(2);
+}
+
+static void rk_pq_chroma8(int16_t *const col[8], int16_t *tmp, int level)
+{
+    if (g_decode_width == CVBS_OUT_W) rk_pq_chroma8_run(col, tmp, level, CVBS_OUT_W);
+    else if (g_decode_width == RK_FIELD_MAX_WIDTH) rk_pq_chroma8_run(col, tmp, level, RK_FIELD_MAX_WIDTH);
+    else rk_pq_chroma8_run(col, tmp, level, g_decode_width);
 }
 #undef RK_CHROMA8
 #endif
@@ -1632,7 +1661,7 @@ static void rk_pq_chroma8(int16_t *const col[8], int16_t *tmp, int level)
  * decoded: a recursive filter downwards, nothing waits). A row
  * that does not follow the last one (a gap, a new field) starts fresh. */
 static struct {
-    int32_t u[CVBS_OUT_W], v[CVBS_OUT_W];
+    int32_t u[RK_FIELD_MAX_WIDTH], v[RK_FIELD_MAX_WIDTH];
     int row;
     uint32_t field;
     uint64_t valid;
@@ -1659,7 +1688,7 @@ static inline __attribute__((always_inline)) void rk_pq_chroma_rows(const int16_
         } \
     } while (0)
     RK_UNROLL2
-    for (; x + 8 <= CVBS_OUT_W; x += 8) {
+    for (; x + 8 <= g_decode_width; x += 8) {
         struct rk_uv8 o = rk_fx_rot8(cp + x, cq + x, (int16_t)bc2, (int16_t)bs2, vneg);
         if (mix) {
             RK_ROW4(o.ul, o.vl, x);
@@ -1670,7 +1699,7 @@ static inline __attribute__((always_inline)) void rk_pq_chroma_rows(const int16_
     }
 #undef RK_ROW4
 #endif
-    for (; x < CVBS_OUT_W; x++) {
+    for (; x < g_decode_width; x++) {
         int32_t u = rk_fx_rot_u(cp[x], cq[x], bc2, bs2), v = rk_fx_rot_v(cp[x], cq[x], bc2, bs2, vneg);
         const int32_t du = g_pq_vc.u[x] - u, dv = g_pq_vc.v[x] - v;
         if (mix == 1) {
@@ -1716,7 +1745,7 @@ static void rk_pq_chroma_vertical(const int16_t *cp, const int16_t *cq, int32_t 
 /* Auto: reduce grain on similar rows, tapering to zero across contrasting
  * edges. Keep only the preceding row of this field, never a displayed buffer. */
 static struct {
-    uint8_t y[CVBS_OUT_W];
+    uint8_t y[RK_FIELD_MAX_WIDTH];
     unsigned next_row;
     uint32_t field;
     uint64_t valid;
@@ -1728,14 +1757,14 @@ static void rk_pq_blend_y(uint8_t *y, const uint8_t *prev, int t)
 {
 #if RK_NEON
     const uint8x16_t span = vdupq_n_u8((uint8_t)(2 * t));
-    for (int x = 0; x < CVBS_OUT_W; x += 16) {
+    for (int x = 0; x < g_decode_width; x += 16) {
         uint8x16_t a = vld1q_u8(y + x), b = vld1q_u8(prev + x);
         uint8x16_t d = vabdq_u8(a, b);
         uint8x16_t delta = vshrq_n_u8(vminq_u8(d, vqsubq_u8(span, d)), 1);
         vst1q_u8(y + x, vbslq_u8(vcgtq_u8(a, b), vsubq_u8(a, delta), vaddq_u8(a, delta)));
     }
 #else
-    for (int x = 0; x < CVBS_OUT_W; x++) {
+    for (int x = 0; x < g_decode_width; x++) {
         int d = (int)prev[x] - y[x];
         int a = d < 0 ? -d : d;
         int w = a < t ? a : 2 * t - a;
@@ -1760,7 +1789,7 @@ static void rk_pq_vertical_y(uint8_t *y, const struct rk_line_rec *r, int level)
         g_pq_y.field == r->v.frames_completed && g_pq_y.valid == r->valid) {
         rk_pq_blend_y(y, g_pq_y.y, t);
     }
-    __builtin_memcpy(g_pq_y.y, y, sizeof g_pq_y.y);
+    __builtin_memcpy(g_pq_y.y, y, (unsigned)g_decode_width);
     g_pq_y.next_row = r->v.row + 1;
     g_pq_y.field = r->v.frames_completed;
     g_pq_y.valid = r->valid;
@@ -1789,7 +1818,7 @@ static inline __attribute__((always_inline)) void rk_pq_luma_detail_v(int16_t *y
     if (!keep || g2 < 263169) return;
     const int16_t bn = (int16_t)(((int64_t)bc2 << 24) / g2), sn = (int16_t)(((int64_t)bs2 << 24) / g2);
     const int16_t vs = vneg ? -1 : 1;
-    const int lim = short_x < CVBS_OUT_W ? short_x : CVBS_OUT_W;
+    const int lim = short_x < g_decode_width ? short_x : g_decode_width;
     int x = 0;
 #if RK_NEON
     RK_UNROLL2
@@ -1822,7 +1851,7 @@ static inline __attribute__((always_inline)) void rk_pq_luma_detail_v(int16_t *y
         vst1q_s16(ycol + x, vcombine_s16(vqmovn_s32(vaddw_s16(dl, vget_low_s16(y))), vqmovn_s32(vaddw_high_s16(dh, y))));
     }
 #endif
-    for (; x < CVBS_OUT_W; x++) {
+    for (; x < g_decode_width; x++) {
         const int16_t cx = x < lim ? cc[x] : short_c;
         const int16_t sx = x < lim ? cs[x] : short_s;
         const int16_t nu = (int16_t)((cx * bn + sx * sn + 8192) >> 14);
@@ -1863,17 +1892,17 @@ struct rk_front_scratch {
             int16_t lbuf[RK_FX_WARM + 2048 + 2], xbuf[RK_FX_WARM + 2048 + 2];
             uint8_t bbuf[RK_FX_WARM + 2048];
         };
-        int16_t chroma[CVBS_OUT_W * 8];             /* rk_front_chroma, after the fronts */
+        int16_t chroma[RK_FIELD_MAX_WIDTH * 8];             /* rk_front_chroma, after the fronts */
     };
 } __attribute__((aligned(64)));
 
 /* What the front leaves for the back (one per line of a worker's batch).
- * Compact ~5.1 KiB working set (down from ~10.3 KiB): cp/cq are int16_t (|p|,|q| < 2^15) and
+ * Up to ~6.4 KiB per line at 800 pixels: cp/cq are int16_t (|p|,|q| < 2^15) and
  * short-line subcarrier clamping is represented by (short_x, short_c, short_s) instead of 2.5 KiB. */
 struct rk_front {
-    int16_t ya[CVBS_OUT_W], ccol[CVBS_OUT_W];       /* comb luma (blank not yet taken off), chroma */
-    int16_t cp[CVBS_OUT_W], cq[CVBS_OUT_W];         /* chroma x cos / x sin, low-passed */
-    uint16_t short_x;                               /* CVBS_OUT_W on nominal lines; clamp index if short */
+    int16_t ya[RK_FIELD_MAX_WIDTH], ccol[RK_FIELD_MAX_WIDTH];       /* comb luma (blank not yet taken off), chroma */
+    int16_t cp[RK_FIELD_MAX_WIDTH], cq[RK_FIELD_MAX_WIDTH];         /* chroma x cos / x sin, low-passed */
+    uint16_t short_x;                               /* g_decode_width on nominal lines; clamp index if short */
     int16_t short_c, short_s;                       /* clamped subcarrier value for x >= short_x */
     float blank_f, inv;                             /* the line's own levels (C2) */
     float noise;                                    /* the sync tip's noise / span^2, or < 0 */
@@ -1887,7 +1916,7 @@ struct rk_front {
 
 #define RK_DECODE_WORKERS_MAX 4
 /* Latency (2026-12-13): a worker takes up to RK_DECODE_BATCH queued lines at once, runs their
- * fronts, waits for its turn once and runs their backs. ~5.1 KB a line: 8 lines x 2 workers ~81 KB. */
+ * fronts, waits for its turn once and runs their backs. Four lines per batch, up to 800 pixels per line. */
 #define RK_DECODE_BATCH 4
 static struct rk_front g_front[RK_DECODE_WORKERS_MAX][RK_DECODE_BATCH] __attribute__((aligned(64)));
 static struct rk_front_scratch g_scratch[RK_DECODE_WORKERS_MAX] __attribute__((aligned(64)));
@@ -1946,9 +1975,9 @@ static void rk_fx_unblank(const int16_t *ya, int32_t blank, int16_t *ycol)
 #if RK_NEON
     const int16x8_t vb = vdupq_n_s16((int16_t)blank);
     RK_UNROLL4
-    for (; x + 8 <= CVBS_OUT_W; x += 8) vst1q_s16(ycol + x, vqsubq_s16(vld1q_s16(ya + x), vb));
+    for (; x + 8 <= g_decode_width; x += 8) vst1q_s16(ycol + x, vqsubq_s16(vld1q_s16(ya + x), vb));
 #endif
-    for (; x < CVBS_OUT_W; x++) {
+    for (; x < g_decode_width; x++) {
         int32_t yv = ya[x] - blank;
         ycol[x] = (int16_t)(yv > 32767 ? 32767 : yv < -32768 ? -32768 : yv);
     }
@@ -2157,30 +2186,30 @@ static void rk_line_front(const struct rk_line_rec *r, struct rk_front *f, struc
 
     /* 3. pixel positions: the table, or clamped to this short line (as the float path).
      * Reuse invariant table entries for [0, x_clamp) and compute the clamped boundary once
-     * instead of recomputing 640 trig pairs on every short line. */
+     * instead of recomputing all trig pairs on every short line. */
     const int16_t *i0 = TX.i0, *ip = TX.ip, *in = TX.in, *f0 = TX.f0, *fp = TX.fp, *fn = TX.fn;
     const int16_t *cc = TX.c, *cs = TX.s;
     int16_t tail[8] = {0}; /* the one clamped position shared by the entire short suffix */
     const int sc_margin = (int)sc_half_f + 2;
-    f->short_x = CVBS_OUT_W;
+    f->short_x = g_decode_width;
     f->short_c = 0;
     f->short_s = 0;
     if (TX.last > (float)(n - sc_margin - 2)) {
         const float w_sc = TWO_PI_F * fsc / fs;
         const float act_start = (is_pal ? 10.6f : 9.75f) * us_to_s;
-        const float step = ((is_pal ? 52.0f : 52.4f) * us_to_s) / (float)CVBS_OUT_W;
+        const float step = ((is_pal ? 52.0f : 52.4f) * us_to_s) / (float)g_decode_width;
         float fmax = (float)(n - sc_margin - 2);
         if (fmax < 0.0f) fmax = 0.0f;
         int x_clamp = 0;
         if (fmax >= (float)sc_margin) {
             if (fmax >= act_start) {
                 x_clamp = (int)((fmax - act_start) / step);
-                if (x_clamp > CVBS_OUT_W) x_clamp = CVBS_OUT_W;
-                while (x_clamp < CVBS_OUT_W && act_start + (float)x_clamp * step <= fmax) x_clamp++;
+                if (x_clamp > g_decode_width) x_clamp = g_decode_width;
+                while (x_clamp < g_decode_width && act_start + (float)x_clamp * step <= fmax) x_clamp++;
                 while (x_clamp > 0 && act_start + (float)(x_clamp - 1) * step > fmax) x_clamp--;
             }
         }
-        if (x_clamp < CVBS_OUT_W) {
+        if (x_clamp < g_decode_width) {
             rk_fx_pixel(fmax, sc_half_f, w_sc, 0, &tail[0], &tail[1], &tail[2], &tail[3],
                         &tail[4], &tail[5], &tail[6], &tail[7]);
             if (tail[2] < 0) { tail[2] = 0; tail[3] = 0; }
@@ -2205,7 +2234,7 @@ static void rk_line_front(const struct rk_line_rec *r, struct rk_front *f, struc
         } else {
             /* the float path's 1-pole chroma LPF (0.70 / 0.30) */
             int32_t pf = 0, qf = 0;
-            for (int x = 0; x < CVBS_OUT_W; x++) {
+            for (int x = 0; x < g_decode_width; x++) {
                 pf += (((int32_t)cp[x] - pf) * 9830 + 16384) >> 15;
                 qf += (((int32_t)cq[x] - qf) * 9830 + 16384) >> 15;
                 cp[x] = (int16_t)pf;
@@ -2220,8 +2249,8 @@ static void rk_line_back(fm_cvbs_demod_t *d, const struct rk_line_rec *r, struct
                          uint8_t *ny, uint8_t *nuv)
 {
     int16_t *const ycol = f->ya;   /* reuse f->ya in-place after rk_ntsc_setup() */
-    static uint8_t y8[CVBS_OUT_W], cb8[CVBS_OUT_W], cr8[CVBS_OUT_W];
-    static int32_t urot[CVBS_OUT_W], vrot[CVBS_OUT_W];
+    static uint8_t y8[RK_FIELD_MAX_WIDTH], cb8[RK_FIELD_MAX_WIDTH], cr8[RK_FIELD_MAX_WIDTH];
+    static int32_t urot[RK_FIELD_MAX_WIDTH], vrot[RK_FIELD_MAX_WIDTH];
     const int32_t *ucol = urot, *vcol = vrot;
     const int is_pal = r->is_pal;
     const int n = r->line_len;
@@ -2349,7 +2378,7 @@ static void rk_line_back(fm_cvbs_demod_t *d, const struct rk_line_rec *r, struct
         if (pq_on && use_chroma && g_pq_core > 0 && pq_level > 0) {
             const int thr = (g_pq_core * pq_level + RK_PQ_ONE / 2) / RK_PQ_ONE;
             if (thr > 0) {
-                for (int x = 0; x + 1 < CVBS_OUT_W; x += 2) {
+                for (int x = 0; x + 1 < g_decode_width; x += 2) {
                     int b = (int)o.uv[x] - 128, c = (int)o.uv[x + 1] - 128;
                     int ab = b < 0 ? -b : b, ac = c < 0 ? -c : c;
                     ab = ab > thr ? ab - thr : 0;
@@ -2365,7 +2394,7 @@ static void rk_line_back(fm_cvbs_demod_t *d, const struct rk_line_rec *r, struct
         if (pq_on && use_chroma && g_pq_core > 0 && pq_level > 0) {
             const int thr = (g_pq_core * pq_level + RK_PQ_ONE / 2) / RK_PQ_ONE;
             if (thr > 0) {
-                for (int x = 0; x < CVBS_OUT_W; x++) {
+                for (int x = 0; x < g_decode_width; x++) {
                     int b = (int)cb8[x] - 128, c = (int)cr8[x] - 128;
                     int ab = b < 0 ? -b : b, ac = c < 0 ? -c : c;
                     ab = ab > thr ? ab - thr : 0;

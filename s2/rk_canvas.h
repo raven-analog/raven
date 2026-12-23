@@ -10,6 +10,10 @@
 
 #define RK_CANVAS_WIDTH 640u
 #define RK_CANVAS_HEIGHT 360u
+/* Same slot ABI. A packed 800 x 288 PAL field occupies exactly the space
+ * of the 640 x 360 preview. The OSD and file canvas always stay 640 wide. */
+#define RK_FIELD_MAX_WIDTH 800
+_Static_assert(RK_FIELD_MAX_WIDTH * 288u <= RK_CANVAS_WIDTH * RK_CANVAS_HEIGHT, "field capacity");
 #define RK_CANVAS_MAGIC 0x5244534fu
 #define RK_NV12_MAGIC 0x3231564eu
 /* decoder working field + prev hold + published front + whole-field pin + beam zero-copy pin */
@@ -111,13 +115,12 @@ struct rk_nv12_pixels {
  * pairs in the same growing field. No reads from an older slot or field.
  * Marker 2 counts as ready for scaling but cannot seed another repair. */
 static inline int rk_canvas_bridge_pair(struct rk_nv12_pixels *px, uint8_t *written,
-                                        unsigned height, unsigned first)
+                                        unsigned height, unsigned first, unsigned w)
 {
-    if ((height != 240u && height != 288u) || first < 2u || (first & 1u) ||
+    if (!w || w > RK_FIELD_MAX_WIDTH || (height != 240u && height != 288u) || first < 2u || (first & 1u) ||
         first > height - 4u || (written[first] && written[first + 1u])) return 0;
     for (unsigned i = 0; i < 2u; ++i)
         if (written[first - 2u + i] != 1u || written[first + 2u + i] != 1u) return 0;
-    const unsigned w = RK_CANVAS_WIDTH;
     uint8_t *y = px->y + first * w;
     uint8_t *uv = px->uv + (first / 2u) * w;
     const uint8_t *above = y - w, *below = y + 2u * w;

@@ -140,6 +140,7 @@ typedef struct {
     int rf_bw;      /* 0: 10 MHz, 1: 20 MHz (default) */
     int low_latency; /* display choice applied on menu close */
     int usb_kib;    /* experimental, G3: USB block size, 16 (default), 8 or 4 KiB */
+    int decode_width; /* G3, applied when opening Analog */
     int margin_us;  /* PhaseLock scanout target, 400..1200 us */
     int lock_ppm;   /* experimental: PhaseLock's largest panel clock trim, 100..300 ppm (default 200) */
 } rk_conf_t;
@@ -164,6 +165,17 @@ static inline int rk_latency_next(int mode, int dir)
     if (mode < RK_LAT_JIT || mode > RK_LAT_PHASELOCK || !dir)
         return rk_latency_normalize(mode);
     return rk_latency_normalize(mode == RK_LAT_JIT ? RK_LAT_PHASELOCK : RK_LAT_JIT);
+}
+
+/* The decoder and both display workers share one width per session. */
+static inline int rk_resolution_next(int width, int dir)
+{
+    static const int widths[] = {640, 704, 720, 768, 800};
+    const int n = (int)(sizeof widths / sizeof widths[0]);
+    for (int i = 0; i < n; ++i)
+        if (widths[i] == width)
+            return widths[(i + n + (dir < 0 ? -1 : dir > 0)) % n];
+    return widths[0];
 }
 
 static inline int rk_usb_kib_normalize(int kib)
@@ -399,6 +411,7 @@ static inline void rk_conf_parse(rk_conf_t *c, const char *text)
     c->low_latency = rk_latency_normalize(RK_LAT_PHASELOCK);   /* G3: Low Latency by default */
     c->lock_ppm = RK_LOCK_PPM_DEFAULT;
     c->usb_kib = 16;
+    c->decode_width = 640;
     c->margin_us = 1200;
     if (!text) return;
 
@@ -444,6 +457,9 @@ static inline void rk_conf_parse(rk_conf_t *c, const char *text)
     c->low_latency = rk_latency_normalize(ll);
     c->lock_ppm = rk_lock_ppm_normalize(rk_kv_int(text, "phaselock_ppm", RK_LOCK_PPM_DEFAULT));
     c->usb_kib = rk_usb_kib_normalize(rk_kv_int(text, "usb_kib", 16));
+#ifndef RK_N3
+    c->decode_width = rk_resolution_next(rk_kv_int(text, "decode_width", 640), 0);
+#endif
     c->margin_us = rk_margin_normalize(rk_kv_int(text, "scanout_us", 1200));
 }
 
@@ -472,7 +488,7 @@ static inline int rk_conf_save(const rk_conf_t *c)
     const char *std_str = c->std == 2 ? "pal" : (c->std == 1 ? "ntsc" : "auto");
     int len = snprintf(buf, sizeof buf,
         "mode=1\nband=%c\nchannel=%d\nfreq_mhz=%d\nlocked=%d\nrf_assist=%d\nstd=%s\nscan_all=%d\ntopbar=%s\nosd_mode=%s\naspect=%s\n"
-        "picture=%s\nrf_bw=%s\nlow_latency=%d\nphaselock_ppm=%d\nusb_kib=%d\nscanout_us=%d\n",
+        "picture=%s\nrf_bw=%s\nlow_latency=%d\nphaselock_ppm=%d\nusb_kib=%d\nscanout_us=%d\ndecode_width=%d\n",
         RK_BAND_LETTERS[b], ch, freq, c->locked ? 1 : 0,
         c->rf_assist ? 1 : 0, std_str, c->scan_all ? 1 : 0,
         c->topbar == 0 ? "off" : c->topbar == 1 ? "auto" : c->topbar == 3 ? "rapid" : "on",
@@ -480,7 +496,8 @@ static inline int rk_conf_save(const rk_conf_t *c)
         c->aspect == 1 ? "4:3" : c->aspect == 2 ? "16:9" : "auto", rk_picture_name(c->picture),
         rk_rf_bw_name(c->rf_bw),
         rk_latency_normalize(c->low_latency), rk_lock_ppm_normalize(c->lock_ppm),
-        rk_usb_kib_normalize(c->usb_kib), rk_margin_normalize(c->margin_us));
+        rk_usb_kib_normalize(c->usb_kib), rk_margin_normalize(c->margin_us),
+        rk_resolution_next(c->decode_width, 0));
     int rc = (len > 0 && (size_t)len < sizeof buf) ? rk_write_atomic(path, buf, (size_t)len) : -1;
 #ifndef _WIN32
     if (lfd >= 0) close(lfd);

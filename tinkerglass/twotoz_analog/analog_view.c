@@ -220,7 +220,7 @@ static int read_canvas(struct stat *shown)
             int result = -1;
             if (age <= STALE_NS / 1000000u &&
                 latest->hdr.magic == RK_NV12_MAGIC &&
-                latest->hdr.w == WIDTH && rk_canvas_valid_height(latest->hdr.h) &&
+                latest->hdr.w == (latest->hdr.h == HEIGHT ? WIDTH : v0_src_width) && rk_canvas_valid_height(latest->hdr.h) &&
                 (latest->hdr.mode == MODE_ANALOG || latest->hdr.mode == MODE_SCANNING)) {
                 if (latest->hdr.seq != shared_sequence) {
                     shared_sequence = latest->hdr.seq;
@@ -433,8 +433,9 @@ static pid_t start_installed_receiver(struct menu_start *start)
         return -1;
     }
     int canvas_fd = open_shared_canvas();
-    char canvas_arg[16], event_arg[16];
+    char canvas_arg[16], event_arg[16], width_arg[16];
     if (canvas_fd >= 0) {
+        snprintf(width_arg, sizeof width_arg, "%u", v0_src_width);
         snprintf(canvas_arg, sizeof(canvas_arg), "%d", canvas_fd);
         snprintf(event_arg, sizeof(event_arg), "%d", canvas_event);
     }
@@ -446,7 +447,8 @@ static pid_t start_installed_receiver(struct menu_start *start)
             close(log);
         if (canvas_fd >= 0 && fcntl(canvas_fd, F_SETFD, 0) == 0 && fcntl(canvas_event, F_SETFD, 0) == 0)
             execl(daemon_path, "rk_analogd", "--ipc", RK_ANALOG_IPC, "--live",
-                  "--canvas-fd", canvas_arg, "--canvas-event", event_arg, (char *)NULL);
+                  "--canvas-fd", canvas_arg, "--canvas-event", event_arg,
+                  "--decode-width", width_arg, (char *)NULL);
         execl(daemon_path, "rk_analogd", "--ipc", RK_ANALOG_IPC, "--live", (char *)NULL);
         dprintf(STDERR_FILENO, "exec rk_analogd failed (errno %d)\n", errno);
         _exit(127);
@@ -1009,6 +1011,8 @@ static int run_video0_loop(struct menu_start *start, int lock_fd)
     struct v0_aspect aspect = {0};
     rk_conf_t session;
     (void)rk_conf_load(&session);
+    /* One geometry for this viewer, its daemon and all their workers. */
+    v0_src_width = (unsigned)session.decode_width;
     unsigned fixed_height = session.low_latency == RK_LAT_PHASELOCK ? (session.std == 2 ? 288u : 240u) : 0u;
     int use_beam = fixed_height ? RK_LAT_BEAM : session.low_latency;
     struct v0_standard_watch standard = {0};
@@ -1255,7 +1259,8 @@ static int run_video0_loop(struct menu_start *start, int lock_fd)
             /* Automatic zoom needs a whole-field read. Keep the uncropped
              * 4:3 view in JIT and PhaseLock Auto so letterbox detection cannot switch paths. */
             if (use_beam && !mode) mode = 1;
-            v0_aspect_update(&aspect, mode, native_frame->hdr.freq_mhz, h, native_frame->pixels.y);
+            v0_aspect_update(&aspect, mode, native_frame->hdr.freq_mhz, h, native_frame->pixels.y,
+                             h == HEIGHT ? WIDTH : v0_src_width);
             if (fixed_height && beam.state_mu_init) {
                 pthread_mutex_lock(&beam.state_mu);
                 v0_width = aspect.width;
@@ -1403,7 +1408,7 @@ static int run_video0_loop(struct menu_start *start, int lock_fd)
                     rk_canvas_unpin(shared_canvas);
                     struct rk_nv12_frame *newer = rk_canvas_pin(shared_canvas);
                     if (newer && newer->hdr.magic == RK_NV12_MAGIC &&
-                        newer->hdr.w == WIDTH && rk_canvas_valid_height(newer->hdr.h) &&
+                        newer->hdr.w == (newer->hdr.h == HEIGHT ? WIDTH : v0_src_width) && rk_canvas_valid_height(newer->hdr.h) &&
                         newer->hdr.seq != shared_sequence) {
                         shared_sequence = newer->hdr.seq;
                         native_frame = newer;
