@@ -1221,6 +1221,12 @@ static inline struct rk_fx_lev rk_fx_lev_of(const struct rk_fx_mat *m)
 }
 static inline uint8x8_t rk_fx_level8(int32x4_t l, int32x4_t h, const struct rk_fx_lev *lv, int16x8_t base)
 {
+    /* At the matrix's maximum precision one instruction per half can
+     * round, shift and narrow. Keep the variable shift for higher gains. */
+    if (vgetq_lane_s32(lv->sh, 0) == -15) {
+        const int16x8_t v = vqrshrn_high_n_s32(vqrshrn_n_s32(l, 15), h, 15);
+        return vqmovun_s16(vqaddq_s16(v, base));
+    }
     const int16x8_t v = vqmovn_high_s32(vqmovn_s32(vrshlq_s32(l, lv->sh)), vrshlq_s32(h, lv->sh));
     return vqmovun_s16(vqaddq_s16(v, base));
 }
@@ -1618,7 +1624,8 @@ static inline void rk_transpose8(int16x8_t v[8])
 /* rk_pq_chroma on eight columns (four lines' u and v) at once: the filter is serial along a line,
  * so the lines are the lanes. Same integers: with h = (x - f) >> 1 (SHSUB, cannot overflow),
  * (x - f + 2^(sh-1)) >> sh == (h + 2^(sh-2)) >> (sh - 1), a rounding shift (SRSRA).
- * tmp: width x 8. The same column twice is fine (both write the same values). */
+ * Walk the width x 8 scratch forward and back to avoid recalculating
+ * offsets for each lane at runtime widths. Duplicate columns are valid. */
 #define RK_CHROMA8(SH) do { \
     for (int x = 0; x < width; x += 8) { \
         int16x8_t v[8]; \
@@ -1626,13 +1633,14 @@ static inline void rk_transpose8(int16x8_t v[8])
         rk_transpose8(v); \
         for (int k = 0; k < 8; k++) { \
             f = vrsraq_n_s16(f, vhsubq_s16(v[k], f), (SH) - 1); \
-            vst1q_s16(tmp + 8 * (x + k), f); \
+            vst1q_s16(tmp, f); tmp += 8; \
         } \
     } \
     for (int x = width - 8; x >= 0; x -= 8) { \
         int16x8_t v[8]; \
         for (int k = 7; k >= 0; k--) { \
-            f = vrsraq_n_s16(f, vhsubq_s16(vld1q_s16(tmp + 8 * (x + k)), f), (SH) - 1); \
+            tmp -= 8; \
+            f = vrsraq_n_s16(f, vhsubq_s16(vld1q_s16(tmp), f), (SH) - 1); \
             v[k] = f; \
         } \
         rk_transpose8(v); \
@@ -1640,18 +1648,12 @@ static inline void rk_transpose8(int16x8_t v[8])
     } \
 } while (0)
 _Static_assert(RK_FIELD_MAX_WIDTH % 8 == 0, "rk_pq_chroma8 works on blocks of 8 pixels");
-static inline __attribute__((always_inline)) void rk_pq_chroma8_run(int16_t *const col[8], int16_t *tmp, int level, int width)
+static void rk_pq_chroma8(int16_t *const col[8], int16_t *tmp, int level)
 {
+    const int width = g_decode_width;
     int16x8_t f = vdupq_n_s16(0);
     if (level >= RK_PQ_ONE / 2) RK_CHROMA8(3);
     else RK_CHROMA8(2);
-}
-
-static void rk_pq_chroma8(int16_t *const col[8], int16_t *tmp, int level)
-{
-    if (g_decode_width == CVBS_OUT_W) rk_pq_chroma8_run(col, tmp, level, CVBS_OUT_W);
-    else if (g_decode_width == RK_FIELD_MAX_WIDTH) rk_pq_chroma8_run(col, tmp, level, RK_FIELD_MAX_WIDTH);
-    else rk_pq_chroma8_run(col, tmp, level, g_decode_width);
 }
 #undef RK_CHROMA8
 #endif
@@ -2033,13 +2035,18 @@ static void rk_line_front(const struct rk_line_rec *r, struct rk_front *f, struc
             vst1q_s16(dst + j, rk_decode_q12x8(vget_low_s8(b), (int16_t)sgn));
             vst1q_s16(dst + j + 8, rk_decode_q12x8(vget_high_s8(b), (int16_t)sgn));
         }
-        int top = (int)vmaxvq_u8(peak);
-        click = top >= TX.first_click;
-        for (int i = j; i < cnt; i++) {
-            const int m = src[i] < 128 ? src[i] : 256 - src[i];
-            if (m > top) top = m;
+        if (j < cnt && cnt >= 16) {
+            /* The last vector may overlap the preceding one. Neither
+             * the maximum nor the element-wise conversion depends on order. */
+            const int8x16_t b = vld1q_s8((const int8_t *)src + cnt - 16);
+            peak = vmaxq_u8(peak, vreinterpretq_u8_s8(vabsq_s8(b)));
+            vst1q_s16(dst + cnt - 16, rk_decode_q12x8(vget_low_s8(b), (int16_t)sgn));
+            vst1q_s16(dst + cnt - 8, rk_decode_q12x8(vget_high_s8(b), (int16_t)sgn));
+            j = cnt;
         }
-        small = top <= RK_FX_SMALL_PEAK;
+        const int top = (int)vmaxvq_u8(peak);
+        click = top >= TX.first_click;
+        small = cnt >= 16 && top <= RK_FX_SMALL_PEAK;
 #endif
         for (; j < cnt; j++) {
             dst[j] = rk_decode_q12(src[j], sgn);
@@ -3446,13 +3453,28 @@ static inline uint32_t rk_fs_quiet(const int16_t *means, uint32_t n, int32_t a4,
 {
     int32_t sl = *slp, slev = *slevp, wlev = *wlevp, was = sl;
     float pos = *line_pos;
+#if RK_NEON
+    /* Track sync and white together. The gains are Q24 shifted to Q31
+     * so SQDMULH gives the same signed shift without rounding. All gains
+     * are below one, so the multiply cannot saturate. */
+    int32x2_t levels = {slev, wlev};
+    const int32x2_t lower = {-367002, INT32_MIN}, upper = {INT32_MAX, 367002};
+    const int32x2_t down = {1924460 << 7, 1342 << 7}, up = {2013 << 7, 984155 << 7};
+#else
     /* in registers: the compiler would build them again for every group */
     int32_t c_up = 2013, c_down = 1924460, w_up = 984155, w_down = 1342, lim = 367002;
     __asm__("" : "+r"(c_up), "+r"(c_down), "+r"(w_up), "+r"(w_down), "+r"(lim));
+#endif
     uint32_t i = 0;
     while (i < n) {
         was = sl;
         sl += ((means[i++] - sl) * a4 + 16384) >> 15;
+#if RK_NEON
+        int32x2_t delta = vsub_s32(vdup_n_s32(sl * 256), levels);
+        const int32x2_t coeff = vbsl_s32(vcltz_s32(delta), down, up);
+        delta = vmin_s32(upper, vmax_s32(lower, delta));
+        levels = vadd_s32(levels, vqdmulh_s32(delta, coeff));
+#else
         const int32_t vs20 = sl * 256;
         int32_t ds = vs20 - slev, dw = vs20 - wlev;
         const int32_t kd = ds < 0 ? c_down : c_up, kw = dw > 0 ? w_up : w_down;
@@ -3460,9 +3482,14 @@ static inline uint32_t rk_fs_quiet(const int16_t *means, uint32_t n, int32_t a4,
         if (dw > lim) dw = lim;
         slev += (int32_t)(((int64_t)ds * kd) >> 24);
         wlev += (int32_t)(((int64_t)dw * kw) >> 24);
+#endif
         if (sl < thr) break;               /* rk_fs_event moves the line position for this one */
         pos += 4.0f;
     }
+#if RK_NEON
+    slev = vget_lane_s32(levels, 0);
+    wlev = vget_lane_s32(levels, 1);
+#endif
     *slp = sl;
     *slevp = slev;
     *wlevp = wlev;

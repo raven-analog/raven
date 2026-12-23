@@ -139,8 +139,37 @@ static void test_rotation(void)
     }
 }
 
+/* The locked-line fast path must stop on the very same group as the
+ * scalar tracker, including the two asymmetric clipping limits. */
+static void test_quiet(void)
+{
+    int16_t samples[256];
+    uint32_t seed = 41;
+    for (int t = 0; t < 128; ++t) {
+        for (unsigned i = 0; i < 256; ++i) {
+            seed = 1664525u * seed + 1013904223u;
+            samples[i] = (int16_t)((int)(seed >> 18) - 8192);
+        }
+        int32_t sl = 0, slev = -350000, wlev = 350000, prev = 0;
+        int32_t ref = sl, low = slev, high = wlev, last = 0;
+        int32_t thr = t & 1 ? -2000 : -9000, a4 = 1000 + t*240;
+        float pos = 0.25f, expected = pos;
+        g_fs.init = 32;
+        unsigned n = 0;
+        while (n < 256) {
+            last = ref;
+            rk_fs_filter(samples[n++], &ref, &low, &high, a4, thr);
+            if (ref < thr) break;
+            expected += 4.0f;
+        }
+        assert(rk_fs_quiet(samples, 256, a4, thr, &sl, &slev, &wlev, &pos, &prev) == n);
+        assert(sl == ref && slev == low && wlev == high && pos == expected && prev == last);
+    }
+}
+
 int main(void)
 {
+    test_quiet();
     test_q12();
     test_luma();
     test_short_lines();

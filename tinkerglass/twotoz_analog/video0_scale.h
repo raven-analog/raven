@@ -498,7 +498,11 @@ static inline void v0_bilinear_horizontal(const struct v0_bilinear_map *map,
 {
 #ifdef __aarch64__
     const uint8x16_t four = vdupq_n_u8(4u);
-    for (unsigned x = 0; x < map->width; x += 16u) {
+    const unsigned width = map->width;
+#ifdef __clang__
+#pragma clang loop unroll_count(2)
+#endif
+    for (unsigned x = 0; x < width; x += 16u) {
         const struct v0_bilinear_taps *t = &map->taps[uv][x / 16u];
         uint8x16_t src = vld1q_u8(in + t->offset);
         uint8x16_t a = vqtbl1q_u8(src, vld1q_u8(t->a));
@@ -550,6 +554,52 @@ static inline void v0_bilinear_horizontal(const struct v0_bilinear_map *map,
     } while (0)
 #endif
 
+#ifdef __aarch64__
+/* An uncropped NTSC row pair usually spans phases 0,1,2,3, with one
+ * phase optionally repeated. Emit the four distinct rows in full cache
+ * lines. A fifth row reuses the result without reading back VIDEO0. */
+static inline unsigned v0_four_phases(const uint16_t *a, const uint16_t *b, unsigned width,
+                                       const unsigned *phase, uint8_t *const *out,
+                                       unsigned cnt, unsigned x)
+{
+    if (cnt < 4 || cnt > 5 || phase[0] != 0 || phase[cnt - 1] != 3) return x;
+    unsigned extra = 4; /* 0..3 name the repeated phase, 4 means none */
+    for (unsigned k = 1; k < cnt; ++k) {
+        if (phase[k] == phase[k - 1] && extra == 4) extra = k - 1;
+        else if (phase[k] != phase[k - 1] + 1u) return x;
+    }
+    uint8_t *y0 = out[0], *y1 = out[1 + (extra == 0)];
+    uint8_t *y2 = out[2 + (extra < 2)], *y3 = out[3 + (extra < 3)];
+    uint8_t *copy = extra < 4 ? out[extra + 1] : NULL;
+    for (; x + 64u <= width; x += 64u) {
+        uint8x16_t r0[4], r1[4], r2[4], r3[4];
+        for (unsigned i = 0; i < 4; ++i) {
+            unsigned j = x + 16u * i;
+            uint16x8_t p = vld1q_u16(a + j), q = vld1q_u16(b + j);
+            uint16x8_t u = vld1q_u16(a + j + 8), v = vld1q_u16(b + j + 8);
+            uint16x8_t h = vhaddq_u16(p, q), k = vhaddq_u16(u, v);
+            r0[i] = vrshrn_high_n_u16(vrshrn_n_u16(p, 2), u, 2);
+            r1[i] = vrshrn_high_n_u16(vrshrn_n_u16(vaddq_u16(p, h), 3), vaddq_u16(u, k), 3);
+            r2[i] = vrshrn_high_n_u16(vrshrn_n_u16(h, 2), k, 2);
+            r3[i] = vrshrn_high_n_u16(vrshrn_n_u16(vaddq_u16(q, h), 3), vaddq_u16(v, k), 3);
+        }
+#define V0_STORE4(dst, r) do { for (unsigned i = 0; i < 4; ++i) vst1q_u8((dst) + x + 16u * i, (r)[i]); } while (0)
+        V0_STORE4(y0, r0);
+        V0_STORE4(y1, r1);
+        V0_STORE4(y2, r2);
+        V0_STORE4(y3, r3);
+        switch (extra) {
+        case 0: V0_STORE4(copy, r0); break;
+        case 1: V0_STORE4(copy, r1); break;
+        case 2: V0_STORE4(copy, r2); break;
+        case 3: V0_STORE4(copy, r3); break;
+        }
+#undef V0_STORE4
+    }
+    return x;
+}
+#endif
+
 static inline void v0_bilinear_vertical(const uint16_t *a, const uint16_t *b, unsigned width,
                                         const unsigned *w1, uint8_t *const *outs, unsigned cnt)
 {
@@ -557,6 +607,7 @@ static inline void v0_bilinear_vertical(const uint16_t *a, const uint16_t *b, un
 #ifdef __aarch64__
     /* up to a 64-byte line of the output first (the rows' stride is a multiple of 64) */
     while (x + 16u <= width && (((uintptr_t)outs[0] + x) & 63u)) V0_BILINEAR_BLOCK(1);
+    x = v0_four_phases(a, b, width, w1, outs, cnt, x);
     while (x + 64u <= width) V0_BILINEAR_BLOCK(4);
     while (x + 16u <= width) V0_BILINEAR_BLOCK(1);
 #endif

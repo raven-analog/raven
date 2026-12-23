@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 """Run the real FM_S8 decoder and VIDEO0 maps at each experimental width."""
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 
@@ -66,9 +67,17 @@ static void scale(unsigned panel)
         unsigned h = height >> plane, end = 1080 >> plane;
         uint8_t *p = plane ? src.uv : src.y;
         for (unsigned i = 0; i < width*h; ++i) p[i] = (uint8_t)(i*11 + i/width);
-        v0_resample_bilinear_cached(panel,p,h,0,h,0,end,plane,a,1920,NULL,NULL,NULL,&map);
-        v0_resample_bilinear_cached(panel,p,h,0,h,0,end,plane,b,1920,NULL,NULL,NULL,NULL);
-        assert(!memcmp(a,b,end*1920));
+        /* Opposite fields repeat different phases. Poison the destination
+         * each time so a missing store cannot pass on stale pixels. */
+        for (int shift = -1; shift <= 1; ++shift) {
+            v0_vshift = shift;
+            memset(a, 0x55, end*1920);
+            memset(b, 0xaa, end*1920);
+            v0_resample_bilinear_cached(panel,p,h,0,h,0,end,plane,a,1920,NULL,NULL,NULL,&map);
+            v0_resample_bilinear_cached(panel,p,h,0,h,0,end,plane,b,1920,NULL,NULL,NULL,NULL);
+            assert(!memcmp(a,b,end*1920));
+        }
+        v0_vshift = 0;
         v0_resample(&f,p,h,0,h,0,end,plane,a,1920,NULL,NULL,NULL);
     }
 }
@@ -101,12 +110,19 @@ int main(int argc, char **argv)
     return 0;
 }
 """)
-    subprocess.run([sys.executable, "-m", "ziglang", "cc", "-O2", "-UNDEBUG",
-                    "-Idevice", "-Is2", "-Ithird_party/opendji/sdr",
-                    "-Itinkerglass/twotoz_analog", str(src), "device/rk_cvbs_demod.c",
-                    "-o", str(exe)], cwd=ROOT, check=True)
+    cc = [sys.executable, "-m", "ziglang", "cc", "-O2", "-UNDEBUG",
+          "-Idevice", "-Is2", "-Ithird_party/opendji/sdr",
+          "-Itinkerglass/twotoz_analog", str(src), "device/rk_cvbs_demod.c"]
+    subprocess.run([*cc, "-o", str(exe)], cwd=ROOT, check=True)
+    runners = [[str(exe)]]
+    if qemu := shutil.which("qemu-aarch64"):
+        arm = tmp_path / "resolution-arm"
+        subprocess.run([*cc, "-target", "aarch64-linux-musl", "-static", "-o", str(arm)],
+                       cwd=ROOT, check=True)
+        runners.append([qemu, str(arm)])
     for pal in (False, True):
         sample = tmp_path / "test.fm8"
         nr.to_fm_s8(nr.composite(pal, 5)).tofile(sample)
         for width in (640, 704, 720, 768, 800):
-            subprocess.run([str(exe), str(width), str(int(pal)), str(sample)], check=True)
+            for runner in runners:
+                subprocess.run([*runner, str(width), str(int(pal)), str(sample)], check=True)
