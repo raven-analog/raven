@@ -340,8 +340,120 @@ static void test_narrow(void)
 #endif
 }
 
+/* Standard: the FIR at every start and length (pairs of vectors, one vector, the scalar rest) */
+static void test_fir(void)
+{
+    static fm_cvbs_demod_t demod;
+    static const int32_t sharp[RK_FX_TAPS] = {19386, 16136, 2021, -1945, -2396, -1991, -266, 1823};
+    int16_t in[16 + 80], out[80];
+    uint32_t seed = 3;
+    fm_cvbs_init(&demod, 15360000u, 1);
+    rk_fx_tables(&demod, 15360000u, 0);
+    for (int t = 0; t < 2; ++t)
+    for (int from = 0; from < 18; ++from)
+    for (int stop = from; stop <= 80; ++stop) {
+        const int32_t *h = t ? sharp : TX.taps;
+        for (int i = 0; i < 96; ++i) {
+            seed = 1664525u * seed + 1013904223u;
+            in[i] = (int16_t)(stop & 1 ? (seed >> 31 ? 12970 : -12970) : (int)((seed >> 8) % 25941u) - 12970);
+        }
+        for (int j = 0; j < 80; ++j) out[j] = 32123;
+        rk_fx_fir(in + 16, out, from, stop, h);
+        for (int j = 0; j < 80; ++j) {
+            int32_t acc = 16384;
+            for (int k = 0; k < RK_FX_TAPS; ++k) acc += h[k] * in[16 + j - k];
+            assert(out[j] == (j < from || j >= stop ? 32123 : (int16_t)(acc >> 15)));
+        }
+    }
+}
+
+/* Standard and High: the means of 4 codes, pairs of vectors and the click fallback */
+static void test_means4(void)
+{
+    static fm_cvbs_demod_t demod;
+    fm_cvbs_init(&demod, 15360000u, 1);
+    rk_fx_tables(&demod, 15360000u, 0);
+    uint8_t raw[4 * 45];
+    int16_t got[45];
+    uint32_t seed = 13;
+    for (int t = 0; t < 900; ++t) {
+        const int dc = t & 1, wild = t % 5 == 0;
+        const uint32_t ng = (uint32_t)(t % 46);
+        const int32_t sgn = t & 2 ? -25939 : 25939;
+        for (unsigned i = 0; i < sizeof raw; ++i) {
+            seed = 1664525u * seed + 1013904223u;
+            raw[i] = (uint8_t)(wild || (seed >> 9) % 200u == 0 ? seed >> 24 : (seed >> 24) % 161u - 80u);
+        }
+        int32_t last = t - 200, ref = last;
+        rk_fs_group_means(raw, got, ng, sgn, dc, &last);
+        for (uint32_t g = 0; g < ng; ++g) {
+            int32_t sum = 2;
+            for (unsigned i = 0; i < 4; ++i) {
+                const uint8_t c = raw[4 * g + i];
+                if (!(dc && TX.clk[c])) ref = rk_decode_q12(c, sgn);
+                sum += ref;
+            }
+            assert(got[g] == (int16_t)(sum >> 2));
+        }
+        assert(last == ref);
+    }
+}
+
+/* The comb and mixer at every rate, width and vector remainder, against the scalar path (no table
+ * of gathers): 2- and 3-register gathers, one colour per pixel and per pair. */
+static void test_comb_modes(void)
+{
+    static fm_cvbs_demod_t demod;
+    static int16_t lb[4096 + 4], o[2][4][RK_FIELD_MAX_WIDTH];
+    static const struct { uint32_t fs; int width; } m[] = {
+        {15360000u, 640}, {15360000u, 800}, {20480000u, 640}, {20480000u, 1024}, {20480000u, 1152},
+        {30720000u, 640}, {30720000u, 1152}, {30720000u, 1280}, {30720000u, 1440}, {30720000u, 1600}};
+    uint32_t seed = 77;
+    int gathers = 0;
+    for (unsigned c = 0; c < sizeof m / sizeof m[0]; ++c)
+    for (int pal = 0; pal <= 1; ++pal) {
+        g_decode_width = m[c].width;
+        fm_cvbs_init(&demod, m[c].fs, 1);
+        rk_fx_tables(&demod, m[c].fs, pal);
+#if RK_NEON
+        assert(TN.ok);
+#endif
+        gathers |= 1 << TN.wide;
+        for (int t = 0; t < 12; ++t) {
+            const int small = t & 1, top = small ? 16382 : 18193;
+            int16_t tail[8] = {40, 77, 38, 99, 42, 1234, 9000, -13000};
+            const int rest[] = {0, 1, 7, 8, 9, 15, 16, 17, 24, 31, 33, 40};
+            const int prefix = t ? m[c].width - rest[t] : m[c].width;
+            for (int i = 0; i < 4100; ++i) {
+                seed = 1664525u * seed + 1013904223u;
+                int v = (int)((seed >> 8) % (2u * (unsigned)top + 1u)) - top;
+                if (i && v > lb[i-1] + 18686) v = lb[i-1] + 18686;
+                if (i && v < lb[i-1] - 18686) v = lb[i-1] - 18686;
+                lb[i] = (int16_t)v;
+            }
+            const int ok = TN.ok;
+            memset(o, 0, sizeof o);
+            for (int k = 0; k < 2; ++k) {
+                if (k) TN.ok = 0;
+                rk_fx_comb_chroma(lb, TX.i0, TX.f0, TX.ip, TX.fp, TX.in, TX.fn, prefix, tail, TX.c, TX.s,
+                                  o[k][0], o[k][1], o[k][2], o[k][3], small);
+            }
+            TN.ok = ok;
+            assert(!memcmp(o[0], o[1], sizeof o[0]));
+        }
+    }
+#if RK_NEON
+    assert(gathers == 7);
+#endif
+    (void)gathers;
+    g_decode_width = CVBS_OUT_W;
+}
+
 int main(void)
 {
+    test_fir();
+    test_means4();
+    test_comb_modes();
     test_narrow();
     test_chroma_half();
     test_lpf();

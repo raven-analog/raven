@@ -836,7 +836,7 @@ int rk_cvbs_field_async(void) { return g_field_end && __atomic_load_n(&g_lq.mode
  * filters in integer arithmetic. They equalled the float path (removed in C4) within rounding;
  * integer only, so NEON and plain-C builds give the same bytes. */
 #define RK_FX_WARM   16u
-#define RK_FX_TAPS   8                     /* the NEON FIR in rk_line_front is unrolled for 8 */
+#define RK_FX_TAPS   8                     /* the NEON FIR in rk_fx_fir is unrolled for 8 */
 #define RK_FX_BURST  256                   /* burst samples tabulated (cb1 at 15.36 MS/s: 119) */
 
 static inline int32_t rk_fx_round(float v) { return (int32_t)(v + (v < 0.0f ? -0.5f : 0.5f)); }
@@ -1050,6 +1050,53 @@ static void rk_fx_gather_tables(void)
  * half (rk_chroma_half): one p, q per pixel pair, the mean of its two products.
  * small: |lb| <= 16382 on this line, so |c| fits 15 bits and (c cos + 2^13) >> 14 is one SQRDMULH. */
 #define RK_FX_SMALL_PEAK 115   /* codes: 115 * 25939 / 256 * 45964 / 32768 (the FIR's L1 norm) < 16382 */
+#if RK_NEON
+/* Vector g's six taps: the samples either side of the pixel's three positions (this, prev, next). */
+struct rk_comb_in { int16x8_t v[6]; };
+struct rk_comb_out { int16x8_t ya, k; };
+static inline __attribute__((always_inline)) struct rk_comb_in rk_comb_gather(const int16_t *lb, int g, const int wide)
+{
+    struct rk_comb_in o;
+    if (wide == 2) {
+        RK_UNROLL_ALL
+        for (int j = 0; j < 3; j++) {
+            const uint8_t *w = (const uint8_t *)(lb + TN.base[g][j]);
+            const uint8x16x3_t t = { { vld1q_u8(w), vld1q_u8(w + 16), vld1q_u8(w + 32) } };
+            o.v[2 * j] = vreinterpretq_s16_u8(vqtbl3q_u8(t, vld1q_u8(TN.idx[g][2 * j])));
+            o.v[2 * j + 1] = vreinterpretq_s16_u8(vqtbl3q_u8(t, vld1q_u8(TN.idx[g][2 * j + 1])));
+        }
+    } else if (wide) {
+        RK_UNROLL_ALL
+        for (int j = 0; j < 3; j++) {
+            const uint8_t *w = (const uint8_t *)(lb + TN.base[g][j]);
+            const uint8x16x2_t t = { { vld1q_u8(w), vld1q_u8(w + 16) } };
+            o.v[2 * j] = vreinterpretq_s16_u8(vqtbl2q_u8(t, vld1q_u8(TN.idx[g][2 * j])));
+            o.v[2 * j + 1] = vreinterpretq_s16_u8(vqtbl2q_u8(t, vld1q_u8(TN.idx[g][2 * j + 1])));
+        }
+    } else {
+        const uint8_t *w = (const uint8_t *)(lb + TN.base[g][0]);
+        const uint8x16x2_t t = { { vld1q_u8(w), vld1q_u8(w + 16) } };
+        RK_UNROLL_ALL
+        for (int j = 0; j < 6; j++) o.v[j] = vreinterpretq_s16_u8(vqtbl2q_u8(t, vld1q_u8(TN.idx[g][j])));
+    }
+    return o;
+}
+static inline __attribute__((always_inline)) struct rk_comb_out rk_comb8(const struct rk_comb_in *i, int16x8_t f0,
+                                                                         int16x8_t fp, int16x8_t fn)
+{
+    const int16x8_t raw = vaddq_s16(i->v[0], vqrdmulhq_s16(vsubq_s16(i->v[1], i->v[0]), f0));
+    const int16x8_t rp = vaddq_s16(i->v[2], vqrdmulhq_s16(vsubq_s16(i->v[3], i->v[2]), fp));
+    const int16x8_t rn = vaddq_s16(i->v[4], vqrdmulhq_s16(vsubq_s16(i->v[5], i->v[4]), fn));
+    /* (2 raw + rp + rn + 2) >> 2 = (raw + ((rp + rn) >> 1) + 1) >> 1 (nested floors) */
+    const int16x8_t ya = vrhaddq_s16(raw, vhaddq_s16(rp, rn));
+    return (struct rk_comb_out){ ya, vsubq_s16(raw, ya) };
+}
+static inline __attribute__((always_inline)) int16x8_t rk_comb_mix(int16x8_t k, int16x8_t c, const int small)
+{
+    if (small) return vqrdmulhq_s16(vaddq_s16(k, k), c);
+    return vqrshrn_high_n_s32(vqrshrn_n_s32(vmull_s16(vget_low_s16(k), vget_low_s16(c)), 14), vmull_high_s16(k, c), 14);
+}
+#endif
 static inline __attribute__((always_inline)) void
 rk_fx_comb_chroma_v(const int16_t *lb, const int16_t *i0, const int16_t *f0, const int16_t *ip,
                               const int16_t *fp, const int16_t *in, const int16_t *fn,
@@ -1061,56 +1108,48 @@ rk_fx_comb_chroma_v(const int16_t *lb, const int16_t *i0, const int16_t *f0, con
     int32_t ph = 0, qh = 0;                 /* half: the even pixel's halved products */
     (void)wide; (void)small;
 #if RK_NEON
-    if (TN.ok) {
-        for (int g = 0; x + 8 <= prefix; g++, x += 8) {
-            int16x8_t v[6];
-            if (wide == 2) {
-                RK_UNROLL_ALL
-                for (int j = 0; j < 3; j++) {
-                    const uint8_t *w = (const uint8_t *)(lb + TN.base[g][j]);
-                    const uint8x16x3_t t = { { vld1q_u8(w), vld1q_u8(w + 16), vld1q_u8(w + 32) } };
-                    v[2 * j] = vreinterpretq_s16_u8(vqtbl3q_u8(t, vld1q_u8(TN.idx[g][2 * j])));
-                    v[2 * j + 1] = vreinterpretq_s16_u8(vqtbl3q_u8(t, vld1q_u8(TN.idx[g][2 * j + 1])));
-                }
-            } else if (wide) {
-                RK_UNROLL_ALL
-                for (int j = 0; j < 3; j++) {
-                    const uint8_t *w = (const uint8_t *)(lb + TN.base[g][j]);
-                    const uint8x16x2_t t = { { vld1q_u8(w), vld1q_u8(w + 16) } };
-                    v[2 * j] = vreinterpretq_s16_u8(vqtbl2q_u8(t, vld1q_u8(TN.idx[g][2 * j])));
-                    v[2 * j + 1] = vreinterpretq_s16_u8(vqtbl2q_u8(t, vld1q_u8(TN.idx[g][2 * j + 1])));
-                }
+    if (TN.ok && cp) {
+        /* Two vectors at once, their loads first and their stores last: the gathers' and the
+         * multiplies' waits then fill with the other vector's work. */
+        for (int g = 0; x + 16 <= prefix; g += 2, x += 16) {
+            const struct rk_comb_in a = rk_comb_gather(lb, g, wide), b = rk_comb_gather(lb, g + 1, wide);
+            const int16x8_t fa = vld1q_s16(f0 + x), fb = vld1q_s16(f0 + x + 8);
+            const int16x8_t pa = vld1q_s16(fp + x), pb = vld1q_s16(fp + x + 8);
+            const int16x8_t na = vld1q_s16(fn + x), nb = vld1q_s16(fn + x + 8);
+            const int16x8_t ca = vld1q_s16(cc + x), cb = vld1q_s16(cc + x + 8);
+            const int16x8_t sa = vld1q_s16(cs + x), sb = vld1q_s16(cs + x + 8);
+            const struct rk_comb_out o = rk_comb8(&a, fa, pa, na), q = rk_comb8(&b, fb, pb, nb);
+            if (half) {
+                /* |c|, |s| <= 2^14: each product is halved, so a pair's sum is its mean and fits */
+                const int16x8_t p = vpaddq_s16(vqrdmulhq_s16(o.k, ca), vqrdmulhq_s16(q.k, cb));
+                const int16x8_t t = vpaddq_s16(vqrdmulhq_s16(o.k, sa), vqrdmulhq_s16(q.k, sb));
+                vst1q_s16(cp + x / 2, p);
+                vst1q_s16(cq + x / 2, t);
             } else {
-                const uint8_t *w = (const uint8_t *)(lb + TN.base[g][0]);
-                const uint8x16x2_t t = { { vld1q_u8(w), vld1q_u8(w + 16) } };
-                RK_UNROLL_ALL
-                for (int j = 0; j < 6; j++) v[j] = vreinterpretq_s16_u8(vqtbl2q_u8(t, vld1q_u8(TN.idx[g][j])));
+                const int16x8_t p0 = rk_comb_mix(o.k, ca, small), p1 = rk_comb_mix(q.k, cb, small);
+                const int16x8_t q0 = rk_comb_mix(o.k, sa, small), q1 = rk_comb_mix(q.k, sb, small);
+                vst1q_s16(cp + x, p0); vst1q_s16(cp + x + 8, p1);
+                vst1q_s16(cq + x, q0); vst1q_s16(cq + x + 8, q1);
             }
-            int16x8_t raw = vaddq_s16(v[0], vqrdmulhq_s16(vsubq_s16(v[1], v[0]), vld1q_s16(f0 + x)));
-            int16x8_t rp = vaddq_s16(v[2], vqrdmulhq_s16(vsubq_s16(v[3], v[2]), vld1q_s16(fp + x)));
-            int16x8_t rn = vaddq_s16(v[4], vqrdmulhq_s16(vsubq_s16(v[5], v[4]), vld1q_s16(fn + x)));
-            /* (2 raw + rp + rn + 2) >> 2 = (raw + ((rp + rn) >> 1) + 1) >> 1 (nested floors) */
-            int16x8_t ya = vrhaddq_s16(raw, vhaddq_s16(rp, rn));
-            int16x8_t k = vsubq_s16(raw, ya);
-            vst1q_s16(ycol + x, ya);
-            if (ccol) vst1q_s16(ccol + x, k);
-            if (cp) {
-                int16x8_t c = vld1q_s16(cc + x), s = vld1q_s16(cs + x);
-                if (half) {
-                    /* |c|, |s| <= 2^14: each product is halved, so a pair's sum is its mean and fits */
-                    const int16x8_t pq = vpaddq_s16(vqrdmulhq_s16(k, c), vqrdmulhq_s16(k, s));
-                    vst1_s16(cp + x / 2, vget_low_s16(pq));
-                    vst1_s16(cq + x / 2, vget_high_s16(pq));
-                } else if (small) {
-                    const int16x8_t k2 = vaddq_s16(k, k);
-                    vst1q_s16(cp + x, vqrdmulhq_s16(k2, c));
-                    vst1q_s16(cq + x, vqrdmulhq_s16(k2, s));
-                } else {
-                    vst1q_s16(cp + x, vcombine_s16(vqrshrn_n_s32(vmull_s16(vget_low_s16(k), vget_low_s16(c)), 14),
-                                                   vqrshrn_n_s32(vmull_high_s16(k, c), 14)));
-                    vst1q_s16(cq + x, vcombine_s16(vqrshrn_n_s32(vmull_s16(vget_low_s16(k), vget_low_s16(s)), 14),
-                                                   vqrshrn_n_s32(vmull_high_s16(k, s), 14)));
-                }
+            vst1q_s16(ycol + x, o.ya); vst1q_s16(ycol + x + 8, q.ya);
+            if (ccol) { vst1q_s16(ccol + x, o.k); vst1q_s16(ccol + x + 8, q.k); }
+        }
+    }
+    if (TN.ok) {
+        for (int g = x / 8; x + 8 <= prefix; g++, x += 8) {
+            const struct rk_comb_in a = rk_comb_gather(lb, g, wide);
+            const struct rk_comb_out o = rk_comb8(&a, vld1q_s16(f0 + x), vld1q_s16(fp + x), vld1q_s16(fn + x));
+            vst1q_s16(ycol + x, o.ya);
+            if (ccol) vst1q_s16(ccol + x, o.k);
+            if (!cp) continue;
+            const int16x8_t c = vld1q_s16(cc + x), t = vld1q_s16(cs + x);
+            if (half) {
+                const int16x8_t pq = vpaddq_s16(vqrdmulhq_s16(o.k, c), vqrdmulhq_s16(o.k, t));
+                vst1_s16(cp + x / 2, vget_low_s16(pq));
+                vst1_s16(cq + x / 2, vget_high_s16(pq));
+            } else {
+                vst1q_s16(cp + x, rk_comb_mix(o.k, c, small));
+                vst1q_s16(cq + x, rk_comb_mix(o.k, t, small));
             }
         }
     }
@@ -1463,6 +1502,7 @@ static inline __attribute__((always_inline)) void rk_fx_yuv_nv12_16v(const int16
     uint8_t *oy = o->y, *ouv = o->uv, *oh = o->hist;
 #define RK_LO(a, ka, b, kb) vmlal_n_s16(vmull_n_s16(vget_low_s16(a), ka), vget_low_s16(b), kb)
 #define RK_HI(a, ka, b, kb) vmlal_high_n_s16(vmull_high_n_s16(a, ka), b, kb)
+    RK_UNROLL2
     for (int x = 0; x < g_decode_width; x += 16) {
         const int16x8_t y0 = vld1q_s16(ycol + x), y1 = vld1q_s16(ycol + x + 8);
         const int16x8_t u0 = vld1q_s16(ucol + (half ? x / 2 : x)), v0 = vld1q_s16(vcol + (half ? x / 2 : x));
@@ -1832,28 +1872,36 @@ static inline int16x8_t rk_chroma_step3(int16x8_t f, int16x8_t x)
     const int16x8_t h = vhsubq_s16(x, f);
     return vrsraq_n_s16(f, vsraq_n_s16(h, h, 1), 1);
 }
+/* 16 columns a round: the filter is one long chain, and turning the next eight fills its waits. */
 #define RK_CHROMA8(STEP) do { \
-    for (int x = 0; x < width; x += 8) { \
-        int16x8_t v[8]; \
-        for (int k = 0; k < 8; k++) v[k] = vld1q_s16(col[k] + x); \
+    for (int x = 0; x < width; x += 16) { \
+        int16x8_t v[8], w[8]; \
+        RK_UNROLL_ALL \
+        for (int k = 0; k < 8; k++) { v[k] = vld1q_s16(col[k] + x); w[k] = vld1q_s16(col[k] + x + 8); } \
         rk_transpose8(v); \
-        for (int k = 0; k < 8; k++) { \
-            f = STEP(f, v[k]); \
-            vst1q_s16(tmp, f); tmp += 8; \
-        } \
+        rk_transpose8(w); \
+        RK_UNROLL_ALL \
+        for (int k = 0; k < 8; k++) v[k] = f = STEP(f, v[k]); \
+        RK_UNROLL_ALL \
+        for (int k = 0; k < 8; k++) w[k] = f = STEP(f, w[k]); \
+        RK_UNROLL_ALL \
+        for (int k = 0; k < 8; k++) { vst1q_s16(tmp + 8 * k, v[k]); vst1q_s16(tmp + 64 + 8 * k, w[k]); } \
+        tmp += 128; \
     } \
-    for (int x = width - 8; x >= 0; x -= 8) { \
-        int16x8_t v[8]; \
-        for (int k = 7; k >= 0; k--) { \
-            tmp -= 8; \
-            f = STEP(f, vld1q_s16(tmp)); \
-            v[k] = f; \
-        } \
+    for (int x = width - 16; x >= 0; x -= 16) { \
+        int16x8_t v[8], w[8]; \
+        tmp -= 128; \
+        RK_UNROLL_ALL \
+        for (int k = 7; k >= 0; k--) w[k] = f = STEP(f, vld1q_s16(tmp + 64 + 8 * k)); \
+        RK_UNROLL_ALL \
+        for (int k = 7; k >= 0; k--) v[k] = f = STEP(f, vld1q_s16(tmp + 8 * k)); \
+        rk_transpose8(w); \
         rk_transpose8(v); \
-        for (int k = 0; k < 8; k++) vst1q_s16(col[k] + x, v[k]); \
+        RK_UNROLL_ALL \
+        for (int k = 0; k < 8; k++) { vst1q_s16(col[k] + x, v[k]); vst1q_s16(col[k] + x + 8, w[k]); } \
     } \
 } while (0)
-_Static_assert(RK_FIELD_MAX_WIDTH % 16 == 0, "rk_pq_chroma8 works on blocks of 8 columns");
+_Static_assert(RK_FIELD_MAX_WIDTH % 16 == 0, "rk_pq_chroma8 works on blocks of 16 columns");
 static void rk_pq_chroma8(int16_t *const col[8], int16_t *tmp, int level)
 {
     const int width = rk_chroma_cols();
@@ -1947,7 +1995,7 @@ static inline __attribute__((always_inline)) void rk_pq_chroma_rows16(const int1
     const int16_t bc = (int16_t)bc2, bs = (int16_t)bs2;
     const uint16x8_t lim = vdupq_n_u16((uint16_t)(limit > 65535 ? 65535 : limit < 0 ? 0 : limit));
     int16_t *pu = g_pq_vc16.u, *pv = g_pq_vc16.v;
-    RK_UNROLL2
+    RK_UNROLL4
     for (int x = 0; x < cols; x += 8) {
         const int16x8_t p = vld1q_s16(cp + x), q = vld1q_s16(cq + x);
         int16x8_t u = vrshrn_high_n_s32(
@@ -2237,6 +2285,7 @@ static inline __attribute__((always_inline)) void rk_pq_luma_detail16_v(int16_t 
                               const int vneg, const int32_t keep, const int half)
 {
     if (half) {
+        RK_UNROLL2
         for (int x = 0; x < g_decode_width; x += 16) {
             const struct rk_pair_colour a = rk_pair_colour8(vrshrq_n_s16(vld1q_s16(ucol + x / 2), 2),
                                                             vrshrq_n_s16(vld1q_s16(vcol + x / 2), 2), bn, sn, vneg);
@@ -2442,7 +2491,31 @@ static void rk_fx_lpf(const int16_t *x, int16_t *out, int n)
         /* the lanes these two still miss (x[-9] and before) reach no output */
         int16x8_t y0 = vaddq_s16(x0, vqrdmulhq_laneq_s16(vextq_s16(z, x0, 7), k, 0));
         int16x8_t w0 = vaddq_s16(y0, vqrdmulhq_laneq_s16(vextq_s16(z, y0, 6), k, 1));
-        RK_UNROLL2
+#define RK_LPF4(D, S, P, B, K) do { /* D = S + pole K x the vector B lanes earlier (P: the one before S) */ \
+            D##0 = vqrdmulhq_laneq_s16(vextq_s16(P, S##0, 8 - (B)), k, K); \
+            D##1 = vqrdmulhq_laneq_s16(vextq_s16(S##0, S##1, 8 - (B)), k, K); \
+            D##2 = vqrdmulhq_laneq_s16(vextq_s16(S##1, S##2, 8 - (B)), k, K); \
+            D##3 = vqrdmulhq_laneq_s16(vextq_s16(S##2, S##3, 8 - (B)), k, K); \
+            D##0 = vaddq_s16(S##0, D##0); D##1 = vaddq_s16(S##1, D##1); \
+            D##2 = vaddq_s16(S##2, D##2); D##3 = vaddq_s16(S##3, D##3); \
+        } while (0)
+        /* stage by stage over four vectors: within a stage nothing waits for anything */
+        for (; j + 32 <= n; j += 32) {
+            const int16x8_t a0 = vld1q_s16(x + j), a1 = vld1q_s16(x + j + 8);
+            const int16x8_t a2 = vld1q_s16(x + j + 16), a3 = vld1q_s16(x + j + 24);
+            int16x8_t b0, b1, b2, b3, c0, c1, c2, c3, d0, d1, d2, d3;
+            RK_LPF4(b, a, x0, 1, 0);
+            RK_LPF4(c, b, y0, 2, 1);
+            RK_LPF4(d, c, w0, 4, 2);
+            d0 = vqrdmulhq_laneq_s16(d0, k, 3); d1 = vqrdmulhq_laneq_s16(d1, k, 3);
+            d2 = vqrdmulhq_laneq_s16(d2, k, 3); d3 = vqrdmulhq_laneq_s16(d3, k, 3);
+            vst1q_s16(out + j, d0); vst1q_s16(out + j + 8, d1);
+            vst1q_s16(out + j + 16, d2); vst1q_s16(out + j + 24, d3);
+            x0 = a3;
+            y0 = b3;
+            w0 = c3;
+        }
+#undef RK_LPF4
         for (; j + 8 <= n; j += 8) {
             const int16x8_t x1 = vld1q_s16(x + j);
             const int16x8_t y1 = vaddq_s16(x1, vqrdmulhq_laneq_s16(vextq_s16(x0, x1, 7), k, 0));
@@ -2457,6 +2530,42 @@ static void rk_fx_lpf(const int16_t *x, int16_t *out, int n)
 #endif
     for (; j < n; j++)
         out[j] = (int16_t)rk_fx_mulq15(rk_fx_lpf2(x + j) + rk_fx_mulq15(rk_fx_lpf2(x + j - 4), TX.pole[2]), TX.pole[3]);
+}
+
+/* out[from..stop-1] = the eight-tap FIR h (Q15) over x; reads from x[from - 8]. */
+static void rk_fx_fir(const int16_t *x, int16_t *out, int from, int stop, const int32_t *h)
+{
+    int j = from;
+#if RK_NEON
+    /* the taps stay in one register (by-element MACs), the loop over them is unrolled */
+    const int16x8_t ht = vcombine_s16(vmovn_s32(vld1q_s32(h)), vmovn_s32(vld1q_s32(h + 4)));
+    int16x8_t before = vld1q_s16(x + j - 8);     /* x is RK_FX_WARM samples into its buffer */
+#define RK_FIR_TAP(T) do { \
+        v0 = vextq_s16(before, x0, 8 - (T)); v1 = vextq_s16(x0, x1, 8 - (T)); \
+        a0 = vmlal_laneq_s16(a0, vget_low_s16(v0), ht, (T)); a1 = vmlal_high_laneq_s16(a1, v0, ht, (T)); \
+        a2 = vmlal_laneq_s16(a2, vget_low_s16(v1), ht, (T)); a3 = vmlal_high_laneq_s16(a3, v1, ht, (T)); \
+    } while (0)
+    /* two vectors at once: each sum is a chain of eight MACs, the other three fill its waits */
+    for (; j + 8 <= stop; j += 16) {
+        const int two = j + 16 <= stop;
+        const int16x8_t x0 = vld1q_s16(x + j), x1 = two ? vld1q_s16(x + j + 8) : x0;
+        int16x8_t v0, v1;
+        int32x4_t a0 = vmull_laneq_s16(vget_low_s16(x0), ht, 0), a1 = vmull_high_laneq_s16(x0, ht, 0);
+        int32x4_t a2 = vmull_laneq_s16(vget_low_s16(x1), ht, 0), a3 = vmull_high_laneq_s16(x1, ht, 0);
+        RK_FIR_TAP(1); RK_FIR_TAP(2); RK_FIR_TAP(3); RK_FIR_TAP(4);
+        RK_FIR_TAP(5); RK_FIR_TAP(6); RK_FIR_TAP(7);
+        vst1q_s16(out + j, vrshrn_high_n_s32(vrshrn_n_s32(a0, 15), a1, 15));
+        if (!two) { j += 8; break; }
+        vst1q_s16(out + j + 8, vrshrn_high_n_s32(vrshrn_n_s32(a2, 15), a3, 15));
+        before = x1;
+    }
+#undef RK_FIR_TAP
+#endif
+    for (; j < stop; j++) {
+        int32_t acc = 16384;
+        for (int t = 0; t < RK_FX_TAPS; t++) acc += h[t] * x[j - t];
+        out[j] = (int16_t)(acc >> 15);
+    }
 }
 
 static void rk_line_front(const struct rk_line_rec *r, struct rk_front *f, struct rk_front_scratch *s, int level)
@@ -2575,31 +2684,8 @@ static void rk_line_front(const struct rk_line_rec *r, struct rk_front *f, struc
             int active = j >= 128;
             int stop = !active && hi-lo > 128 ? 128 : hi-lo;
             const int32_t *h = active ? detail : TX.taps;
-#if RK_NEON
-            /* the taps stay in one register (by-element MACs), the loop over them is unrolled */
-            const int16x8_t ht = vcombine_s16(vmovn_s32(vld1q_s32(h)), vmovn_s32(vld1q_s32(h + 4)));
-            int16x8_t before = vld1q_s16(xs + j - 8);     /* xs is RK_FX_WARM samples into its buffer */
-            for (; j + 8 <= stop; j += 8) {
-                const int16x8_t now = vld1q_s16(xs + j);
-                int16x8_t v = now;
-                int32x4_t al = vmull_laneq_s16(vget_low_s16(v), ht, 0), ah = vmull_high_laneq_s16(v, ht, 0);
-#define RK_FIR_TAP(T) do { \
-                v = vextq_s16(before, now, 8 - (T)); \
-                al = vmlal_laneq_s16(al, vget_low_s16(v), ht, (T)); \
-                ah = vmlal_high_laneq_s16(ah, v, ht, (T)); \
-            } while (0)
-                RK_FIR_TAP(1); RK_FIR_TAP(2); RK_FIR_TAP(3); RK_FIR_TAP(4);
-                RK_FIR_TAP(5); RK_FIR_TAP(6); RK_FIR_TAP(7);
-#undef RK_FIR_TAP
-                before = now;
-                vst1q_s16(lb + lo + j, vcombine_s16(vrshrn_n_s32(al, 15), vrshrn_n_s32(ah, 15)));
-            }
-#endif
-            for (; j < stop; j++) {
-                int32_t acc = 16384;
-                for (int t = 0; t < RK_FX_TAPS; t++) acc += h[t] * xs[j - t];
-                lb[lo + j] = (int16_t)(acc >> 15);
-            }
+            rk_fx_fir(xs, lb + lo, j, stop, h);
+            j = stop;
         }
     }
     for (int j = hi; j < n + 2; j++) lb[j] = lb[hi - 1 > lo ? hi - 1 : lo];
@@ -3682,26 +3768,33 @@ static inline void rk_fs_group_means(const uint8_t *src, int16_t *means, uint32_
     int32_t last = *lastp;
     uint32_t g = 0;
 #if RK_NEON
-    const uint8x16_t thr = vdupq_n_u8((uint8_t)(check_clk ? TX.first_click : 255));
-    for (; g + 4u <= ng; g += 4u, src += 16) {
-        int8x16_t b = vld1q_s8((const int8_t *)src);
-        if (check_clk && vmaxvq_u8(vcgeq_u8(vreinterpretq_u8_s8(vabsq_s8(b)), thr)) != 0) {
-            for (uint32_t k = 0; k < 4u; k++) {
-                const uint8_t *s = src + k * 4u;
-                int32_t q0 = rk_fx_q12_one(s[0], sgn, 1, &last);
-                int32_t q1 = rk_fx_q12_one(s[1], sgn, 1, &last);
-                int32_t q2 = rk_fx_q12_one(s[2], sgn, 1, &last);
-                int32_t q3 = rk_fx_q12_one(s[3], sgn, 1, &last);
-                means[g + k] = (int16_t)((q0 + q1 + q2 + q3 + 2) >> 2);
+    /* eight groups at once, one by one where a sample clicks */
+    for (; g + 8u <= ng; g += 8u, src += 32) {
+        const int8x16_t a = vld1q_s8((const int8_t *)src), b = vld1q_s8((const int8_t *)src + 16);
+        const uint8x16_t top = vmaxq_u8(vreinterpretq_u8_s8(vabsq_s8(a)), vreinterpretq_u8_s8(vabsq_s8(b)));
+        if (check_clk && (int)vmaxvq_u8(top) >= TX.first_click) {
+            for (uint32_t k = 0; k < 8u; k++) {
+                int32_t sum = 2;
+                for (uint32_t i = 0; i < 4u; i++) sum += rk_fx_q12_one(src[4u * k + i], sgn, 1, &last);
+                means[g + k] = (int16_t)(sum >> 2);
             }
             continue;
         }
-        int16x8_t q0 = rk_decode_q12x8(vget_low_s8(b), (int16_t)sgn);
-        int16x8_t q1 = rk_decode_q12x8(vget_high_s8(b), (int16_t)sgn);
-        int32x4_t p0 = vpaddlq_s16(q0);
-        int32x4_t p1 = vpaddlq_s16(q1);
-        vst1_s16(means + g, vrshrn_n_s32(vpaddq_s32(p0, p1), 2));
-        last = vgetq_lane_s16(q1, 7);
+        const int16x8_t a0 = rk_decode_q12x8(vget_low_s8(a), (int16_t)sgn), a1 = rk_decode_q12x8(vget_high_s8(a), (int16_t)sgn);
+        const int16x8_t b0 = rk_decode_q12x8(vget_low_s8(b), (int16_t)sgn), b1 = rk_decode_q12x8(vget_high_s8(b), (int16_t)sgn);
+        const int32x4_t p = vpaddq_s32(vpaddlq_s16(a0), vpaddlq_s16(a1)), q = vpaddq_s32(vpaddlq_s16(b0), vpaddlq_s16(b1));
+        vst1q_s16(means + g, vrshrn_high_n_s32(vrshrn_n_s32(p, 2), q, 2));
+        last = vgetq_lane_s16(b1, 7);
+    }
+    if (g + 4u <= ng) {
+        const int8x16_t b = vld1q_s8((const int8_t *)src);
+        if (!check_clk || (int)vmaxvq_u8(vreinterpretq_u8_s8(vabsq_s8(b))) < TX.first_click) {
+            const int16x8_t q0 = rk_decode_q12x8(vget_low_s8(b), (int16_t)sgn), q1 = rk_decode_q12x8(vget_high_s8(b), (int16_t)sgn);
+            vst1_s16(means + g, vrshrn_n_s32(vpaddq_s32(vpaddlq_s16(q0), vpaddlq_s16(q1)), 2));
+            last = vgetq_lane_s16(q1, 7);
+            g += 4u;
+            src += 16;
+        }
     }
 #endif
     for (; g < ng; g++, src += 4) {

@@ -608,7 +608,7 @@ static inline __attribute__((always_inline)) void v0_bilinear_horizontal_w(const
 {
     const uint8x16_t four = vdupq_n_u8(4u);
 #ifdef __clang__
-#pragma clang loop unroll_count(2)
+#pragma clang loop unroll_count(4)
 #endif
     for (unsigned x = 0; x < width; x += 16u, ++t) {
         const uint8x16x2_t s = v0_load(in + t->offset, window);
