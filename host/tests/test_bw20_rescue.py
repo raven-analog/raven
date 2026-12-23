@@ -11,7 +11,7 @@ MOD_DIR = ROOT / "tinkerglass" / "twotoz_analog"
 QUAD_DIR = S2_DIR / "demods" / "fm_quad"
 
 
-def test_bw20_rescue_controller_hysteresis_and_dwell(tmp_path):
+def test_bw20_needs_the_choice_and_the_capability(tmp_path):
     src = tmp_path / "test_bw.c"
     exe = tmp_path / ("test_bw.exe" if sys.platform == "win32" else "test_bw")
     src.write_text(
@@ -23,72 +23,31 @@ def test_bw20_rescue_controller_hysteresis_and_dwell(tmp_path):
 
 int main(void) {
     assert(RK_FM_CAP_BW20 == 2048u);
-
-    /* 1. Default starts at 10 MHz Rescue even when 20 MHz is supported. */
-    struct rk_bw_ctrl c;
-    rk_bw_ctrl_init(&c, RK_BW_MODE_10M, 1, 1000u);
-    assert(rk_bw_ctrl_target(&c) == RK_BW_CODE_10M);
-    assert(rk_bw_ctrl_tick(&c, 2000u, 1, -50, 0u, 0u, 0u) == RK_BW_CODE_10M);
-
-    /* 2. Unqualified profile (bw20_cap == 0) NEVER enables 20 MHz. */
-    assert(rk_bw_ctrl_set_mode(&c, RK_BW_MODE_20M, 0, 3000u) == RK_BW_CODE_10M);
-    assert(rk_bw_ctrl_tick(&c, 4000u, 1, -45, 0u, 0u, 0u) == RK_BW_CODE_10M);
-    assert(rk_bw_ctrl_set_mode(&c, RK_BW_MODE_AUTO, 0, 5000u) == RK_BW_CODE_10M);
-
-    /* 3. Auto mode: dwell & hysteresis prevent oscillation on brief fades or marginal RF. */
-    assert(rk_bw_ctrl_set_mode(&c, RK_BW_MODE_AUTO, 1, 10000u) == RK_BW_CODE_20M);
-    /* 1 s unlocked fade (<2000 ms dwell/poor threshold): stays on 20 MHz */
-    assert(rk_bw_ctrl_tick(&c, 11000u, 0, -98, 0u, 0u, 0u) == RK_BW_CODE_20M);
-    /* Signal recovers at 11.5s -> bad_since resets cleanly */
-    assert(rk_bw_ctrl_tick(&c, 11500u, 1, -72, 0u, 0u, 0u) == RK_BW_CODE_20M);
-    assert(c.trips == 0u);
-
-    /* Sustained weak/unlocked signal starting at 12s -> falls back to 10 MHz at 14s */
-    assert(rk_bw_ctrl_tick(&c, 12000u, 1, -93, 0u, 0u, 0u) == RK_BW_CODE_20M);
-    assert(rk_bw_ctrl_tick(&c, 13000u, 1, -95, 0u, 0u, 0u) == RK_BW_CODE_20M);
-    assert(rk_bw_ctrl_tick(&c, 14000u, 1, -95, 0u, 0u, 0u) == RK_BW_CODE_10M);
-    assert(c.trips == 1u);
-
-    /* In Rescue at 14s: marginal -85 dBm (< RK_BW_RECOVER_DBM=-80) stays safely in 10 MHz! */
-    assert(rk_bw_ctrl_tick(&c, 22000u, 1, -85, 0u, 0u, 0u) == RK_BW_CODE_10M);
-    /* Even with strong -70 dBm, requires both 8s dwell AND 5s continuous clean link */
-    assert(rk_bw_ctrl_tick(&c, 23000u, 1, -70, 0u, 0u, 0u) == RK_BW_CODE_10M);
-    assert(rk_bw_ctrl_tick(&c, 27000u, 1, -70, 0u, 0u, 0u) == RK_BW_CODE_10M);
-    assert(rk_bw_ctrl_tick(&c, 28000u, 1, -70, 0u, 0u, 0u) == RK_BW_CODE_20M);
-
-    /* 4. Throughput / overrun errors force fallback after 3 consecutive ticks,
-     *    and latch in 10 MHz Rescue after RK_BW_OVERRUN_TRIPS_LATCH trips. */
-    uint64_t t = 30000u;
-    for (unsigned trip = 0u; trip < RK_BW_OVERRUN_TRIPS_LATCH; trip++) {
-        if (c.cur_bw != RK_BW_CODE_20M) {
-            /* simulate conservative recovery (while unlatched) */
-            t += RK_BW_MIN_DWELL_10M_MS + 1000u;
-            rk_bw_ctrl_tick(&c, t, 1, -65, 0u, 0u, 0u);
-            t += RK_BW_RECOVER_GOOD_MS;
-            assert(rk_bw_ctrl_tick(&c, t, 1, -65, 0u, 0u, 0u) == RK_BW_CODE_20M);
-        }
-        assert(rk_bw_ctrl_tick(&c, t + 1000u, 1, -65, 1u, 0u, 0u) == RK_BW_CODE_20M);
-        assert(rk_bw_ctrl_tick(&c, t + 2000u, 1, -65, 0u, 1u, 0u) == RK_BW_CODE_20M);
-        assert(rk_bw_ctrl_tick(&c, t + 3000u, 1, -65, 1u, 0u, 0u) == RK_BW_CODE_10M);
-        t += 3000u;
+    unsigned cap = RK_FM_CAP_SAMPLING;
+    assert(!rk_fm_select_rate(2, 0, 1, 0) && !rk_fm_select_rate(2, cap, 0, 0));
+    assert(!rk_fm_select_rate(1, cap, 1, 1) && !rk_fm_select_rate(3, cap, 1, 0));
+    const unsigned hz[] = {15360000, 20480000, 30720000};
+    for (unsigned i = 0; i < 3; ++i) {
+        unsigned mode = rk_fm_select_rate(i, cap, 1, 0);
+        unsigned stride = rk_fm_stride(4, mode, 1);
+        assert(rk_fm_rate(mode) == hz[i] && stride * hz[i] == 245760000u);
+        assert(737280u % (stride * 8u) == 0u);
+        if (i) assert(!rk_fm_stride(2, mode, 1) && !rk_fm_stride(4, mode, 0));
     }
-    assert(c.latched_rescue == 1);
-    uint64_t switched = c.switched_ms;
-    uint32_t trips = c.trips;
-    assert(rk_bw_ctrl_refresh_cap(&c, 1, t + 50u) == RK_BW_CODE_10M);
-    assert(c.latched_rescue && c.switched_ms == switched && c.trips == trips);
-    assert(rk_bw_ctrl_refresh_cap(&c, 0, t + 100u) == RK_BW_CODE_10M);
-    assert(rk_bw_ctrl_refresh_cap(&c, 1, t + 150u) == RK_BW_CODE_10M);
-    assert(c.latched_rescue && c.switched_ms == switched && c.trips == trips);
-    /* Remains latched in 10 MHz Rescue despite strong RF until user changes mode. */
-    t += RK_BW_MIN_DWELL_10M_MS + 1000u;
-    assert(rk_bw_ctrl_tick(&c, t, 1, -55, 0u, 0u, 0u) == RK_BW_CODE_10M);
-    t += RK_BW_RECOVER_GOOD_MS + 1000u;
-    assert(rk_bw_ctrl_tick(&c, t, 1, -55, 0u, 0u, 0u) == RK_BW_CODE_10M);
-    /* A deliberate mode change, unlike a retune, clears the latch. */
-    assert(rk_bw_ctrl_set_mode(&c, RK_BW_MODE_10M, 1, t + 100u) == RK_BW_CODE_10M);
-    assert(!c.latched_rescue);
-    assert(rk_bw_ctrl_set_mode(&c, RK_BW_MODE_AUTO, 1, t + 200u) == RK_BW_CODE_20M);
+    assert(!rk_fm_stride(4, RK_FM_RATE_MASK, 1));
+    struct rk_sampling_guard g = {0};
+    assert(!rk_sampling_overloaded(&g, 100, 100, 0));
+    assert(!rk_sampling_overloaded(&g, 200, 100, 0));
+    assert(!rk_sampling_overloaded(&g, 300, 200, 0));
+    assert(!rk_sampling_overloaded(&g, 400, 200, 1));
+    assert(!rk_sampling_overloaded(&g, 401, 200, 2));
+    assert(rk_sampling_overloaded(&g, 500, 200, 2));
+
+    /* 20 MHz only when the user chose it and the profile qualifies. */
+    assert(rk_bw_code(RK_BW_MODE_10M, 0) == RK_BW_CODE_10M);
+    assert(rk_bw_code(RK_BW_MODE_10M, 1) == RK_BW_CODE_10M);
+    assert(rk_bw_code(RK_BW_MODE_20M, 0) == RK_BW_CODE_10M);
+    assert(rk_bw_code(RK_BW_MODE_20M, 1) == RK_BW_CODE_20M);
     return 0;
 }
 """,
@@ -119,6 +78,7 @@ static uint8_t g_out[8192];
 
 #define RK_CP_MAILBOX 0u
 #define RK_CP_OUTPUT 0u
+#define RK_CP_MPU_DUMP 0x100u
 #define RK_CP_OUT ((uintptr_t)g_out)
 #include "quad.h"
 #include "rk_cp_pipe.h"
@@ -189,7 +149,7 @@ int main(void) {
     assert(quad8_layout_matches((const uint32_t *)g_ring, 4u) == 1);
 
     /* 3. Verify quad8_iq_ring supports 20 MHz stride=4 (quad8_iq_avg path) and rk_cp_serve
-     *    validates stride bounds cleanly (rejecting invalid stride=3, accepting 2/4 bounds). */
+     *    validates stride bounds cleanly (rejecting invalid stride=5, accepting 2/3/4 bounds). */
     struct quad_state st = {0};
     unsigned pos = 0u;
     uint32_t *out32 = (uint32_t *)g_out;
@@ -206,7 +166,7 @@ int main(void) {
         .ring_n = 1024u,
         .position = 0u,
         .count = 256u,
-        .stride = 3u,
+        .stride = 5u,
         .out_slot = 0u,
     };
     rk_cp_serve(&bad_job, &st, 0x732f0000u, 0x733a4000u);
@@ -242,7 +202,7 @@ def test_bw20_and_rescue_integration_invariants():
     ui_c = (MOD_DIR / "ui" / "raven_ui.c").read_text(encoding="utf-8")
 
     # 1. Qualified-only 20 MHz enablement + G3 4-chain swap + safe 1-tick stride probe
-    assert "if (g_cfg.layout == LAYOUT_G3) info[2] |= RK_FM_CAP_BW20 << 8;" in hook
+    assert "if (g_cfg.layout == LAYOUT_G3) info[2] |= (RK_FM_CAP_BW20 | RK_FM_CAP_4K_BLOCK) << 8;" in hook
     assert "bw != 4u && !(bw == 5u && g_cfg.layout == LAYOUT_G3)" in hook
     assert "code_swap(G3_L1C_RX_COUNT, G3_RX_COUNT_STOCK, G3_RX_COUNT_ALL)" in hook
     assert "REG32(g_cfg.slot[2]) == 5u) ? 1u : 2u" in hook
@@ -253,11 +213,21 @@ def test_bw20_and_rescue_integration_invariants():
     apply_body = daemon[apply_pos:apply_end]
     assert apply_body.index("pause_video()") < apply_body.index("CMD_SET_BW") < apply_body.index("reset_video()")
     assert 'starts_with(line, "set-bw ")' in daemon
-    assert "bw_cap_20=" in daemon and "bw_trips=" in daemon
+    assert "bw_cap_20=" in daemon
 
     # 3. The local receiver only accepts manual bandwidth selection.
-    assert "RK_BW_MODE_AUTO" not in daemon and "rk_bw_ctrl_tick(" not in daemon
+    assert "RK_BW_MODE_AUTO" not in daemon
     assert "Auto Rescue" not in ui_c
+    # The USB block size: 16 KiB unless the G3's experimental page says 4 or 8, always 8 KiB on the N3.
+    assert "static int g_usb_kib = 16;" in daemon and 'starts_with(line, "set-usb-blocks ")' in daemon
+    assert "!g_bw20_cap ? 2 : g_usb_kib == 4 ? 3 : g_usb_kib == 8 ? 2 : 1" in daemon
+    assert "set-usb-blocks %d" in view and "set-usb-blocks %d" in menu
+    assert "RK_FM_4K_BLOCK_FLAG" in hook and "requested == 4u" in daemon
+    assert "RAVEN_EXP_MARGIN" in menu and '"Scanout margin"' in ui_c
+    # The high-res saver: saved by the menu, turned into the session's width and a daemon argument.
+    assert "RAVEN_EXP_HIRES" in menu and '"High-res saver"' in ui_c
+    assert '"--chroma-quarter"' in view and '"--chroma-quarter"' in daemon and "rk_hires_width(" in view
+    assert "session.margin_us" in view and "rk_margin_next" in menu
     assert "c->rf_bw = 1;" in conf
     assert "rf_bw=%s" in conf
     assert "set-bw %s" in view

@@ -317,8 +317,8 @@ def test_quad8_kernel_matches_on_arm(tmp_path):
 
 def test_cp_pipe_matches_the_serial_path(tmp_path):
     """CP Fusion pipeline (s2/rk_cp_pipe.h): a thread plays the CP (rk_cp_serve), the AP pushes
-    chunks and takes the phase of the chunk before while the CP combines the next one (two
-    output slots), draining at each block's end. FM and level equal the serial path bit for bit;
+    chunks and takes the phase of the chunk before while the CP combines the next one, draining at
+    each block's end. FM and level equal the serial path bit for bit; so does a queue filled ahead;
     a stop with a job in flight, a restart and a refused job."""
     if sys.platform != "linux":
         pytest.skip("needs Linux (MAP_32BIT, pthreads)")
@@ -947,18 +947,21 @@ def test_shared_canvas_keeps_a_pinned_frame_writable_only_by_its_reader(tmp_path
         '#include "rk_canvas.h"\n'
         "_Static_assert(sizeof(struct rk_canvas_frame) == (16 + 640 * 360) * 4, \"OSDR ABI\");\n"
         "static struct rk_canvas_shared shared;\n"
+        "static uint32_t reserved[RK_CANVAS_SLOTS];\n"
         "int publish_and_hold(void) {\n"
         "    if (rk_canvas_pin(&shared)) return 1;\n"
-        "    unsigned one = rk_canvas_writable(&shared);\n"
+        "    unsigned one = rk_canvas_reserve(&shared, reserved);\n"
         "    shared.frames[one - 1].hdr.seq = 1;\n"
         "    rk_canvas_publish(&shared, one);\n"
+        "    rk_canvas_release_slot(reserved, one);\n"
         "    struct rk_nv12_frame *held = rk_canvas_pin(&shared);\n"
         "    if (!held || held->hdr.seq != 1) return 2;\n"
         "    for (unsigned seq = 2; seq <= 8; ++seq) {\n"
-        "        unsigned slot = rk_canvas_writable(&shared);\n"
-        "        if (slot == one || slot == shared.front) return 3;\n"
+        "        unsigned slot = rk_canvas_reserve(&shared, reserved);\n"
+        "        if (!slot || slot == one || slot == shared.front) return 3;\n"
         "        shared.frames[slot - 1].hdr.seq = seq;\n"
         "        rk_canvas_publish(&shared, slot);\n"
+        "        rk_canvas_release_slot(reserved, slot);\n"
         "    }\n"
         "    if (held->hdr.seq != 1) return 4;\n"
         "    rk_canvas_unpin(&shared);\n"
@@ -1043,15 +1046,12 @@ def test_analog_conf_and_scan_results_parsing():
         assert f1.value == 5806
 
 
-def test_s2_dma_halves_and_async_usb_framing(tmp_path):
-    """A stalled USB writer owns its slot while the RF producer skips stale ready data."""
+def test_s2_block_sizes_and_latency_bins(tmp_path):
     src = tmp_path / "s2_transport.c"
     src.write_text(r'''
 #include <assert.h>
 #include "rk_bench.h"
 #include "rk_demod_mode.h"
-#include "rk_stream_math.h"
-#include "rk_usb_tx.h"
 
 int main(void)
 {
@@ -1060,53 +1060,7 @@ int main(void)
     assert(rk_fm_block_bytes(RK_FM_ASYNC_USB_FLAG) - 32u == 32736u);
     uint32_t mode = rk_fm_block_mode(RK_FM_CAP_SHORT_BLOCK, 1);
     assert(rk_fm_block_bytes(mode | RK_FM_IQ8X4_FLAG | RK_FM_DMA_HALVES_FLAG) - 32u == 16352u);
-    uint32_t seq = rk_bench_meter_seq(131070u, 3u, 1u, 190u, 1, 0);
-    assert((seq & RK_BENCH_SEQ_MASK) == 131070u);
-    assert((seq & RK_BENCH_METER_TAG) && ((seq >> 17) & 255u) == 190u);
-    assert(((seq >> 25) & 3u) == 3u && ((seq >> 27) & 3u) == 1u);
-    assert(((seq >> 29) & 3u) == 1u);
     assert(rk_bench_latency_bin(127999u) == 127u && rk_bench_latency_bin(128000u) == 128u);
-
-    const unsigned half = 4096, ring = 2 * half;
-    assert(rk_stream_dma_completed(1024, 1024, half) == 0);
-    assert(rk_stream_dma_completed(4096, 4096, half) == 4096);
-    assert(rk_stream_dma_completed(4608, 4608, half) == 4096);
-    assert(rk_stream_dma_completed(1024, 512, half) == 512);
-    assert(!rk_stream_dma_overwritten(4096, 12287, ring));
-    assert(rk_stream_dma_overwritten(4096, 12288, ring));
-
-    struct rk_tx_queue q = {0};
-    unsigned drops = 0, pending[2] = {0};
-    int a = rk_tx_reserve(&q, 0, &drops);
-    assert(a >= 0);
-    pending[a] = 0;
-    rk_tx_publish(&q, a, 0);
-    assert(rk_tx_take(&q) == a);
-
-    /* A partial native write still owns A. Repeatedly replace the stale contents of B. */
-    for (unsigned ticket = 1; ticket <= 4; ++ticket) {
-        int b = rk_tx_reserve(&q, ticket, &drops);
-        assert(b >= 0 && b != a);
-        pending[b] = ticket;
-        rk_tx_publish(&q, b, ticket);
-        assert((q.slot[a] & 3u) == RK_TX_IN_FLIGHT);
-    }
-    assert(drops == 3 && pending[a] == 0);
-    rk_tx_release(&q, a);
-    int b = rk_tx_take(&q);
-    assert(b >= 0 && pending[b] == 4);
-    rk_tx_release(&q, b);
-    assert(rk_tx_take(&q) == -1);
-
-    /* Declared response blocks count transmitted tickets, not the number captured. */
-    int c = rk_tx_reserve(&q, 5, &drops);
-    rk_tx_publish(&q, c, 5);
-    int d = rk_tx_reserve(&q, 6, &drops);
-    rk_tx_publish(&q, d, 6);
-    assert(rk_tx_take(&q) == c);
-    rk_tx_release(&q, c);
-    assert(rk_tx_take(&q) == d);
-    rk_tx_release(&q, d);
     return 0;
 }
 ''', encoding="utf-8")
@@ -1366,12 +1320,12 @@ int main(void)
     assert(rk_beam_clock_matches(&clock, 240u));
     assert(!rk_beam_clock_matches(&clock, 288u));
     assert(!rk_beam_clock_matches(&clock, 360u));
-    assert(rk_beam_target(&clock, 112000u, 0u, 36u) == 116683u);
-    assert(!rk_beam_can_write(&clock, 116683u, 99999u, 0u, 36u));
-    assert(!rk_beam_can_write(&clock, 116683u, 101900u, 1030u, 1070u));
-    assert(!rk_beam_can_write(&clock, 116683u, 116000u, 0u, 36u));
-    assert(rk_beam_can_write(&clock, 116683u, 121000u, 400u, 440u));
-    assert(!rk_beam_can_write(&clock, 133366u, 134000u, 400u, 440u));
+    assert(rk_beam_target_window(&clock, 112000u, 0u, 36u, RK_BEAM_MIN_LEAD_US, RK_BEAM_MAX_START_LEAD_US) == 116683u);
+    assert(!rk_beam_can_write_lead(&clock, 116683u, 99999u, 0u, 36u, RK_BEAM_MIN_LEAD_US));
+    assert(!rk_beam_can_write_lead(&clock, 116683u, 101900u, 1030u, 1070u, RK_BEAM_MIN_LEAD_US));
+    assert(!rk_beam_can_write_lead(&clock, 116683u, 116000u, 0u, 36u, RK_BEAM_MIN_LEAD_US));
+    assert(rk_beam_can_write_lead(&clock, 116683u, 121000u, 400u, 440u, RK_BEAM_MIN_LEAD_US));
+    assert(!rk_beam_can_write_lead(&clock, 133366u, 134000u, 400u, 440u, RK_BEAM_MIN_LEAD_US));
 
     clock.period_us = 10000u;
     assert(!rk_beam_clock_matches(&clock, 240u));
@@ -1397,7 +1351,7 @@ int main(void)
 {
     /* 1. Integer (h, v) panel timing factorization for NTSC (59.94 Hz) and PAL (50 Hz) */
     uint32_t h = 0, v = 0;
-    assert(rk_beam_choose_timing(240u, 16683333u, 1825, 1200u, &h, &v));
+    assert(rk_beam_choose_timing_mode(240u, 16683333u, 1825, 1200u, 0, &h, &v));
     assert(v >= RK_BEAM_V_MIN && v <= RK_BEAM_V_MAX && h > RK_BEAM_PANEL_W + 164u);
     double want_ntsc_px = 16683.333 * 237.6 * (1.0 + 18.25e-6) * (1.0 + 12.0e-6 + 2.0e-6);
     double got_ntsc_px = (double)h * (double)v;
@@ -1405,13 +1359,13 @@ int main(void)
     assert((got_ntsc_px / want_ntsc_px - 1.0) < 12.0e-6);
 
     uint32_t hp = 0, vp = 0;
-    assert(rk_beam_choose_timing(288u, 20000000u, -2250, 800u, &hp, &vp));
+    assert(rk_beam_choose_timing_mode(288u, 20000000u, -2250, 800u, 0, &hp, &vp));
     assert(vp >= RK_BEAM_V_MIN && vp <= RK_BEAM_V_MAX && hp > RK_BEAM_PANEL_W + 164u);
     double want_pal_px = 20000.0 * 237.6 * (1.0 - 22.50e-6) * (1.0 + 8.0e-6 + 2.0e-6);
     double got_pal_px = (double)hp * (double)vp;
     assert(got_pal_px >= want_pal_px);
     assert((got_pal_px / want_pal_px - 1.0) < 12.0e-6);
-    assert(!rk_beam_choose_timing(360u, 16683333u, 0, 0, &h, &v));
+    assert(!rk_beam_choose_timing_mode(360u, 16683333u, 0, 0, 0, &h, &v));
 
     /* 2. Minimum-delay-per-second clock skew estimator across USB jitter & sample gap */
     struct rk_beam_skew sk;

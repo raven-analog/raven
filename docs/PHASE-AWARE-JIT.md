@@ -69,8 +69,14 @@ initial estimate, never a reason to repeat the write.
 Every four fields after the first twelve, use the third-lowest per-field
 lead from an overlapping twelve-field window. Subtract the estimated phase
 travel while returning from the applied trim to the filtered camera rate.
-Use a ±75 µs deadband on the predicted residual. The 1,600 µs target is
-the floor. Late feedback adds margin and 45 clean updates remove 100 µs.
+Use a ±75 µs deadband on the predicted residual. On G3, **Receiver > Experimental >
+Scanout margin** sets the PhaseLock target floor from 0.4 to 1.2 ms in 0.2 ms
+steps (default 1.2 ms, `scanout_us` in `analog.conf`). Changes apply live.
+At 0.4 and 0.6 ms the pre-write guard is 350 and 450 µs respectively.
+Other settings keep 600 µs. The post-flush threshold stays at 250 µs.
+Smaller margins can leave some rows a refresh behind. Three late fields in twelve add margin
+and 45 clean updates remove 100 µs. One or two late fields are hiccups and
+only cost their own rows.
 The previous hard-resync policy is excluded from PhaseLock decisions.
 
 Host simulation covers both field rates, initial phase errors from −5 to
@@ -92,8 +98,29 @@ reach ±200 µs around the target. Prefer a different direction only when
 both estimates improve by over a second. Only the existing slew-limited
 PLL request changes. No extra timing writes are scheduled.
 
-A missed active write deadline releases the front, skips the broken field
-and retains the PLL fit and phase history. Require two complete staged
-fields within the acquisition lead window before requesting a fresh front.
-Actual RF or clock loss still invalidates phase confidence. Front ownership
-and stripe deadlines must still pass before active writing resumes.
+Racing starts at any lead between the previous scan of a row and the next, up
+to `rk_safe_max_lead`: a large lead still beats a whole field by up to a
+refresh, and the pull shortens it while racing. When the camera's clock offset
+leaves under 40 ppm of pull, a new race starts under about half a period. A
+race that already runs keeps the larger limit.
+
+A missed active write deadline skips the rows of that stripe: they keep the
+last field for one refresh. The front, the PLL fit, the phase history and the
+later stripes of the field stay. A fade over the start of a field keeps the
+camera rate for 30 fields. Longer RF loss, clock loss and another standard
+still invalidate phase confidence. If the viewer pushed a whole field after
+the front, the front is off screen: give it up and arm a new one. Without a
+VSync for three periods the front is given up too: stripes need an edge from
+the last two, so the picture would stand still.
+
+**Receiver > Experimental > Sync trim** (`phaselock_ppm` in `analog.conf`)
+is the largest panel clock trim: 100 to 300 ppm in steps of 25 (default 200 ppm). More
+trim settles the phase sooner. The PLL fraction can limit it further. The slew
+stays 1 ppm a refresh.
+
+Each front given up costs whole fields, a refresh later than the race.
+`beam_lost_phase`, `_signal`, `_clock`, `_covered` and `_stall` in the status
+count them by reason. `st_beam_age_p50_us` and `st_beam_age_p99_us` are the
+last second's time from a decoded row to its predicted scanout. They are not
+optical latency. `host/tests/test_phaselock_latency.py` runs the worker in a
+model of camera, USB and panel. Its jitter and fade rates are assumptions.

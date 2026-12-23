@@ -8,30 +8,32 @@
 static struct v0_filter filter;
 static uint8_t src[360][640], dst[1080][1936];
 
-static void check_aspect(unsigned h)
+static void check_aspect(unsigned h, unsigned stride)
 {
+    static uint8_t field[800 * 288];
+    assert(h * stride <= sizeof field);
     struct v0_aspect s = {0};
-    memset(src, 16, sizeof src);
-    for (int i = 0; i < 50; ++i) v0_aspect_update(&s, 0, 5806, h, *src);
+    memset(field, 16, sizeof field);
+    for (int i = 0; i < 50; ++i) v0_aspect_update(&s, 0, 5806, h, field, stride);
     assert(!s.crop && s.width == 1440);
-    memset(src[h/8], 150, 640 * (h - 2*(h/8)));
-    for (int i = 0; i < 29; ++i) v0_aspect_update(&s, 0, 5806, h, *src);
+    memset(field + stride * (h/8), 150, stride * (h - 2*(h/8)));
+    for (int i = 0; i < 29; ++i) v0_aspect_update(&s, 0, 5806, h, field, stride);
     assert(!s.crop);
-    v0_aspect_update(&s, 0, 5806, h, *src);
+    v0_aspect_update(&s, 0, 5806, h, field, stride);
     assert(s.crop == h/8 && s.width == 1920);
-    memset(src, 150, sizeof src);
-    for (int i = 0; i < 29; ++i) v0_aspect_update(&s, 0, 5806, h, *src);
+    memset(field, 150, sizeof field);
+    for (int i = 0; i < 29; ++i) v0_aspect_update(&s, 0, 5806, h, field, stride);
     assert(s.crop);
-    v0_aspect_update(&s, 0, 5806, h, *src);
+    v0_aspect_update(&s, 0, 5806, h, field, stride);
     assert(!s.crop && s.width == 1440);
-    v0_aspect_update(&s, 2, 5806, h, *src);
+    v0_aspect_update(&s, 2, 5806, h, field, stride);
     assert(!s.crop && s.width == 1920);
-    v0_aspect_update(&s, 1, 5806, h, *src);
+    v0_aspect_update(&s, 1, 5806, h, field, stride);
     assert(!s.crop && s.width == 1440);
     s.evidence = 30;
-    v0_aspect_update(&s, 0, 5865, h, *src);
+    v0_aspect_update(&s, 0, 5865, h, field, stride);
     assert(!s.evidence);
-    v0_aspect_update(&s, 0, 5865, 0, NULL);
+    v0_aspect_update(&s, 0, 5865, 0, NULL, stride);
     assert(!s.crop && s.width == 1920);
 }
 
@@ -135,16 +137,16 @@ static void check_detail(void)
 {
     uint8_t in[640], out[640];
     for (unsigned x = 0; x < 640; ++x) in[x] = 100 + x%4;
-    v0_detail(in, out);
+    v0_detail_k(in, out, 3, 12);
     assert(memcmp(in, out, sizeof in) == 0);
     memset(in, 40, 320);
     memset(in+320, 200, 320);
-    v0_detail(in, out);
+    v0_detail_k(in, out, 3, 12);
     assert(memcmp(in, out, sizeof in) == 0);
     /* A blurred edge gains contrast without a halo. */
     in[319] = 85;
     in[320] = 155;
-    v0_detail(in, out);
+    v0_detail_k(in, out, 3, 12);
     assert(out[319] == 73 && out[320] == 167);
     for (unsigned x = 0; x < 640; ++x) assert(out[x] >= 40 && out[x] <= 200);
 }
@@ -153,8 +155,11 @@ int main(void)
 {
     check_detail();
     check_parity();
-    check_aspect(240);
-    check_aspect(288);
+    const unsigned strides[] = {640, 704, 720, 768, 800};
+    for (unsigned i = 0; i < sizeof strides / sizeof strides[0]; ++i) {
+        check_aspect(240, strides[i]);
+        check_aspect(288, strides[i]);
+    }
     unsigned heights[] = {180,216,240,288,360};
     for (int i = 0; i < 5; ++i) {
         check_filter(heights[i],1440);

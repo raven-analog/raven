@@ -146,7 +146,7 @@ different `cp.img`, different link map, and (probably) the same M7 clock.
 
 ## Hard problem 2: the CP image is G3-linked — **resolved 2026-12-13**
 
-`RK_CP_ENTRY 0x0006e500`, the mailbox at `0x611ff000`, the two output slots at
+`RK_CP_ENTRY 0x0006e500`, the mailbox at `0x611ff000`, the output slots at
 `0x611f0000`, the private stack page at `0x611fe000` and the MPU regions 13–15 are all
 fixed by `s2/rk_cp_fusion.ld`. On the N3 they were verified against the plaintext
 `cp_bllk` and the live die: the entry is free, the mailbox/output/stack pages are unused,

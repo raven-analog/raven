@@ -58,6 +58,11 @@ int main(int argc, char **argv)
     m.dbm = -38; m.locked = 1; m.std = RAVEN_STD_NTSC;
     m.fps_feed = 60; m.fps_out = 60;
     m.topbar = RAVEN_TOPBAR_AUTO; m.aspect = 0;
+    m.lock_ppm = 200;
+    m.usb_kib = 16;
+    m.margin_us = 1200;
+    m.rf_bw = 1;
+    m.decode_width = 640;
     fill_scan(&m);
 
     const char *s = argv[3];
@@ -74,10 +79,18 @@ int main(int argc, char **argv)
         raven_draw_scan(&ui, &m, 0);
     } else if (!strcmp(s, "receiver")) {
         raven_draw_receiver(&ui, &m, RAVEN_RX_ASPECT);
+    } else if (!strcmp(s, "restart")) {
+        raven_draw_restart(&ui, 0);
+    } else if (!strcmp(s, "experimental")) {
+        m.display_mode = 4;
+        raven_draw_experimental(&ui, &m, RAVEN_EXP_SAMPLING);
     } else if (!strcmp(s, "grid")) {
         raven_draw_grid(&ui, &m, 4, 4);
     } else if (!strcmp(s, "diag")) {
-        raven_diag d = { 1, m.freq, -38, 1, 60, 60, 15000, 42, 1, 71, 38, 0, 0, 0, 754, RAVEN_STD_NTSC, 1, "QuadFusion", 2, { 52, 47 } };
+        raven_diag d = { .valid = 1, .freq = m.freq, .dbm = -38, .link = 1, .fields = 60, .shown = 60,
+                         .blocks = 939, .gain_db = 42, .gain_auto = 1, .demod_pct = 71, .decode_pct = 38,
+                         .input_hz = 15360000, .uptime_s = 754, .std = RAVEN_STD_NTSC, .s2_usb = 1,
+                         .demod = "QuadFusion", .workers = 2, .worker_pct = {52, 47} };
         raven_draw_diag(&ui, &m, &d);
     } else if (!strcmp(s, "toast")) {
         raven_draw_topbar(&ui, &m);

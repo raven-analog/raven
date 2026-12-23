@@ -3,7 +3,9 @@
  *      host suite runs, with and without a random bias correction (lanes[4]);
  *   2. quad_iq16_phase (quad_phase.S) == the model's phase, in one call, split in three, and in
  *      place (the AP writes the FM over the CP's combined words);
- *   3. quad8_iq_ring + quad_iq16_phase == the same chunks through the model. */
+ *   3. quad8_iq_ring + quad_iq16_phase == the same chunks through the model;
+ *   4. quad8_iq at every short length and with the largest weights and samples, and the phase of
+ *      samples too small to normalise. */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -40,6 +42,37 @@ static int split_phase_matches(const uint32_t *iq, unsigned count, uint32_t init
   return previous == reference_previous && !memcmp(in_place, expected, count);
 }
 
+/* 1 when everything matches: quad8_iq over n = 1..40, guard word included, for weights at their
+ * limit (one chain with all of it, 8191) and samples at -128 and 127; and tiny phases. */
+static int corners_match(void)
+{
+  static uint32_t rec[2 * 40 + 32], small[64];
+  static uint8_t fm[64];
+  for (unsigned trial = 0; trial < 64; ++trial) {
+    uint32_t w[4] = {0}, lanes[5];
+    int32_t big = trial & 1 ? -8191 : 8191;
+    w[(trial >> 2) & 3] = trial & 2 ? (uint32_t)big << 16 : (uint32_t)(uint16_t)big;
+    if (trial >= 32) for (int c = 0; c < 4; ++c) w[c] = (uint32_t)(uint16_t)rnd(1023) | (uint32_t)rnd(1023) << 16;
+    if (trial >= 48) w[0] = w[1] = 0;            /* the two-chain path */
+    for (unsigned k = 0; k < sizeof rec; ++k) ((int8_t *)rec)[k] = trial % 3 ? (rnd(1) > 0 ? 127 : -128) : (int8_t)rnd(127);
+    quad8_lanes(w, lanes);
+    for (unsigned n = 1; n <= 40; ++n) {
+      uint32_t p = 5u, q = 5u;
+      iqa[n] = 0xabcdef01u;
+      quad8_iq(rec, iqa, n, lanes, &p);
+      quad8_iq_ref(rec, iqb, n, lanes, &q);
+      if (p != q || memcmp(iqa, iqb, n * 4) || iqa[n] != 0xabcdef01u) return 0;
+    }
+    for (unsigned k = 0; k < 64; ++k) small[k] = (uint32_t)(uint16_t)rnd(1 + (int)trial / 4) | (uint32_t)rnd(1 + (int)trial / 4) << 16;
+    uint32_t prev = 0u, before = 0u;
+    unsigned n = 1u + trial;
+    quad_iq16_phase(small, fm, n, &prev);
+    for (unsigned k = 0; k < n; ++k) { if (fm[k] != quad8_phase_ref(small[k], before)) return 0; before = small[k]; }
+    if (prev != before) return 0;
+  }
+  return 1;
+}
+
 int main(void){
   static uint32_t rec[N*4]; static uint8_t a[N], b[N];
   int bad=0;
@@ -72,6 +105,25 @@ int main(void){
       if (prev != ref || memcmp(iqa, iqb, len * 4) || iqa[len] != 0xabcdef01u)
         return 1;
     }
+    if (avg) {
+      /* Compare high-rate packed SHADD8 against scalar interpolation
+       * and the independent signed IQ reference, including short jobs. */
+      static uint32_t resampled[2*1024];
+      unsigned len = trial < 33 ? (trial + 1u) * 2u : 1024u;
+      const int8_t *in = (const int8_t *)rec;
+      int8_t *dst = (int8_t *)resampled;
+      for (unsigned k = 0; k < len; ++k)
+        for (unsigned j = 0; j < 8; ++j) {
+          unsigned base = k/2 * 24 + j;
+          dst[8*k+j] = (3 * in[base + (k%2)*16] + in[base+8]) >> 2;
+        }
+      uint32_t prev = 123u, ref = prev;
+      iqa[len] = 0xabcdef01u;
+      quad8_iq_high(rec, iqa, len, lanes, &prev);
+      quad8_iq_ref(resampled, iqb, len, lanes, &ref);
+      if (prev != ref || memcmp(iqa, iqb, len * 4) || iqa[len] != 0xabcdef01u)
+        return 1;
+    }
     unsigned n=N-(trial%5);
     uint32_t p1=0x11112222u, p2=p1;
     if(avg){ quad8_iq_avg(rec,iqa,n,lanes,&p1); quad8_iq_avg_ref(rec,iqb,n,lanes,&p2);} else { quad8_iq(rec,iqa,n,lanes,&p1); quad8_iq_ref(rec,iqb,n,lanes,&p2);}
@@ -92,5 +144,6 @@ int main(void){
       }
     }
   }
+  if (!corners_match()) { bad++; printf("corner mismatch\n"); }
   printf("bad=%d\n",bad); return bad!=0;
 }

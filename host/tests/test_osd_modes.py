@@ -60,6 +60,53 @@ int main(void) {
     rk_conf_parse(&c, "low_latency=3\n"); assert(c.low_latency == RK_LAT_JIT);
     rk_conf_parse(&c, "low_latency=4\n"); assert(c.low_latency == RK_LAT_PHASELOCK);
 
+    /* Experimental PhaseLock trim: 200 by default, 100..300 in steps of 25 */
+    rk_conf_parse(&c, NULL); assert(c.usb_kib == 16 && c.margin_us == 1200 && c.decode_width == 640);
+    rk_conf_parse(&c, "decode_width=801\n"); assert(c.decode_width == 640);
+    rk_conf_parse(&c, "sampling=1\ndecode_width=1600\n");
+    assert(c.sampling == 1 && rk_session_width(&c) == 1024);
+    rk_conf_parse(&c, "sampling=2\ndecode_width=1600\nrf_bw=10\n");
+    assert(c.sampling == 2 && c.decode_width == 1600 && rk_session_width(&c) == 800);
+    /* The high-res saver keeps the chosen width; only the session's own is held at 1280. */
+    rk_conf_parse(&c, NULL); assert(c.hires_saver == RK_HIRES_OFF);
+    rk_conf_parse(&c, "hires_saver=4\n"); assert(c.hires_saver == RK_HIRES_OFF);
+    rk_conf_parse(&c, "sampling=2\ndecode_width=1600\nhires_saver=3\n");
+    assert(c.hires_saver == RK_HIRES_BOTH && c.decode_width == 1600 && rk_session_width(&c) == 1600);
+    assert(rk_hires_width(1600, RK_HIRES_OFF) == 1600 && rk_hires_width(1600, RK_HIRES_COLOUR) == 1600);
+    assert(rk_hires_width(1600, RK_HIRES_CAP) == 1280 && rk_hires_width(1440, RK_HIRES_BOTH) == 1280);
+    assert(rk_hires_width(1280, RK_HIRES_CAP) == 1280 && rk_hires_width(800, RK_HIRES_BOTH) == 800);
+    assert(!rk_hires_quarter(1600, RK_HIRES_CAP) && rk_hires_quarter(1280, RK_HIRES_BOTH));
+    assert(rk_hires_quarter(1600, RK_HIRES_COLOUR) && !rk_hires_quarter(1152, RK_HIRES_BOTH));
+    rk_conf_parse(&c, "sampling=-1\ndecode_width=1440\n");
+    assert(c.sampling == 0 && rk_session_width(&c) == 800);
+    assert(rk_sampling_width(1, 800, 1) == 960 && rk_sampling_width(1, 1024, 1) == 640);
+    assert(rk_sampling_width(2, 640, -1) == 1600 && rk_sampling_width(2, 1024, 1) == 1152);
+    const int widths[] = {640, 704, 720, 768, 800};
+    for (int i = 0; i < 5; ++i) {
+        assert(rk_sampling_width(0, widths[i], 1) == widths[(i+1)%5]);
+        assert(rk_sampling_width(0, widths[i], -1) == widths[(i+4)%5]);
+    }
+    rk_conf_parse(&c, "usb_kib=4\nscanout_us=400\n"); assert(c.usb_kib == 4 && c.margin_us == 400);
+    rk_conf_parse(&c, "scanout_us=500\n"); assert(c.margin_us == 1200);
+    assert(rk_usb_kib_next(16, 1) == 8 && rk_usb_kib_next(8, 1) == 4 && rk_usb_kib_next(4, 1) == 16);
+    assert(rk_usb_kib_next(16, -1) == 4 && rk_usb_kib_next(4, -1) == 8 && rk_usb_kib_next(8, -1) == 16);
+    for (int us = 400; us <= 1200; us += 200) {
+        assert(rk_margin_next(us, 1) == (us == 1200 ? 400 : us + 200));
+        assert(rk_margin_next(us, -1) == (us == 400 ? 1200 : us - 200));
+    }
+    rk_conf_parse(&c, "usb_kib=8\n"); assert(c.usb_kib == 8);
+    rk_conf_parse(&c, "usb_kib=32\n"); assert(c.usb_kib == 16);
+    rk_conf_parse(&c, NULL); assert(c.lock_ppm == 200);
+    rk_conf_parse(&c, ""); assert(c.lock_ppm == 200);
+    rk_conf_parse(&c, "phaselock_ppm=100\n"); assert(c.lock_ppm == 100);
+    rk_conf_parse(&c, "phaselock_ppm=275\n"); assert(c.lock_ppm == 275);
+    rk_conf_parse(&c, "phaselock_ppm=290\n"); assert(c.lock_ppm == 275);
+    rk_conf_parse(&c, "phaselock_ppm=5000\n"); assert(c.lock_ppm == 100);
+    rk_conf_parse(&c, "phaselock_ppm=-25\n"); assert(c.lock_ppm == 100);
+    int ppm = 100;
+    for (int i = 1; i <= 8; i++) { ppm = rk_lock_ppm_next(ppm, 1); assert(ppm == 100 + 25 * i); }
+    assert(rk_lock_ppm_next(300, 1) == 100 && rk_lock_ppm_next(100, -1) == 300);
+
     /* Explicit osd_mode values */
     rk_conf_parse(&c, "osd_mode=classic\n"); assert(c.topbar == 2);
     rk_conf_parse(&c, "osd_mode=rapid\n");   assert(c.topbar == 3);
@@ -90,6 +137,10 @@ int main(void) {
     c.std = 2;
     c.scan_all = 1;
     c.rf_bw = 0;
+    c.lock_ppm = 225;
+    c.usb_kib = 4;
+    c.margin_us = 600;
+    c.decode_width = 800;
     assert(rk_remember_channel(&c, 4, 4, RK_BAND_FREQ[4][4], 1) == 1);
     assert(rk_remember_channel(&c, 0, 0, RK_BAND_FREQ[0][0], 0) == 0);
     assert(rk_remember_channel(&c, 0, 0, 5000, 1) == 0);
@@ -98,7 +149,8 @@ int main(void) {
     assert(rk_conf_load(&saved) == 0);
     assert(saved.locked && saved.band == 4 && saved.channel == 4 && saved.freq == RK_BAND_FREQ[4][4]);
     assert(saved.low_latency == RK_LAT_PHASELOCK && saved.aspect == 2 && saved.picture == 1);
-    assert(saved.std == 2 && saved.scan_all == 1 && saved.rf_bw == 0);
+    assert(saved.decode_width == 800);
+    assert(saved.std == 2 && saved.scan_all == 1 && saved.rf_bw == 0 && saved.lock_ppm == 225 && saved.usb_kib == 4 && saved.margin_us == 600);
     int modes[4] = { 2, 3, 1, 0 };
     for (int i = 0; i < 4; i++) {
         remove(conf_path); /* Windows rename() does not overwrite existing files */
@@ -106,12 +158,18 @@ int main(void) {
         c.topbar = modes[i];
         c.low_latency = RK_LAT_JIT;
         c.rf_bw = i % 2;
+        c.sampling = i % 3;
+        c.deinterlace = i % 2;
+        c.hires_saver = 3 - i;
+        c.decode_width = rk_sampling_width(c.sampling, 640, -1);
         assert(rk_conf_save(&c) == 0);
         rk_conf_t loaded;
         assert(rk_conf_load(&loaded) == 0);
         assert(loaded.topbar == modes[i]);
         assert(loaded.low_latency == RK_LAT_JIT);
         assert(loaded.rf_bw == c.rf_bw);
+        assert(loaded.deinterlace == c.deinterlace && loaded.hires_saver == 3 - i);
+        assert(loaded.sampling == c.sampling && loaded.decode_width == c.decode_width);
     }
     return 0;
 }

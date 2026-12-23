@@ -105,14 +105,15 @@ def test_bench_reports_beam_late_stripes_and_panel_sync_telemetry():
     a = status(1000, frames=10, gap=0, latency={}, meter=[0] * 5)
     b = status(2000, frames=60, gap=0, latency={}, meter=[0] * 5)
     a.update(beam_fields=100, beam_misses=0, beam_late_stripes=1, beam_panel_syncs=1,
-             beam_overflow=0, beam_panel_hz_milli=59940, beam_lead_us=1580,
+             beam_overflow=0, beam_lost_clock=4, beam_panel_hz_milli=59940, beam_lead_us=1580,
              beam_skew_ppm_x100=-1825, beam_field_ns=16683333)
     b.update(beam_fields=159, beam_misses=0, beam_late_stripes=3, beam_panel_syncs=2,
-             beam_overflow=0, beam_panel_hz_milli=59940, beam_lead_us=1610,
+             beam_overflow=0, beam_lost_clock=7, beam_panel_hz_milli=59940, beam_lead_us=1610,
              beam_skew_ppm_x100=-1825, beam_field_ns=16683333)
     report = bench.summarize([a, b])
     assert report["counts"]["beam_fields"] == 59
     assert report["counts"]["beam_late_stripes"] == 2
+    assert report["counts"]["beam_lost_clock"] == 3
     assert report["counts"]["beam_panel_syncs"] == 1
     assert report["counts"]["beam_misses"] == 0
     assert report["beam_panel_hz_milli"] == [59940]

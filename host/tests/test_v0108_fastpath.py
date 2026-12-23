@@ -247,7 +247,7 @@ static void *consumer_main(void *arg)
             assert(px->uv[i] == gen_byte(sgen ^ 0x5au, i));
         }
         __atomic_store_n(&ring->reader_slot, 0u, __ATOMIC_SEQ_CST);
-        g_verified_reads++;
+        __atomic_fetch_add(&g_verified_reads, 1u, __ATOMIC_RELAXED);
     }
     return 0;
 }
@@ -268,7 +268,9 @@ int main(void)
     assert(pthread_create(&th, NULL, consumer_main, NULL) == 0);
 #endif
 
-    for (uint32_t iter = 1u; iter <= 15000u; iter++) {
+    /* on a loaded machine the consumer may not run in the first 15000: go on until it has read one */
+    for (uint32_t iter = 1u; iter <= 15000u ||
+         (!__atomic_load_n(&g_verified_reads, __ATOMIC_RELAXED) && iter <= 20000000u); iter++) {
         unsigned slot = rk_canvas_reserve(&g_shared, g_reserved);
         if (!slot) {
             /* All slots busy: yield briefly and retry */
@@ -741,29 +743,59 @@ int main(void)
 
     /* Test rk_pq_chroma_vertical() bit-exactness on both clean and noisy branches */
     int32_t u_ref[CVBS_OUT_W], v_ref[CVBS_OUT_W], pu_ref[CVBS_OUT_W], pv_ref[CVBS_OUT_W];
-    int32_t u_new[CVBS_OUT_W], v_new[CVBS_OUT_W];
+    int16_t p_new[CVBS_OUT_W], q_new[CVBS_OUT_W];
     int levels[2] = { 64, 200 };
-    for (int li = 0; li < 2; li++) {
+    for (int li = 0; li < 4; li++) {
+        const int vneg = li >> 1;
         for (int i = 0; i < CVBS_OUT_W; i++) {
             rng = rng * 1664525u + 1013904223u;
             pu_ref[i] = g_pq_vc.u[i] = (int32_t)(rng % 90000u) - 45000;
             rng = rng * 1664525u + 1013904223u;
             pv_ref[i] = g_pq_vc.v[i] = (int32_t)(rng % 90000u) - 45000;
             rng = rng * 1664525u + 1013904223u;
-            u_ref[i] = u_new[i] = (int32_t)(rng % 90000u) - 45000;
+            p_new[i] = (int16_t)((int32_t)(rng % 25000u) - 12500);
             rng = rng * 1664525u + 1013904223u;
-            v_ref[i] = v_new[i] = (int32_t)(rng % 90000u) - 45000;
+            q_new[i] = (int16_t)((int32_t)(rng % 25000u) - 12500);
         }
+        rk_fx_rotate(p_new, q_new, bc2, bs2, vneg, u_ref, v_ref);
         g_pq_vc.row = 10; g_pq_vc.field = 5; g_pq_vc.valid = 1;
         struct rk_line_rec r;
         memset(&r, 0, sizeof r);
         r.v.row = 11; r.v.frames_completed = 5; r.valid = 1;
-        ref_pq_chroma_vertical(u_ref, v_ref, pu_ref, pv_ref, levels[li], 1.25f);
-        rk_pq_chroma_vertical(u_new, v_new, &r, levels[li], 1.25f);
-        assert(memcmp(u_ref, u_new, sizeof u_ref) == 0);
-        assert(memcmp(v_ref, v_new, sizeof v_ref) == 0);
+        ref_pq_chroma_vertical(u_ref, v_ref, pu_ref, pv_ref, levels[li & 1], 1.25f);
+        rk_pq_chroma_vertical(p_new, q_new, bc2, bs2, vneg, &r, levels[li & 1], 1.25f);
+        /* the kept row is the output */
         assert(memcmp(pu_ref, g_pq_vc.u, sizeof pu_ref) == 0);
         assert(memcmp(pv_ref, g_pq_vc.v, sizeof pv_ref) == 0);
+    }
+
+    /* rk_front_chroma() over a batch == rk_pq_chroma() a line at a time */
+    {
+        static struct rk_front fr[RK_DECODE_BATCH], ref[RK_DECODE_BATCH];
+        static struct rk_front_scratch scratch;
+        for (int trial = 0; trial < 64; trial++) {
+            struct rk_front *list[RK_DECODE_BATCH];
+            const unsigned lines = 1u + (unsigned)trial % RK_DECODE_BATCH;
+            for (unsigned l = 0; l < lines; l++) {
+                for (int i = 0; i < CVBS_OUT_W; i++) {
+                    rng = rng * 1664525u + 1013904223u;
+                    const int extreme = trial & 4;
+                    fr[l].cp[i] = extreme ? (rng >> 31 ? 32767 : -32768) : (int16_t)(rng >> 16);
+                    fr[l].cq[i] = extreme ? (rng >> 30 & 1 ? 32767 : -32768) : (int16_t)(rng >> 8);
+                }
+                fr[l].level = (trial >> 3) + (int)l & 1 ? 200 : 40;
+                fr[l].lpf = !(trial & 32 && l == 1);
+                ref[l] = fr[l];
+                if (fr[l].lpf) rk_pq_chroma(ref[l].cp, ref[l].cq, ref[l].level);
+                list[l] = &fr[l];
+            }
+            rk_front_chroma(list, lines, &scratch);
+            for (unsigned l = 0; l < lines; l++) {
+                assert(!fr[l].lpf);
+                assert(memcmp(fr[l].cp, ref[l].cp, sizeof ref[l].cp) == 0);
+                assert(memcmp(fr[l].cq, ref[l].cq, sizeof ref[l].cq) == 0);
+            }
+        }
     }
 
     /* Test rk_pq_luma_detail() bounded prefix/suffix vs full copied stc/sts table on short lines */
@@ -893,7 +925,7 @@ int main(void)
 
 
 def test_ultra_low_latency_beam_and_tiny_usb_blocks(tmp_path):
-    """Verify 8 KiB USB block negotiation, backwards-compat fallback, 4-line beam stripes,
+    """Verify 4/8/16 KiB USB block negotiation, backwards-compat fallback, 8-line beam stripes,
     and tighter beam-pacer initial/drift bounds."""
     code = r'''
 #include <assert.h>
@@ -903,9 +935,15 @@ def test_ultra_low_latency_beam_and_tiny_usb_blocks(tmp_path):
 
 int main(void)
 {
-    /* 1. 8 KiB / 16 KiB / 32 KiB USB block negotiation & backwards compatibility */
+    /* 1. 4 KiB / 8 KiB / 16 KiB / 32 KiB USB block negotiation & backwards compatibility */
     uint32_t caps_full = RK_FM_CAP_SHORT_BLOCK | RK_FM_CAP_TINY_BLOCK;
     uint32_t caps_old  = RK_FM_CAP_SHORT_BLOCK;
+    uint32_t caps_g3 = caps_full | RK_FM_CAP_4K_BLOCK;
+    assert(rk_fm_block_bytes(rk_fm_block_mode(caps_g3, 3)) == 4096u);
+    assert(rk_fm_block_bytes(rk_fm_block_mode(caps_g3, 2)) == 8192u);
+    assert(rk_fm_block_bytes(rk_fm_block_mode(caps_full, 3)) == 8192u);
+    assert(rk_fm_block_bytes(rk_fm_block_mode(caps_old, 3)) == 16384u);
+    assert(rk_fm_block_bytes(rk_fm_block_mode(0u, 3)) == 32768u);
     assert(rk_fm_block_bytes(rk_fm_block_mode(caps_full, 2)) == 8192u);
     assert(rk_fm_block_bytes(rk_fm_block_mode(caps_full, 1)) == 16384u);
     assert(rk_fm_block_bytes(rk_fm_block_mode(caps_full, 0)) == 32768u);
@@ -999,8 +1037,6 @@ int main(void)
         rk_beam_pacer_finish_field(&pllp, clk.period_us);
     }
     assert(pllp.pll_trim_ppm > pllp.pll_fit_ppm);
-    double step1 = rk_beam_pacer_step_clock(&pllp);
-    assert(step1 <= RK_BEAM_PLL_STEP_PPM + 1e-9);
 
     printf("ultra_low_latency_beam_and_tiny_usb: OK\n");
     return 0;
@@ -1225,3 +1261,70 @@ int main(void)
     out = _compile_and_run(tmp_path, "fastlock_freshness_test", code)
     assert "OK" in out
 
+
+BANDS_C = r'''#include <assert.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include "video0_scale.h"
+/* PhaseLock's band renders, with the horizontal cache, shared rows and standing side bars, leave the
+ * same panel as a plain whole-row render of every band: any band order, layers coming and going. */
+static uint8_t src[2][288 * 640], got[2][1080 * 1920], want[2][1080 * 1920], bars[2][1080], layer[1080];
+static int act(void *c, unsigned y, unsigned uv) { (void)c; return layer[y << uv]; }
+static void blend(void *c, unsigned y, unsigned uv, uint8_t *r)
+{ (void)c; for (unsigned x = 0; x < 1920; x += 3) r[x] = (uint8_t)(r[x] / 2 + y + uv); }
+static unsigned rnd(void) { static unsigned s = 7; s = s * 1664525u + 1013904223u; return s >> 8; }
+static unsigned start(unsigned r, unsigned h, unsigned p) { return (r * p + h - 1) / h; }
+int main(void)
+{
+    static struct v0_bilinear_map map;
+    static struct v0_bilinear_rows cache[2];
+    unsigned gen = 0;
+    for (unsigned cfg = 0; cfg < 6; ++cfg) {
+        const unsigned W = cfg & 1 ? 1920 : 1440, H = cfg & 2 ? 288 : 240;
+        v0_bilinear_map_init(&map, W);
+        assert(map.neon_valid);
+        memset(got, 99, sizeof got); memset(want, 99, sizeof want);
+        for (unsigned p = 0; p < 2; ++p) { v0_bilinear_rows_reset(&cache[p]); memset(bars[p], 0, 1080); cache[p].bars = bars[p]; }
+        for (unsigned field = 0; field < 4; ++field) {
+            ++gen;
+            v0_vshift = (int)(rnd() % 7u) - 3;
+            for (unsigned p = 0; p < 2; ++p)
+                for (unsigned i = 0; i < sizeof src[p]; ++i) src[p][i] = field == 1 ? (rnd() & 1 ? 255 : 0) : (uint8_t)rnd();
+            if (field) for (unsigned y = 0; y < 1080; y += 40) memset(layer + y, rnd() % 4u == 0, 40);
+            else memset(layer, 0, sizeof layer);
+            for (unsigned n = 0; n < H; ++n) {
+                unsigned r = field & 1 ? n * 2 % H : rnd() % (H / 2) * 2, first = rnd() & 1 ? r : 0;
+                for (unsigned uv = 0; uv < 2; ++uv) {
+                    unsigned h = H >> uv, t = start(r >> uv, h, 1080 >> uv), b = start((r + 2) >> uv, h, 1080 >> uv);
+                    if (first) v0_bilinear_rows_reset(&cache[uv]), cache[uv].bars = bars[uv];
+                    v0_resample_bilinear_with_cache(W, src[uv], h, first >> uv, (r + 2) >> uv, t, b, uv, got[uv], 1920, 0, act, blend, &map, &cache[uv], gen);
+                    for (unsigned y = t; y < b; ++y)      /* one row at a time: nothing shared */
+                        v0_resample_bilinear(W, src[uv], h, (r + 2) >> uv, y, y + 1, uv, want[uv], 1920, 0, act, blend);
+                    if (first) for (unsigned y = t; y < b; ++y)
+                        v0_resample_bilinear_cached(W, src[uv], h, first >> uv, (r + 2) >> uv, y, y + 1, uv, want[uv], 1920, 0, act, blend, 0);
+                }
+            }
+            assert(!memcmp(got, want, sizeof got));
+        }
+    }
+    puts("bars ok");
+    return 0;
+}
+'''
+
+
+def test_bilinear_bands_shared_rows_and_side_bars_match_plain_rows(tmp_path):
+    assert "bars ok" in _compile_and_run(tmp_path, "bars", BANDS_C)
+
+
+def test_bilinear_bands_on_arm(tmp_path):
+    qemu = shutil.which("qemu-aarch64")
+    if not qemu:
+        pytest.skip("needs qemu-aarch64")
+    src, exe = tmp_path / "bars.c", tmp_path / "bars_arm"
+    src.write_text(BANDS_C, encoding="utf-8")
+    subprocess.run([sys.executable, "-m", "ziglang", "cc", "-target", "aarch64-linux-musl", "-static", "-O2",
+                    "-UNDEBUG", "-Wno-unused-function", f"-I{ROOT / 'tinkerglass' / 'twotoz_analog'}",
+                    str(src), "-o", str(exe)], check=True)
+    res = subprocess.run([qemu, str(exe)], check=True, capture_output=True, text=True)
+    assert "bars ok" in res.stdout

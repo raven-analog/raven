@@ -142,20 +142,20 @@ int main(void) {
     memset(repair.uv, 64, w);
     memset(repair.uv + 2*w, 100, w);
     repair.uv[1] = 160;
-    assert(!rk_canvas_bridge_pair(&repair, rows, 240, 0));
-    assert(!rk_canvas_bridge_pair(&repair, rows, 240, 238));
-    assert(!rk_canvas_bridge_pair(&repair, rows, 288, 286));
-    assert(rk_canvas_bridge_pair(&repair, rows, 240, 2));
+    assert(!rk_canvas_bridge_pair(&repair, rows, 240, 0, w));
+    assert(!rk_canvas_bridge_pair(&repair, rows, 240, 238, w));
+    assert(!rk_canvas_bridge_pair(&repair, rows, 288, 286, w));
+    assert(rk_canvas_bridge_pair(&repair, rows, 240, 2, w));
     assert(repair.y[2*w] == 50 && repair.y[4*w-1] == 70);
     assert(repair.uv[w] == 82 && repair.uv[w+1] == 130);
     assert(rk_jit_pair_ready(rows, 240, 2, 4));
-    assert(!rk_canvas_bridge_pair(&repair, rows, 240, 2));
+    assert(!rk_canvas_bridge_pair(&repair, rows, 240, 2, w));
     rows[4] = rows[5] = 0;
     rows[6] = rows[7] = 1;
-    assert(!rk_canvas_bridge_pair(&repair, rows, 288, 4)); /* never chain */
+    assert(!rk_canvas_bridge_pair(&repair, rows, 288, 4, w)); /* never chain */
     rows[2] = rows[3] = 1;
     rows[4] = 1;
-    assert(rk_canvas_bridge_pair(&repair, rows, 288, 4));
+    assert(rk_canvas_bridge_pair(&repair, rows, 288, 4, w));
     assert(repair.y[4*w] == 90); /* preserve the good line */
 
     uint32_t pq20 = rk_canvas_pq(1, 256, -3) | RK_CANVAS_PQ_BW20;
@@ -323,7 +323,8 @@ int main(void) {
     uint64_t guard = RK_JIT_PREFETCH_GUARD_US + RK_JIT_JITTER_BASE_US;
     uint64_t dl = next_scan - guard;
     struct rk_jit_opportunity opp = {0};
-    assert(rk_jit_safe_opportunity(&clk, dl - 100u, top, bot, 220u, 70u, RK_JIT_JITTER_BASE_US, &opp) == 1);
+    assert(rk_jit_safe_opportunity_tiers(&clk, dl - 100u, top, bot, 220u, 70u, UINT32_MAX, 0,
+                                         RK_JIT_JITTER_BASE_US, &opp) == 1);
     assert(opp.safe_now == 1 && opp.use_bilinear == 1 && opp.edge_us == 1010000u);
     assert(rk_jit_safe_opportunity_tiers(&clk, dl - 100u, top, bot, 220u, 150u, 70u, 0,
                                          RK_JIT_JITTER_BASE_US, &opp));

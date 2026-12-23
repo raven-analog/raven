@@ -16,7 +16,7 @@
 #include "quad.h"
 #include "rk_cp_fusion.h"
 
-static struct rk_cp_job *g_job;
+static struct rk_cp_job *g_job, *g_queue;
 static uintptr_t g_out;
 static uintptr_t g_ring_lo, g_ring_hi;
 
@@ -28,6 +28,7 @@ static uint32_t now_ms(void)
 }
 
 #define RK_CP_JOB g_job
+#define RK_CP_QUEUE g_queue
 #define RK_CP_OUT g_out
 #define RK_CP_INV(a, n) ((void)(a), (void)(n))
 #define RK_CP_CLEAN(a, n) ((void)(a), (void)(n))
@@ -55,8 +56,7 @@ static void *cp_main(void *arg)
     while (!g_quit) {
         uint32_t request = __atomic_load_n(&g_job->request, __ATOMIC_ACQUIRE);
         if (request == done) { sched_yield(); continue; }
-        rk_cp_serve(g_job, &g_fusion, g_ring_lo, g_ring_hi);
-        done = request;
+        rk_cp_serve(&g_queue[++done % RK_CP_SLOTS], &g_fusion, g_ring_lo, g_ring_hi);
         __atomic_store_n(&g_job->done, done, __ATOMIC_RELEASE);
     }
     return NULL;
@@ -76,15 +76,17 @@ int main(void)
     enum { RING_N = 6144, BLOCK = 4092, BLOCKS = 12 };
     int bad = 0;
     g_job = low_alloc(4096);
-    g_out = (uintptr_t)low_alloc(2 * RK_CP_SLOT_BYTES);
-    for (unsigned stride = 2; stride <= 4; stride += 2) {
-        uint32_t *ring = low_alloc(RING_N * stride * 4u);
-        if (!g_job || !g_out || !ring) { puts("mmap failed"); return 2; }
+    g_queue = low_alloc(4096);
+    g_out = (uintptr_t)low_alloc(RK_CP_SLOTS * RK_CP_SLOT_BYTES);
+    for (unsigned mode = 2; mode <= 5; ++mode) {      /* 5: Full, stride 2 with the weights held */
+        const unsigned words = mode == 5 ? 2u : mode, stride = mode == 5 ? words | QUAD_HOLD : words;
+        uint32_t *ring = low_alloc(RING_N * words * 4u);
+        if (!g_job || !g_queue || !g_out || !ring) { puts("mmap failed"); return 2; }
         g_ring_lo = (uintptr_t)ring;
-        g_ring_hi = g_ring_lo + RING_N * stride * 4u;
+        g_ring_hi = g_ring_lo + RING_N * words * 4u;
         /* four antennas, one FM tone each with its own phase and level, plus noise */
-        for (unsigned k = 0; k < RING_N; ++k) {
-            for (unsigned w = 0; w < stride; ++w) {
+        for (unsigned k = 0; k < RING_N * words / 2u; ++k) {
+            for (unsigned w = 0; w < 2; ++w) {
                 uint32_t word = 0;
                 for (unsigned a = 0; a < 2; ++a) {
                     unsigned ant = (w & 1u) * 2u + a;
@@ -95,7 +97,7 @@ int main(void)
                             - amp + (int)(rnd() % 7u) - 3;
                     word |= ((uint32_t)(uint8_t)(int8_t)i | (uint32_t)(uint8_t)(int8_t)q << 8) << (16u * a);
                 }
-                ring[k * stride + w] = word;
+                ring[k * 2u + w] = word;
             }
         }
         memset(g_job, 0, sizeof(*g_job));
@@ -110,6 +112,7 @@ int main(void)
         uint64_t pw[BLOCKS] = {0}, ref_pw[BLOCKS] = {0};
         struct quad_state one = {0};
         uint32_t ref_prev = 0;
+        unsigned chunks = 0, kept = 0, age = 0;
         unsigned pos = 1000u, ref_pos = 1000u;
         rk_cp_begin();
         for (unsigned b = 0; b < BLOCKS; ++b) {
@@ -121,35 +124,63 @@ int main(void)
                 if (!rk_cp_push((uint32_t)(uintptr_t)ring, RING_N, &pos, want, stride, fm[b] + done, &pw[b])) {
                     printf("push failed b=%u done=%u\n", b, done); return 1;
                 }
+                const struct quad_state was = one;
                 ref_pw[b] += quad8_iq_ring(&one, ring, RING_N, &ref_pos, iq, want, stride) >> 8;
                 quad_iq16_phase(iq, ref[b] + done, want, &ref_prev);
+                {   /* weights never serve more than two blocks, and only Full keeps them at all */
+                    const int same = !memcmp(was.weights, one.weights, sizeof was.weights) &&
+                                     !memcmp(was.noise, one.noise, sizeof was.noise);
+                    age = same ? age + want : want;
+                    chunks += want >= 32u;
+                    kept += want >= 32u && same;
+                    if (age > (mode == 5 ? 2048u : 1024u + 31u)) { printf("mode %u: weights %u samples old\n", mode, age); bad++; }
+                }
                 done += want;
                 if (pos != ref_pos) { printf("position %u != %u\n", pos, ref_pos); bad++; }
             }
-            if (!rk_cp_drain(&pw[b])) { printf("drain failed b=%u\n", b); return 1; }
+            if (!rk_cp_drain(g_cp.pending, &pw[b])) { printf("drain failed b=%u\n", b); return 1; }
             if (memcmp(fm[b], ref[b], BLOCK) || pw[b] != ref_pw[b]) {
                 printf("stride %u block %u differs (power %llu vs %llu)\n", stride, b,
                        (unsigned long long)pw[b], (unsigned long long)ref_pw[b]);
                 bad++;
             }
         }
+        if (mode == 5 ? kept < chunks / 3u : kept) { printf("mode %u: %u of %u chunks kept\n", mode, kept, chunks); bad++; }
         {   /* the scene must give a real FM signal, not a constant */
             unsigned seen[256] = {0}, kinds = 0;
             for (unsigned k = 0; k < BLOCK; ++k) kinds += !seen[fm[3][k]]++;
             if (kinds < 16) { printf("stride %u: only %u FM values\n", stride, kinds); bad++; }
         }
+        /* the queue filled ahead, as at High and Full, gives the same FM as one chunk at a time */
+        static uint8_t ahead[RK_CP_SLOTS * 2][1024], one_by_one[RK_CP_SLOTS * 2][1024];
+        uint64_t pa = 0, po = 0;
+        const unsigned from = pos;
+        rk_cp_begin();
+        for (unsigned k = 0, taken = 0; taken < RK_CP_SLOTS * 2u; ++taken) {
+            for (; k < RK_CP_SLOTS * 2u && g_cp.pending < RK_CP_SLOTS; ++k)
+                if (!rk_cp_submit((uint32_t)(uintptr_t)ring, RING_N, &pos, 1024u, stride, ahead[k])) {
+                    puts("submit failed"); return 1;
+                }
+            if (!rk_cp_drain(1u, &pa)) { puts("ahead drain failed"); return 1; }
+        }
+        pos = from;
+        rk_cp_begin();
+        for (unsigned k = 0; k < RK_CP_SLOTS * 2u; ++k)
+            if (!rk_cp_push((uint32_t)(uintptr_t)ring, RING_N, &pos, 1024u, stride, one_by_one[k], &po) ||
+                !rk_cp_drain(g_cp.pending, &po)) { puts("one by one failed"); return 1; }
+        if (memcmp(ahead, one_by_one, sizeof ahead) || pa != po) { printf("stride %u: ahead differs\n", stride); bad++; }
         /* a stop with a job still running, then a new stream: the push waits for the CP */
         rk_cp_push((uint32_t)(uintptr_t)ring, RING_N, &pos, 1024u, stride, fm[0], &pw[0]);
         rk_cp_stop();
         rk_cp_begin();
         uint64_t p2 = 0;
         if (!rk_cp_push((uint32_t)(uintptr_t)ring, RING_N, &pos, 1024u, stride, fm[0], &p2) ||
-            !rk_cp_drain(&p2) || !p2) { puts("restart failed"); bad++; }
+            !rk_cp_drain(1u, &p2) || !p2) { puts("restart failed"); bad++; }
         /* a refused job (ring outside the allowed range) fails the stream */
         rk_cp_begin();
         uint64_t p3 = 0;
         if (!rk_cp_push((uint32_t)g_ring_hi, RING_N, &pos, 1024u, stride, fm[0], &p3) ||
-            rk_cp_drain(&p3)) { puts("refusal not reported"); bad++; }
+            rk_cp_drain(1u, &p3)) { puts("refusal not reported"); bad++; }
         g_quit = 1;
         pthread_join(cp, NULL);
         printf("stride %u: %u blocks\n", stride, BLOCKS);

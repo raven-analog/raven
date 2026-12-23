@@ -36,9 +36,10 @@ static uint8_t phase(uint32_t cur, uint32_t prev)
 {
     uint32_t im = smusdx(prev, cur), re = smuad(prev, cur);
     uint32_t m = (im ^ (uint32_t)((int32_t)im >> 31)) | (re ^ (uint32_t)((int32_t)re >> 31));
-    unsigned sh = (m ? (unsigned)__builtin_clz(m) : 32u) - 1u;
-    uint32_t y = (im << sh) >> 26, x = (re << sh) >> 26;
-    return quad_angle[x | (y << 6)];
+    unsigned sh = (m ? (unsigned)__builtin_clz(m) : 32u) - 1u;   /* redundant sign bits */
+    unsigned down = sh <= 26u ? 26u - sh : 31u;                  /* tiny products: their signs only */
+    int32_t y = (int32_t)im >> down, x = (int32_t)re >> down;
+    return quad_angle[(y + 32) * 64 + x + 32];
 }
 
 /* The combine (quad8_iq, quad8_iq_avg): one combined IQ16 word per sample; _avg first takes

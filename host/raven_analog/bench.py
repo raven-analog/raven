@@ -88,7 +88,8 @@ def summarize(snapshots):
     keys = COUNTERS + (("video0",) if all("video0" in s for s in snapshots) else ())
     totals = {key: sum(delta(a[key], b[key]) for a, b in zip(snapshots, snapshots[1:])) for key in keys}
     for key in ("gap_jobs", "jobs_evicted", "beam_fields", "beam_misses",
-                "beam_late_stripes", "beam_panel_syncs", "beam_overflow"):
+                "beam_late_stripes", "beam_panel_syncs", "beam_overflow", "beam_lost_phase",
+                "beam_lost_signal", "beam_lost_clock", "beam_lost_covered", "beam_lost_stall"):
         if all(key in s for s in snapshots):
             totals[key] = sum(delta(a[key], b[key]) for a, b in zip(snapshots, snapshots[1:]))
     meters = {}

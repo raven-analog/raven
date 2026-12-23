@@ -14,28 +14,34 @@ static inline uint32_t abs32(int32_t x)
     return (uint32_t)(x < 0 ? -x : x);
 }
 
+/* sum + b's product with conj(a): real and imaginary part. As builtins, so the compiler knows
+ * their latency and can order the loops around them. */
+static inline int32_t add_dot(int32_t sum, uint32_t a, uint32_t b)
+{
+#if defined(__ARM_FEATURE_DSP)
+    return __builtin_arm_smlad((int32_t)a, (int32_t)b, sum);
+#else
+    return sum + i_part(a) * i_part(b) + q_part(a) * q_part(b);
+#endif
+}
+
+static inline int32_t add_cross(int32_t sum, uint32_t a, uint32_t b)
+{
+#if defined(__ARM_FEATURE_DSP)
+    return __builtin_arm_smlsdx((int32_t)a, (int32_t)b, sum);
+#else
+    return sum + i_part(a) * q_part(b) - q_part(a) * i_part(b);
+#endif
+}
+
 static inline int32_t dot(uint32_t a, uint32_t b)
 {
 #if defined(__ARM_FEATURE_DSP)
-    int32_t result;
-    __asm__("smuad %0, %1, %2" : "=r"(result) : "r"(a), "r"(b));
-    return result;
+    return __builtin_arm_smuad((int32_t)a, (int32_t)b);
 #else
-    return i_part(a) * i_part(b) + q_part(a) * q_part(b);
+    return add_dot(0, a, b);
 #endif
 }
-
-static inline int32_t cross(uint32_t a, uint32_t b)
-{
-#if defined(__ARM_FEATURE_DSP)
-    int32_t result;
-    __asm__("smusdx %0, %1, %2" : "=r"(result) : "r"(a), "r"(b));
-    return result;
-#else
-    return i_part(a) * q_part(b) - q_part(a) * i_part(b);
-#endif
-}
-
 
 /* The input is below 2^25. Newton steps start from a power-of-two ceiling. */
 static uint32_t root(uint32_t value)
@@ -59,7 +65,7 @@ static uint32_t quad_weights_probes(struct quad_state *state, uint32_t probes[QU
 static uint32_t quad_seed(struct quad_state *state)
 {
     if (!(state->weights[0] | state->weights[1] | state->weights[2] | state->weights[3]))
-        state->weights[0] = 8192;
+        state->weights[0] = 8191;
     return 0;
 }
 
@@ -141,14 +147,15 @@ correlate3(uint32_t cov[4][4], uint32_t probes[QUAD_POINTS][4], unsigned a0, uns
            unsigned a1, unsigned b1, unsigned a2, unsigned b2)
 {
     int32_t r0 = 0, i0 = 0, r1 = 0, i1 = 0, r2 = 0, i2 = 0;
+#pragma clang loop unroll_count(2)
     for (unsigned k = 0; k < QUAD_POINTS; ++k) {
         const uint32_t *p = probes[k];
-        r0 += dot(p[b0], p[a0]);
-        i0 += cross(p[b0], p[a0]);
-        r1 += dot(p[b1], p[a1]);
-        i1 += cross(p[b1], p[a1]);
-        r2 += dot(p[b2], p[a2]);
-        i2 += cross(p[b2], p[a2]);
+        r0 = add_dot(r0, p[b0], p[a0]);
+        i0 = add_cross(i0, p[b0], p[a0]);
+        r1 = add_dot(r1, p[b1], p[a1]);
+        i1 = add_cross(i1, p[b1], p[a1]);
+        r2 = add_dot(r2, p[b2], p[a2]);
+        i2 = add_cross(i2, p[b2], p[a2]);
     }
     r0 >>= 12; i0 >>= 12; r1 >>= 12; i1 >>= 12; r2 >>= 12; i2 >>= 12;
     cov[b0][a0] = pack(r0, i0); cov[a0][b0] = pack(r0, -i0);
@@ -196,6 +203,7 @@ static uint32_t quad_weights_probes(struct quad_state *state, uint32_t probes[QU
     /* antenna outer, probe inner: the two sums stay in registers (the same sums, mod 2^32) */
     for (unsigned a = 0; a < 4; ++a) {
         uint32_t pw = 0, fo = 0;
+#pragma clang loop unroll_count(4)
         for (unsigned k = 0; k < POINTS; ++k) {
             uint32_t word = probes[k][a];
             /* peak_input is at most 0x7fff, so gain_shift >= 16.
@@ -312,8 +320,8 @@ static uint32_t quad_weights_probes(struct quad_state *state, uint32_t probes[QU
             /* four terms of at most 2 * 2^14 * 2^11 */
             re[a] = im[a] = 0;
             for (unsigned b = 0; b < 4; ++b) {
-                re[a] += dot(cov[b][a], joint[b]);
-                im[a] += cross(cov[b][a], joint[b]);
+                re[a] = add_dot(re[a], cov[b][a], joint[b]);
+                im[a] = add_cross(im[a], cov[b][a], joint[b]);
             }
         }
         noise_scale(re, im, gain);
@@ -322,8 +330,8 @@ static uint32_t quad_weights_probes(struct quad_state *state, uint32_t probes[QU
     int32_t align_q = 0;
     for (unsigned a = 0; a < 4; ++a) {
         uint32_t candidate = pack(re[a], im[a]);
-        align_i += dot(candidate, state->weights[a]);
-        align_q += cross(candidate, state->weights[a]);
+        align_i = add_dot(align_i, candidate, state->weights[a]);
+        align_q = add_cross(align_q, candidate, state->weights[a]);
     }
     uint32_t peak = abs32(align_i) | abs32(align_q);
     if (peak) {
@@ -346,11 +354,14 @@ static uint32_t quad_weights_probes(struct quad_state *state, uint32_t probes[QU
     if (!norm)
         return level;
 
-    // Truncate magnitudes before restoring sign so sum(abs(weights)) <= 8192.
+    // Truncate magnitudes before restoring sign so sum(abs(weights)) <= 8192. A chain that has it
+    // all gets 8191: quad8_iq needs four times a weight in 16 bits.
     uint32_t scale = (8192u << 16) / norm;
     for (unsigned a = 0; a < 4; ++a) {
         int32_t real = (int32_t)((abs32(re[a]) * scale) >> 16);
         int32_t imag = (int32_t)((abs32(im[a]) * scale) >> 16);
+        real -= real >> 13;
+        imag -= imag >> 13;
         state->weights[a] = pack(re[a] < 0 ? -real : real, im[a] < 0 ? -imag : imag);
     }
     return level;
@@ -377,10 +388,31 @@ void quad8_lanes(const uint32_t weights[4], uint32_t lanes[5])
     lanes[4] = (uint32_t)(uint16_t)re | ((uint32_t)(uint16_t)im << 16);
 }
 
+#if !defined(__arm__)
+/* Portable reference for the M7 two-phase kernel. Every 3 consecutive
+ * records A,B,C produce samples at 0.25 and 1.75, then 3.25, 4.75 ... */
+void quad8_iq_high(const uint32_t *rec, uint32_t *out, unsigned n,
+                   const uint32_t lanes[5], uint32_t *previous)
+{
+    for (unsigned i = 0; i < n; i += 2, rec += 6) {
+        uint32_t pair[4];
+        int8_t *dst = (int8_t *)pair;
+        const int8_t *src = (const int8_t *)rec;
+        for (unsigned j = 0; j < 8; ++j) {
+            dst[j] = (3 * src[j] + src[8+j]) >> 2;
+            dst[8+j] = (3 * src[16+j] + src[8+j]) >> 2;
+        }
+        quad8_iq(pair, out+i, 2, lanes, previous);
+    }
+}
+#endif
+
 uint64_t quad8_iq_ring(struct quad_state *state, const uint32_t *ring, unsigned ring_n,
                        unsigned *position, uint32_t *out, unsigned samples, unsigned stride_words)
 {
     unsigned pos = *position;
+    unsigned hold = stride_words & QUAD_HOLD;
+    stride_words &= ~(unsigned)QUAD_HOLD;
     uint64_t power = 0;
     uint32_t lanes[5];
     for (unsigned done = 0; done < samples;) {
@@ -390,9 +422,22 @@ uint64_t quad8_iq_ring(struct quad_state *state, const uint32_t *ring, unsigned 
         if (count > ring_n - pos)
             count = ring_n - pos;
         const uint32_t *rec = ring + pos * stride_words;
-        uint32_t level = quad8_weights(state, rec, count, stride_words);
+        /* A 12-byte effective stride is not an IQ record boundary.
+         * Probe the original 8-byte records, never split the antenna pairs. */
+        uint32_t level = state->level;
+        if (hold && state->held && state->held + count <= 2u * QUAD_BLOCK) {
+            state->held += count;
+        } else {
+            level = stride_words == 3
+                ? quad8_weights(state, rec, count * 3u / 2u, 2u)
+                : quad8_weights(state, rec, count, stride_words);
+            state->level = level;
+            state->held = count >= QUAD_POINTS ? count : 0;   /* fewer: nothing was estimated */
+        }
         quad8_lanes(state->weights, lanes);
-        if (stride_words == 4)
+        if (stride_words == 3)
+            quad8_iq_high(rec, out + done, count, lanes, &state->previous);
+        else if (stride_words == 4)
             quad8_iq_avg(rec, out + done, count, lanes, &state->previous);
         else
             quad8_iq(rec, out + done, count, lanes, &state->previous);
@@ -444,8 +489,7 @@ unsigned quad8_stride_from_cycles(uint32_t bytes, uint32_t cycles, uint32_t cpt)
  * the samples and stay small at any gain short of clipping, while the low bytes look uniform;
  * in IQ8X4 every byte is a sample. Also reject repeated compact records, a lane that never
  * changes and two chains that are always identical. A 16-byte record (stride 4) is bw=5's
- * 30.72 Msps: two consecutive samples (upstream tinkerglass averages them; the kernel here
- * takes the first), or a duplicate; both pass. rk_analogd streams at bw=4 (stride 2). */
+ * 30.72 Msps: two consecutive samples, or a duplicate; both pass. rk_analogd streams at bw=4 (stride 2). */
 /* Why the last call refused (0: it accepted), for the hook's refusal status: 1 stride, 2 repeated
  * records, 3 + b lane b constant, 11 no signal, 12 + a antenna a's I/Q apart, 16 + p two chains
  * identical; quad8_layout_high = the strongest lane's sum of |byte| over the records. */

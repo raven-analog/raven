@@ -99,9 +99,63 @@ In v0.1.05 the reader wakes the demod thread with a futex on publication.
 Set `/dev/raven-analog/low_latency_jobs` to `0` before starting the daemon
 to compare with the 250 us polling loop. Independently, set
 `/dev/raven-analog/short_blocks` to `0` to compare with legacy 32 KiB transfers.
-Verify `usb_block_bytes` is 16384 with a matching hook and 32768 on legacy.
-At 15.36 MS/s the payload takes 1.065 ms vs 2.131 ms to collect. Measure CPU,
-gaps and CP overruns because the shorter transfers double the block rate.
+The N3 uses 8 KiB. On the G3, **Receiver > Experimental > USB blocks**
+(`usb_kib` in `analog.conf`) offers 16 (default), 8 and 4 KiB. Changing it
+restarts the stream. The `short_blocks` file overrides the menu (1 = 16,
+2 = 8, 3 = 4 KiB). Check `usb_block_bytes` for the negotiated size. A 4 KiB
+request falls back to 8, 16 or 32 KiB according to the radio's capabilities.
+At 15.36 MS/s, collecting the payload takes 1.065, 0.531 or 0.265 ms at
+16, 8 or 4 KiB. Full sampling takes one size up (32, 16 or 8 KiB), so a block
+keeps its time. Each halving doubles the block rate. Compare CPU, CP overruns,
+`st_gap_overrun`, frame rate and backlog at 20 MHz before reducing the margin.
+### G3 experimental sampling and resolution
+
+Use a matched daemon, viewer and radio build. The shared NV12 slots now
+hold up to 1600 × 288 pixels. File previews and the OSD remain 640 × 360.
+Change **Receiver > Experimental > Sampling**, **Resolution** or
+**Deinterlacing**. BACK then asks to restart Analog.
+**Later** keeps the running settings until Analog opens again. Start at 16 KiB USB,
+1.2 ms margin and 800 px with deinterlacing off for a fixed-width comparison.
+
+| Sampling | FM_S8 output | Widths in pixels |
+| --- | --- | --- |
+| Standard (default) | 15.36 MS/s | 640 (default), 704, 720, 768, 800 |
+| High | 20.48 MS/s | Standard plus 960, 1024 |
+| Full | 30.72 MS/s | High plus 1152, 1280, 1440, 1600 |
+
+High and Full require G3, 20 MHz and a verified 30.72 MS/s IQ8X4 stream.
+High uses quarter-phase linear interpolation of each group of three IQ
+records before the weighted MACs. This short filter can alias high-frequency
+noise. Full runs the single-record kernel on every record. Neither mode
+guarantees extra optical detail or real-time throughput. Check the same
+resolution chart for contrast, false colour and aliasing at all three rates.
+
+Check `input_hz`, `sampling_requested`, `sampling_fallback`, `decode_width`
+and `st_gap_overrun` in analog.status. Compare measured USB sample counts
+per second and cp-status against Standard, including CP cycles, AP phase
+time, overruns, field rate, stripe deadlines and CPU. At 600 MHz the
+1024-output budgets are 40k, 30k and 20k cycles respectively. Confirm
+Standard on a 10 MHz switch and N3 at 640 without experimental controls.
+Check both standards and aspect ratios, right edge, scan preview and OSD.
+
+A rate refusal or three consecutive 100 ms windows with gaps, empty
+blocks, dropped/skipped blocks or shed fields latches Standard until
+reopening Analog. Check Diagnostics for the fallback indicator. The
+session keeps its output width to avoid changing stride under live
+readers. Wider output then interpolates the Standard stream. If the
+viewer remains overloaded, reopen at 800 px or less. Verify the saved
+preference survives the fallback.
+
+Adaptive deinterlacing is off by default. It reuses opposite-field luma
+only in live bilinear stripes after both parities repeat with stable
+16-pixel groups. The older lines are about 16.7 ms (NTSC) or 20 ms (PAL)
+old. Check fine stationary lines, fast pans, alternating patterns, broken
+sync, progressive sources and retunes for combing and ghosts. Chroma,
+whole-field presentation and urgent causal stripes stay single-field.
+The decoder still emits 240/288 rows per field. No panel timing changes.
+
+Test NTSC and PAL at 1.2 ms first, then lower **Scanout margin** one step
+at a time. Watch for late rows, tearing and changes in p99 under fades.
 Check `busy_skipped` in view.stats while testing VIDEO0 contention. A busy
 field gets one retry only if a buffer returns within 2 ms.
 (Since C4 there is no job queue: the name is kept, and `jobs_evicted` and
@@ -127,7 +181,7 @@ exercise a lower stock row. Toggle the option off for the baseline.
 ### Goggles block queue (latency)
 
 Every 16 KiB block waiting in the daemon's ring before the sync stage takes it is
-about 1.07 ms of delay on the screen. `analog.status` reports, per second,
+about 1.07 ms of delay on the screen (8 KiB: 0.53 ms, 4 KiB: 0.26 ms). `analog.status` reports, per second,
 `st_queue_age_avg_us` / `st_queue_age_max_us` (USB arrival to the sync stage)
 and `st_queue_blocks_max`; `bench.status` has the totals since start
 (`queue_age_*`, shown by `bench.py` under `pipeline_timings.queue_age`). When
@@ -357,6 +411,10 @@ Compare optical p50/p95/p99 against v0.1.03 at the same screen position.
 Start with stable PAL/NTSC inputs and check `beam_fields`, `beam_late_stripes`,
 `beam_misses`, `beam_panel_syncs`, `beam_panel_hz_milli`, `beam_lead_us`,
 `beam_skew_ppm_x100`, `beam_field_ns` and `beam_overflow` with telemetry enabled.
+With PhaseLock also check `beam_lost_*` (why the race stopped) and, in the status,
+`st_beam_age_p50_us` and `st_beam_age_p99_us`: a steady picture has p99 close to p50.
+`st_usb_late_p50_us`, `_p95_us` and `_p99_us` show how much later than the promptest
+block the others arrive. PhaseLock waits for the worst of these in every field.
 A zero `beam_fields` count means the experiment did not complete a raced field.
 Measure optical delay at the top, middle and bottom of the picture. Verify
 cache visibility, field integrity, repeated retune, loss and reacquisition,

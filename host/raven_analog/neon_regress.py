@@ -552,6 +552,11 @@ def objdump() -> str:
     for c in (shutil.which("llvm-objdump"), "C:/Program Files/LLVM/bin/llvm-objdump.exe"):
         if c and Path(c).exists():
             return c
+    try:                                   # the NDK ships one next to its clang
+        for c in ndk_clang().parent.glob("llvm-objdump*"):
+            return str(c)
+    except SystemExit:
+        pass
     raise SystemExit("llvm-objdump not found (install LLVM)")
 
 
