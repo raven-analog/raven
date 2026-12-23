@@ -20,6 +20,51 @@
  * request 16 KiB (RK_FM_CAP_SHORT_BLOCK), 8 KiB or, on a capable G3, 4 KiB. */
 #define RK_FM_SHORT_BLOCK_FLAG (1u << 22)
 #define RK_FM_TINY_BLOCK_FLAG  (1u << 23)
+/* Rate flags require a G3 hook and a verified 30.72 MS/s IQ8X4 ring.
+ * Each accepted stream still carries one signed phase byte per output. */
+#define RK_FM_CAP_SAMPLING (1u << 21)
+#define RK_FM_HIGH_FLAG (1u << 25)
+#define RK_FM_FULL_FLAG (1u << 26)
+#define RK_FM_RATE_MASK (RK_FM_HIGH_FLAG | RK_FM_FULL_FLAG)
+static inline uint32_t rk_fm_rate(uint32_t modes)
+{
+    return modes & RK_FM_FULL_FLAG ? 30720000u : modes & RK_FM_HIGH_FLAG ? 20480000u : 15360000u;
+}
+
+/* Ring bytes per output, averaged over an aligned CP job. Zero refuses
+ * a stale bandwidth choice or a request with conflicting mode bits. */
+static inline unsigned rk_fm_stride(unsigned probe_words, unsigned modes, int g3)
+{
+    unsigned rate = modes & RK_FM_RATE_MASK;
+    if (!rate) return probe_words * 4u;
+    if (!g3 || probe_words != 4u || rate == RK_FM_RATE_MASK) return 0;
+    return rate == RK_FM_HIGH_FLAG ? 12u : 8u;
+}
+#define RK_FM_STATUS_RATE 0xe0000013u
+
+static inline uint32_t rk_fm_select_rate(unsigned choice, uint32_t caps, int bw20, int fallback)
+{
+    if (!bw20 || fallback || !(caps & RK_FM_CAP_SAMPLING)) return 0u;
+    return choice == 1u ? RK_FM_HIGH_FLAG : choice == 2u ? RK_FM_FULL_FLAG : 0u;
+}
+
+/* Main thread only. Count transport gaps and overload, excluding RF
+ * fades fenced out by the receiver. An isolated burst may recover. */
+struct rk_sampling_guard {
+    uint64_t since;
+    uint32_t gaps, blocks, strikes;
+};
+static inline int rk_sampling_overloaded(struct rk_sampling_guard *g, uint64_t now_ms,
+                                         uint32_t gaps, uint32_t blocks)
+{
+    if (now_ms - g->since < 100u) return 0;
+    int bad = gaps != g->gaps || blocks != g->blocks;
+    g->since = now_ms;
+    g->gaps = gaps;
+    g->blocks = blocks;
+    g->strikes = bad ? g->strikes + 1u : 0u;
+    return g->strikes >= 3u;
+}
 #define RK_FM_4K_BLOCK_FLAG    (1u << 24)
 #define RK_FM_CAP_4K_BLOCK     (1u << 20)
 #define RK_FM_CAP_SHORT_BLOCK  32768u

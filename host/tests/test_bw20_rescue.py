@@ -23,6 +23,25 @@ def test_bw20_needs_the_choice_and_the_capability(tmp_path):
 
 int main(void) {
     assert(RK_FM_CAP_BW20 == 2048u);
+    unsigned cap = RK_FM_CAP_SAMPLING;
+    assert(!rk_fm_select_rate(2, 0, 1, 0) && !rk_fm_select_rate(2, cap, 0, 0));
+    assert(!rk_fm_select_rate(1, cap, 1, 1) && !rk_fm_select_rate(3, cap, 1, 0));
+    const unsigned hz[] = {15360000, 20480000, 30720000};
+    for (unsigned i = 0; i < 3; ++i) {
+        unsigned mode = rk_fm_select_rate(i, cap, 1, 0);
+        unsigned stride = rk_fm_stride(4, mode, 1);
+        assert(rk_fm_rate(mode) == hz[i] && stride * hz[i] == 245760000u);
+        assert(737280u % (stride * 8u) == 0u);
+        if (i) assert(!rk_fm_stride(2, mode, 1) && !rk_fm_stride(4, mode, 0));
+    }
+    assert(!rk_fm_stride(4, RK_FM_RATE_MASK, 1));
+    struct rk_sampling_guard g = {0};
+    assert(!rk_sampling_overloaded(&g, 100, 100, 0));
+    assert(!rk_sampling_overloaded(&g, 200, 100, 0));
+    assert(!rk_sampling_overloaded(&g, 300, 200, 0));
+    assert(!rk_sampling_overloaded(&g, 400, 200, 1));
+    assert(!rk_sampling_overloaded(&g, 401, 200, 2));
+    assert(rk_sampling_overloaded(&g, 500, 200, 2));
 
     /* 20 MHz only when the user chose it and the profile qualifies. */
     assert(rk_bw_code(RK_BW_MODE_10M, 0) == RK_BW_CODE_10M);
@@ -129,7 +148,7 @@ int main(void) {
     assert(quad8_layout_matches((const uint32_t *)g_ring, 4u) == 1);
 
     /* 3. Verify quad8_iq_ring supports 20 MHz stride=4 (quad8_iq_avg path) and rk_cp_serve
-     *    validates stride bounds cleanly (rejecting invalid stride=3, accepting 2/4 bounds). */
+     *    validates stride bounds cleanly (rejecting invalid stride=5, accepting 2/3/4 bounds). */
     struct quad_state st = {0};
     unsigned pos = 0u;
     uint32_t *out32 = (uint32_t *)g_out;
@@ -146,7 +165,7 @@ int main(void) {
         .ring_n = 1024u,
         .position = 0u,
         .count = 256u,
-        .stride = 3u,
+        .stride = 5u,
         .out_slot = 0u,
     };
     rk_cp_serve(&bad_job, &st, 0x732f0000u, 0x733a4000u);

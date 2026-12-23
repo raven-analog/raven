@@ -722,7 +722,8 @@ void rk_cvbs_set_nv12_target(int (*target)(const struct rk_cvbs_line *l, uint8_t
 
 unsigned rk_cvbs_set_width(unsigned width)
 {
-    if (!g_nv12_target || (width != 704 && width != 720 && width != 768 && width != 800))
+    if (!g_nv12_target || (width != 704 && width != 720 && width != 768 && width != 800 &&
+        width != 960 && width != 1024 && width != 1152 && width != 1280 && width != 1440 && width != 1600))
         width = CVBS_OUT_W;
     g_decode_width = (int)width;
     return width;
@@ -982,8 +983,8 @@ static inline uint32_t rk_fx_level(int32_t acc, const struct rk_fx_mat *m, int32
 }
 
 /* NEON gather tables (per standard): pixels 8g..8g+7 read their six samples (low and high of
- * the three positions) from lb[base[g] .. base[g] + 24) with one table lookup each. At 15.36 MS/s
- * the six stay within 16 samples (8 pixels + a carrier period), two table registers; `wide`: three. */
+ * the three positions) from lb[base[g] .. base[g] + 32) with one table lookup each. At 15.36 MS/s
+ * the six stay within 16 samples (8 pixels + a carrier period), two table registers. High/Full can use three or four. */
 static struct {
     uint32_t fs;
     int pal, ok, wide;
@@ -1003,9 +1004,10 @@ static void rk_fx_gather_tables(void)
             const int pos[3] = { TX.i0[x], TX.ip[x], TX.in[x] };
             for (int j = 0; j < 3; j++) {
                 for (int h = 0; h < 2; h++) {
-                    int e = pos[j] + h - base;          /* element 0..23 of the window */
-                    if (e < 0 || e > 23 || base + 24 > 2048) TN.ok = 0;
-                    if (e > 15) TN.wide = 1;
+                    int e = pos[j] + h - base;          /* element 0..31 of the window */
+                    if (e < 0 || e > 31 || base + 32 > 2048) TN.ok = 0;
+                    if (e > 23) TN.wide = 2;
+                    else if (e > 15 && !TN.wide) TN.wide = 1;
                     TN.idx[g][2 * j + h][2 * k] = (uint8_t)(2 * e);
                     TN.idx[g][2 * j + h][2 * k + 1] = (uint8_t)(2 * e + 1);
                 }
@@ -1035,7 +1037,11 @@ rk_fx_comb_chroma_v(const int16_t *lb, const int16_t *i0, const int16_t *f0, con
         for (int g = 0; x + 8 <= prefix; g++, x += 8) {
             const uint8_t *w = (const uint8_t *)(lb + TN.base[g]);
             int16x8_t v[6];
-            if (wide) {
+            if (wide == 2) {
+                const uint8x16x4_t t = {{ vld1q_u8(w), vld1q_u8(w + 16), vld1q_u8(w + 32), vld1q_u8(w + 48) }};
+                RK_UNROLL_ALL
+                for (int j = 0; j < 6; j++) v[j] = vreinterpretq_s16_u8(vqtbl4q_u8(t, vld1q_u8(TN.idx[g][j])));
+            } else if (wide) {
                 const uint8x16x3_t t = { { vld1q_u8(w), vld1q_u8(w + 16), vld1q_u8(w + 32) } };
                 RK_UNROLL_ALL
                 for (int j = 0; j < 6; j++) v[j] = vreinterpretq_s16_u8(vqtbl3q_u8(t, vld1q_u8(TN.idx[g][j])));
@@ -1092,7 +1098,8 @@ static void rk_fx_comb_chroma(const int16_t *lb, const int16_t *i0, const int16_
                               int16_t *ycol, int16_t *ccol, int16_t *cp, int16_t *cq, int small)
 {
 #define RK_COMB(W, S) rk_fx_comb_chroma_v(lb, i0, f0, ip, fp, in, fn, prefix, tail, cc, cs, ycol, ccol, cp, cq, W, S)
-    if (TN.wide) RK_COMB(1, 0);
+    if (TN.wide == 2) RK_COMB(2, 0);
+    else if (TN.wide) RK_COMB(1, 0);
     else if (small) RK_COMB(0, 1);
     else RK_COMB(0, 0);
 #undef RK_COMB
@@ -1899,7 +1906,7 @@ struct rk_front_scratch {
 } __attribute__((aligned(64)));
 
 /* What the front leaves for the back (one per line of a worker's batch).
- * Up to ~6.4 KiB per line at 800 pixels: cp/cq are int16_t (|p|,|q| < 2^15) and
+ * Up to ~12.8 KiB per line at 1600 pixels: cp/cq are int16_t (|p|,|q| < 2^15) and
  * short-line subcarrier clamping is represented by (short_x, short_c, short_s) instead of 2.5 KiB. */
 struct rk_front {
     int16_t ya[RK_FIELD_MAX_WIDTH], ccol[RK_FIELD_MAX_WIDTH];       /* comb luma (blank not yet taken off), chroma */
@@ -1918,7 +1925,7 @@ struct rk_front {
 
 #define RK_DECODE_WORKERS_MAX 4
 /* Latency (2026-12-13): a worker takes up to RK_DECODE_BATCH queued lines at once, runs their
- * fronts, waits for its turn once and runs their backs. Four lines per batch, up to 800 pixels per line. */
+ * fronts, waits for its turn once and runs their backs. Four lines per batch, up to 1600 pixels per line. */
 #define RK_DECODE_BATCH 4
 static struct rk_front g_front[RK_DECODE_WORKERS_MAX][RK_DECODE_BATCH] __attribute__((aligned(64)));
 static struct rk_front_scratch g_scratch[RK_DECODE_WORKERS_MAX] __attribute__((aligned(64)));
@@ -3568,7 +3575,7 @@ static void rk_fs_groups(fm_cvbs_demod_t *d, const int16_t *means, uint32_t ng)
 static void rk_fs_run(fm_cvbs_demod_t *d, const uint8_t *p, uint32_t n)
 {
     rk_fx_tables_sync(d, d->sample_rate_hz, d->detected_std == CVBS_STD_PAL);
-    if (!g_fs.a4) {
+    if (!g_fs.a4 || g_fs.k_fs != d->sample_rate_hz) {
         const float pole = 1.0f - d->sync_lpf_alpha;
         g_fs.a4 = rk_fx_round((1.0f - pole * pole * pole * pole) * 32768.0f);
     }

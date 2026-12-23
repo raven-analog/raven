@@ -29,7 +29,18 @@ static inline uint8_t v0_cubic_px(int m, int a, int b, int p, const uint8_t w[4]
 static unsigned v0_src_width = 640u;
 
 /* Horizontal taps for packed video -> 1440 or 1920. Each group of 16 output bytes
- * comes from one bounded vector load. Interleaved chroma uses pair indices. */
+ * uses a 16-byte source window for existing modes. Larger widths can
+ * require two registers, including the 1600 -> 1440 downscale. */
+static inline unsigned v0_window(void) { return v0_src_width > 800u ? 32u : 16u; }
+#ifdef __aarch64__
+static inline uint8x16_t v0_gather(const uint8_t *src, const uint8_t *indices)
+{
+    uint8x16_t idx = vld1q_u8(indices);
+    if (v0_window() == 16u) return vqtbl1q_u8(vld1q_u8(src), idx);
+    uint8x16x2_t table = {{ vld1q_u8(src), vld1q_u8(src+16) }};
+    return vqtbl2q_u8(table, idx);
+}
+#endif
 struct v0_taps {
     uint8_t tap[4][16], weight[4][16];
     unsigned offset;
@@ -57,7 +68,7 @@ static inline void v0_filter_init(struct v0_filter *f, unsigned width)
                 int a = pos / (2 * dest);
                 if (!i) {
                     int first = (a > 0 ? a - 1 : 0) * step;
-                    t->offset = first < (int)v0_src_width - 16 ? first : (int)v0_src_width - 16;
+                    t->offset = first < (int)v0_src_width - (int)v0_window() ? first : (int)v0_src_width - (int)v0_window();
                 }
                 uint8_t w[4];
                 v0_cubic((double)(pos % (2 * dest)) / (2 * dest), w);
@@ -132,9 +143,8 @@ static inline void v0_horizontal(const struct v0_filter *f, const uint8_t *in,
         const struct v0_taps *t = &f->taps[uv][x / 16];
         const uint8_t *src = in + t->offset;
 #ifdef __aarch64__
-        uint8x16_t s = vld1q_u8(src);
-        uint8x16_t a = vqtbl1q_u8(s, vld1q_u8(t->tap[0])), b = vqtbl1q_u8(s, vld1q_u8(t->tap[1]));
-        uint8x16_t c = vqtbl1q_u8(s, vld1q_u8(t->tap[2])), d = vqtbl1q_u8(s, vld1q_u8(t->tap[3]));
+        uint8x16_t a = v0_gather(src, t->tap[0]), b = v0_gather(src, t->tap[1]);
+        uint8x16_t c = v0_gather(src, t->tap[2]), d = v0_gather(src, t->tap[3]);
         vst1q_u8(out + x, V0_CUBIC_NEON(a, b, c, d, vld1q_u8(t->weight[0]), vld1q_u8(t->weight[1]),
                                         vld1q_u8(t->weight[2]), vld1q_u8(t->weight[3]), 6));
 #else
@@ -363,7 +373,7 @@ static inline void v0_resample_cached(const struct v0_filter *f, const uint8_t *
             }
             if (rc) rc->misses++;
             const uint8_t *line = src_base ? (src_base + i*v0_src_width) : (src + (i-first)*v0_src_width);
-            uint8_t detail[800] __attribute__((aligned(64)));
+            uint8_t detail[1600] __attribute__((aligned(64)));
             if (!uv && d_cap) {
                 v0_detail_k(line, detail, d_floor, d_cap);
                 line = detail;
@@ -434,7 +444,7 @@ static inline void v0_bilinear_map_init(struct v0_bilinear_map *map, unsigned wi
         map->uv_q[x] = (uint16_t)((x * (v0_src_width / 2u) * 4u + cw / 2u) / cw);
     map->width = width;
     map->neon_valid = 0;
-    /* A group of 16 outputs must fit in one bounded 16-byte source load.
+    /* A group of 16 outputs must fit in one bounded source window.
      * UV uses pairs, so U and V are gathered from the same pair phase. */
     if (width < 1280u || (width & 15u)) return;
     for (unsigned uv = 0; uv <= 1u; ++uv) {
@@ -443,13 +453,13 @@ static inline void v0_bilinear_map_init(struct v0_bilinear_map *map, unsigned wi
         for (unsigned x = 0; x < width; x += 16u) {
             struct v0_bilinear_taps *tap = &map->taps[uv][x / 16u];
             unsigned first = (q[x / step] >> 2) * step;
-            tap->offset = (uint16_t)(first < (v0_src_width - 16u) ? first : (v0_src_width - 16u));
+            tap->offset = (uint16_t)(first < (v0_src_width - v0_window()) ? first : (v0_src_width - v0_window()));
             for (unsigned i = 0; i < 16u; ++i) {
                 unsigned v = q[(x + i) / step], sx = v >> 2;
                 if (sx >= count) sx = count - 1u;
                 unsigned sx1 = sx + 1u < count ? sx + 1u : sx;
                 unsigned a = sx * step + i % step, b = sx1 * step + i % step;
-                if (a < tap->offset || b < tap->offset || a - tap->offset >= 16u || b - tap->offset >= 16u)
+                if (a < tap->offset || b < tap->offset || a - tap->offset >= v0_window() || b - tap->offset >= v0_window())
                     return; /* unsupported geometry uses scalar reference */
                 tap->a[i] = (uint8_t)(a - tap->offset);
                 tap->b[i] = (uint8_t)(b - tap->offset);
@@ -461,10 +471,51 @@ static inline void v0_bilinear_map_init(struct v0_bilinear_map *map, unsigned wi
     map->neon_valid = 1;
 }
 
+/* The active stripe worker owns this optional history. Keep only the
+ * horizontal luma results, never a pointer into an old canvas slot.
+ * Require both alternating fields to match their own previous parity
+ * before taking the missing half-line from the preceding field. */
+struct v0_history_line {
+    uint32_t field;
+    uint8_t y[1920], still[1920/16];
+    unsigned valid;
+};
+
+struct v0_history {
+    unsigned width, height;
+    struct v0_history_line line[2][288];
+};
+
+static inline void v0_history_put(struct v0_history_line *l, uint32_t gen,
+                                  const uint16_t *src, unsigned width)
+{
+    if (l->valid && l->field == gen) return;
+    int compare = l->valid && gen - l->field == 2u;
+    for (unsigned x = 0; x < width; x += 16) {
+#ifdef __aarch64__
+        uint8x16_t y = vcombine_u8(vrshrn_n_u16(vld1q_u16(src+x), 2),
+                                   vrshrn_n_u16(vld1q_u16(src+x+8), 2));
+        l->still[x/16] = compare && vmaxvq_u8(vabdq_u8(y, vld1q_u8(l->y+x))) <= 10;
+        vst1q_u8(l->y+x, y);
+#else
+        int same = compare;
+        for (unsigned i = x; i < x+16; ++i) {
+            int y = (src[i]+2) >> 2;
+            if (compare && (y - l->y[i] > 10 || l->y[i] - y > 10)) same = 0;
+            l->y[i] = (uint8_t)y;
+        }
+        l->still[x/16] = (uint8_t)same;
+#endif
+    }
+    l->field = gen;
+    l->valid = 1;
+}
+
 /* Two horizontal rows in Q2 (0..1020); never round before vertical
  * interpolation. A pair of adjacent source rows always maps to distinct
  * entries modulo 2. Can be reused across bands of the same field. */
 struct v0_bilinear_rows {
+    struct v0_history *history;
     uint16_t row[2][1920] __attribute__((aligned(64)));
     unsigned tag[2];
     unsigned width, height, uv;
@@ -481,6 +532,7 @@ static inline void v0_bilinear_rows_reset(struct v0_bilinear_rows *rc)
     rc->tag[0] = rc->tag[1] = ~0u;
     rc->gen = 0u;
     rc->src_base = NULL;
+    rc->history = NULL;
     rc->bars = NULL;
 }
 
@@ -504,9 +556,8 @@ static inline void v0_bilinear_horizontal(const struct v0_bilinear_map *map,
 #endif
     for (unsigned x = 0; x < width; x += 16u) {
         const struct v0_bilinear_taps *t = &map->taps[uv][x / 16u];
-        uint8x16_t src = vld1q_u8(in + t->offset);
-        uint8x16_t a = vqtbl1q_u8(src, vld1q_u8(t->a));
-        uint8x16_t b = vqtbl1q_u8(src, vld1q_u8(t->b));
+        uint8x16_t a = v0_gather(in + t->offset, t->a);
+        uint8x16_t b = v0_gather(in + t->offset, t->b);
         uint8x16_t frac = vld1q_u8(t->frac), inv = vsubq_u8(four, frac);
         vst1q_u16(out + x, vmlal_u8(vmull_u8(vget_low_u8(a), vget_low_u8(inv)),
                                    vget_low_u8(b), vget_low_u8(frac)));
@@ -616,6 +667,40 @@ static inline void v0_bilinear_vertical(const uint16_t *a, const uint16_t *b, un
             outs[k][i] = (uint8_t)((a[i] * (4u - w1[k]) + b[i] * w1[k] + 8u) >> 4);
 }
 
+/* Use a Q2 midpoint. Moving groups keep the current field's spatial
+ * midpoint. The two surrounding rows must already be ready. */
+static inline void v0_adaptive_vertical(struct v0_history *hist, uint32_t gen,
+                                        int shift, unsigned r, const uint16_t *a, const uint16_t *b,
+                                        unsigned width, const unsigned *phase, uint8_t *const *out,
+                                        unsigned count)
+{
+    unsigned parity = shift > 0;
+    struct v0_history_line *cur = hist->line[parity] + r;
+    const struct v0_history_line *prev = hist->line[1u-parity] + r + parity;
+    v0_history_put(cur, gen, a, width);
+    v0_history_put(cur+1, gen, b, width);
+    if (!prev->valid || gen - prev->field != 1u) {
+        v0_bilinear_vertical(a, b, width, phase, out, count);
+        return;
+    }
+    uint16_t mid[1920];
+    for (unsigned x = 0; x < width; x += 16) {
+        unsigned k = x/16;
+        int still = cur->still[k] && cur[1].still[k] && prev->still[k];
+        for (unsigned i = x; i < x+16; ++i)
+            mid[i] = still ? prev->y[i]*4u : (a[i]+b[i]) >> 1;
+    }
+    unsigned w[2][V0_BILINEAR_GROUP], n[2] = {0, 0};
+    uint8_t *dst[2][V0_BILINEAR_GROUP];
+    for (unsigned i = 0; i < count; ++i) {
+        unsigned high = phase[i] >= 2u;
+        w[high][n[high]] = (phase[i] & 1u) * 2u;
+        dst[high][n[high]++] = out[i];
+    }
+    if (n[0]) v0_bilinear_vertical(a, mid, width, w[0], dst[0], n[0]);
+    if (n[1]) v0_bilinear_vertical(mid, b, width, w[1], dst[1], n[1]);
+}
+
 static inline const uint16_t *v0_bilinear_get_row(struct v0_bilinear_rows *rows,
                                                   const struct v0_bilinear_map *map,
                                                   const uint8_t *base, unsigned row, unsigned uv)
@@ -699,7 +784,17 @@ static inline void v0_resample_bilinear_with_cache(unsigned out_width, const uin
             }
             const uint16_t *a = v0_bilinear_get_row(rows, map, src_base, r0, uv);
             const uint16_t *b = between ? v0_bilinear_get_row(rows, map, src_base, r1, uv) : a;
-            v0_bilinear_vertical(a, b, out_width, phase, outs, cnt);
+            if (rc && rc->history && !uv && between && r1 != r0 &&
+                (shift == -1 || shift == 1) && (height == 240u || height == 288u)) {
+                struct v0_history *h = rc->history;
+                if (h->width != out_width || h->height != height) {
+                    for (unsigned i = 0; i < 288; ++i)
+                        h->line[0][i].valid = h->line[1][i].valid = 0;
+                    h->width = out_width;
+                    h->height = height;
+                }
+                v0_adaptive_vertical(h, gen, shift, r0, a, b, out_width, phase, outs, cnt);
+            } else v0_bilinear_vertical(a, b, out_width, phase, outs, cnt);
         } else if (uv) {
             unsigned cw = out_width / 2u;
             for (unsigned cx = 0; cx < cw; cx++) {
@@ -774,7 +869,7 @@ static inline void v0_resample_causal(unsigned width, const uint8_t *src,
             if (map && map->width == width && map->neon_valid) {
                 for (unsigned x = 0; x < width; x += 16u) {
                     const struct v0_bilinear_taps *t = &map->taps[uv][x/16u];
-                    vst1q_u8(out+x, vqtbl1q_u8(vld1q_u8(in+t->offset), vld1q_u8(t->nearest)));
+                    vst1q_u8(out+x, v0_gather(in+t->offset, t->nearest));
                 }
             } else
 #endif

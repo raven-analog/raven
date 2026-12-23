@@ -29,8 +29,9 @@ int main(void) {
     rk_preview_feed(&p, block + 1, 1, 2, 17000, 0);
     assert(rk_preview_take(&p, &px, 2, 18000));
     assert(px.y[0] == 16 && px.y[1] == 126 && px.y[2] == 235);
-    assert(px.y[8192] == 16 && px.y[sizeof(px.y)-1] == 126);
+    assert(px.y[8192] == 16 && px.y[sizeof(p.y)-1] == 126);
     for (unsigned i = 0; i < sizeof(px.uv); ++i) assert(px.uv[i] == 128);
+    assert(px.y[sizeof(p.y)] == 0); /* never expand the preview into the wide field tail */
     assert(!rk_preview_take(&p, &px, 2, 19000));
     fill(2, 20000);
     assert(!rk_preview_take(&p, &px, 3, 35000));

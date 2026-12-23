@@ -377,6 +377,25 @@ void quad8_lanes(const uint32_t weights[4], uint32_t lanes[5])
     lanes[4] = (uint32_t)(uint16_t)re | ((uint32_t)(uint16_t)im << 16);
 }
 
+#if !defined(__arm__)
+/* Portable reference for the M7 two-phase kernel. Every 3 consecutive
+ * records A,B,C produce samples at 0.25 and 1.75, then 3.25, 4.75 ... */
+void quad8_iq_high(const uint32_t *rec, uint32_t *out, unsigned n,
+                   const uint32_t lanes[5], uint32_t *previous)
+{
+    for (unsigned i = 0; i < n; i += 2, rec += 6) {
+        uint32_t pair[4];
+        int8_t *dst = (int8_t *)pair;
+        const int8_t *src = (const int8_t *)rec;
+        for (unsigned j = 0; j < 8; ++j) {
+            dst[j] = (3 * src[j] + src[8+j]) >> 2;
+            dst[8+j] = (3 * src[16+j] + src[8+j]) >> 2;
+        }
+        quad8_iq(pair, out+i, 2, lanes, previous);
+    }
+}
+#endif
+
 uint64_t quad8_iq_ring(struct quad_state *state, const uint32_t *ring, unsigned ring_n,
                        unsigned *position, uint32_t *out, unsigned samples, unsigned stride_words)
 {
@@ -390,9 +409,15 @@ uint64_t quad8_iq_ring(struct quad_state *state, const uint32_t *ring, unsigned 
         if (count > ring_n - pos)
             count = ring_n - pos;
         const uint32_t *rec = ring + pos * stride_words;
-        uint32_t level = quad8_weights(state, rec, count, stride_words);
+        /* A 12-byte effective stride is not an IQ record boundary.
+         * Probe the original 8-byte records, never split the antenna pairs. */
+        uint32_t level = stride_words == 3
+            ? quad8_weights(state, rec, count * 3u / 2u, 2u)
+            : quad8_weights(state, rec, count, stride_words);
         quad8_lanes(state->weights, lanes);
-        if (stride_words == 4)
+        if (stride_words == 3)
+            quad8_iq_high(rec, out + done, count, lanes, &state->previous);
+        else if (stride_words == 4)
             quad8_iq_avg(rec, out + done, count, lanes, &state->previous);
         else
             quad8_iq(rec, out + done, count, lanes, &state->previous);
@@ -444,8 +469,7 @@ unsigned quad8_stride_from_cycles(uint32_t bytes, uint32_t cycles, uint32_t cpt)
  * the samples and stay small at any gain short of clipping, while the low bytes look uniform;
  * in IQ8X4 every byte is a sample. Also reject repeated compact records, a lane that never
  * changes and two chains that are always identical. A 16-byte record (stride 4) is bw=5's
- * 30.72 Msps: two consecutive samples (upstream tinkerglass averages them; the kernel here
- * takes the first), or a duplicate; both pass. rk_analogd streams at bw=4 (stride 2). */
+ * 30.72 Msps: two consecutive samples, or a duplicate; both pass. rk_analogd streams at bw=4 (stride 2). */
 /* Why the last call refused (0: it accepted), for the hook's refusal status: 1 stride, 2 repeated
  * records, 3 + b lane b constant, 11 no signal, 12 + a antenna a's I/Q apart, 16 + p two chains
  * identical; quad8_layout_high = the strongest lane's sum of |byte| over the records. */

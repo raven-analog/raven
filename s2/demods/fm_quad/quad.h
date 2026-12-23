@@ -16,8 +16,8 @@ struct quad_state {
 };
 
 /* IQ8X4 (Phase D, g3_1600 only): four chains of native signed 8-bit I/Q, one 8-byte record
- * per sample instant at bw=4 (16 bytes at bw=5: stride 4 words, two samples of which the
- * kernel uses the first). Byte order chain a's I in byte 2a, Q in byte 2a + 1: reported by
+ * per sample instant at bw=4 (at bw=5 there are two records per Standard output,
+ * three per two High outputs, or one per Full output). Byte order chain a's I in byte 2a, Q in byte 2a + 1: reported by
  * upstream tinkerglass (IQP_FMT_IQ8X4, fw 1600, 2026-12-09), not yet seen on our unit.
  * quad8_layout_matches is the gate that rejects anything else seen so far (IQ16 words). */
 enum { QUAD8_RECORD_BYTES = 8 };
@@ -42,10 +42,11 @@ extern int32_t quad8_bias_q8;
 void quad8_lanes(const uint32_t weights[4], uint32_t lanes[5]);
 
 /* n combined samples (Im << 16 | Re, int16) per call into out (4 B each). stride_words 2
- * (bw=4) or 4 (bw=5: each pair's byte-wise mean). Returns the summed probe power. */
+ * (single), 3 (3:2, aligned groups of four outputs), or 4 (pair mean). Returns the summed probe power. */
 uint64_t quad8_iq_ring(struct quad_state *state, const uint32_t *ring, unsigned ring_n,
                        unsigned *position, uint32_t *out, unsigned samples, unsigned stride_words);
 void quad8_iq(const uint32_t *rec, uint32_t *out, unsigned n, const uint32_t lanes[5], uint32_t *previous);
+void quad8_iq_high(const uint32_t *rec, uint32_t *out, unsigned n, const uint32_t lanes[5], uint32_t *previous);
 void quad8_iq_avg(const uint32_t *rec, uint32_t *out, unsigned n, const uint32_t lanes[5], uint32_t *previous);
 /* Demodulate packed I/Q into FM_S8. fm may start at iq for in-place conversion.
  * Carry previous across calls and reset it to zero after a discontinuity. */

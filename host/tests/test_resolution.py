@@ -10,7 +10,7 @@ sys.path.insert(0, str(ROOT / "host"))
 from raven_analog import neon_regress as nr
 
 
-def test_field_widths(tmp_path):
+def test_field_widths(tmp_path, monkeypatch):
     src = tmp_path / "resolution.c"
     exe = tmp_path / ("resolution.exe" if sys.platform == "win32" else "resolution")
     src.write_text(r"""
@@ -24,7 +24,7 @@ def test_field_widths(tmp_path):
 
 static fm_cvbs_demod_t d;
 static unsigned width, height, lines, chroma;
-static uint8_t input[2000000], y[RK_FIELD_MAX_WIDTH+2], uv[RK_FIELD_MAX_WIDTH+2];
+static uint8_t input[4000000], y[RK_FIELD_MAX_WIDTH+2], uv[RK_FIELD_MAX_WIDTH+2];
 
 static int target(const struct rk_cvbs_line *l, uint8_t **py, uint8_t **puv)
 {
@@ -60,9 +60,9 @@ static void scale(unsigned panel)
             if (panel == 1920 && width == 640) break; /* dedicated 3x kernel */
 #endif
             const struct v0_taps *t = &f.taps[plane][g];
-            assert(t->offset + 16 <= width);
+            assert(t->offset + v0_window() <= width);
             for (int k = 0; k < 4; ++k)
-                for (int i = 0; i < 16; ++i) assert(t->tap[k][i] < 16);
+                for (int i = 0; i < 16; ++i) assert(t->tap[k][i] < v0_window());
         }
         unsigned h = height >> plane, end = 1080 >> plane;
         uint8_t *p = plane ? src.uv : src.y;
@@ -82,9 +82,36 @@ static void scale(unsigned panel)
     }
 }
 
+static void adaptive(void)
+{
+    static struct v0_history hist;
+    uint16_t a[32], b[32];
+    uint8_t values[4][32], *out[] = {values[0], values[1], values[2], values[3]};
+    unsigned phase[] = {0, 1, 2, 3};
+    /* Alternating static detail. Opposite fields are offset by half
+     * a line. Require both parities before the missing row is used. */
+    for (unsigned gen = 1; gen <= 6; ++gen) {
+        int upper = gen & 1;
+        for (unsigned x = 0; x < 32; ++x) {
+            a[x] = 4 * (upper ? 20 : 100);
+            b[x] = 4 * (upper ? 80 : 160);
+            if (gen == 5 && x == 0) a[x] = 4*60;
+        }
+        v0_adaptive_vertical(&hist, gen, upper ? -1 : 1, upper ? 1 : 0,
+                             a, b, 32, phase, out, 4);
+        if (gen <= 3) assert(values[2][0] == (upper ? 50 : 130));
+        if (gen == 4) assert(values[2][0] == 20 && values[1][0] == 60 && values[3][0] == 90);
+        if (gen == 5) assert(values[2][0] == 70 && values[2][16] == 160);
+        if (gen == 6) assert(values[2][0] == 130 && values[2][16] == 20);
+    }
+    v0_adaptive_vertical(&hist, 10, 1, 0, a, b, 32, phase, out, 4);
+    assert(values[2][16] == 130); /* gap invalidates history */
+}
+
 int main(int argc, char **argv)
 {
-    assert(argc == 4);
+    adaptive();
+    assert(argc == 5);
     width = atoi(argv[1]);
     int pal = atoi(argv[2]);
     height = pal ? 288 : 240;
@@ -93,9 +120,10 @@ int main(int argc, char **argv)
     unsigned n = fread(input, 1, sizeof input, file);
     assert(n && n < sizeof input);
     fclose(file);
-    fm_cvbs_init(&d, 15360000, 1);
+    unsigned rate = atoi(argv[4]);
+    fm_cvbs_init(&d, rate, 1);
     d.force_std = d.detected_std = pal ? CVBS_STD_PAL : CVBS_STD_NTSC;
-    if (pal) d.nom_line_samples = 983.04f;
+    if (pal) d.nom_line_samples = rate / 15625.0f;
     assert(rk_cvbs_set_width(800) == 640); /* packed fb */
     rk_cvbs_set_nv12_target(target);
     assert(rk_cvbs_set_width(799) == 640);
@@ -120,9 +148,14 @@ int main(int argc, char **argv)
         subprocess.run([*cc, "-target", "aarch64-linux-musl", "-static", "-o", str(arm)],
                        cwd=ROOT, check=True)
         runners.append([qemu, str(arm)])
-    for pal in (False, True):
-        sample = tmp_path / "test.fm8"
-        nr.to_fm_s8(nr.composite(pal, 5)).tofile(sample)
-        for width in (640, 704, 720, 768, 800):
-            for runner in runners:
-                subprocess.run([*runner, str(width), str(int(pal)), str(sample)], check=True)
+    for rate, widths in [(15360000, (640, 704, 720, 768, 800, 1600)),
+                         (20480000, (640, 800, 960, 1024)),
+                         (30720000, (640, 800, 1152, 1280, 1440, 1600))]:
+        monkeypatch.setattr(nr, "FS", rate)
+        monkeypatch.setattr(nr, "DEV_CODES", 3.6e6 * 2.0 / rate * 127.0)
+        for pal in (False, True):
+            sample = tmp_path / "test.fm8"
+            nr.to_fm_s8(nr.composite(pal, 5)).tofile(sample)
+            for width in widths:
+                for runner in runners:
+                    subprocess.run([*runner, str(width), str(int(pal)), str(sample), str(rate)], check=True)

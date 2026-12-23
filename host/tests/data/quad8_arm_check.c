@@ -72,6 +72,25 @@ int main(void){
       if (prev != ref || memcmp(iqa, iqb, len * 4) || iqa[len] != 0xabcdef01u)
         return 1;
     }
+    if (avg) {
+      /* Compare high-rate packed SHADD8 against scalar interpolation
+       * and the independent signed IQ reference, including short jobs. */
+      static uint32_t resampled[2*1024];
+      unsigned len = trial < 33 ? (trial + 1u) * 2u : 1024u;
+      const int8_t *in = (const int8_t *)rec;
+      int8_t *dst = (int8_t *)resampled;
+      for (unsigned k = 0; k < len; ++k)
+        for (unsigned j = 0; j < 8; ++j) {
+          unsigned base = k/2 * 24 + j;
+          dst[8*k+j] = (3 * in[base + (k%2)*16] + in[base+8]) >> 2;
+        }
+      uint32_t prev = 123u, ref = prev;
+      iqa[len] = 0xabcdef01u;
+      quad8_iq_high(rec, iqa, len, lanes, &prev);
+      quad8_iq_ref(resampled, iqb, len, lanes, &ref);
+      if (prev != ref || memcmp(iqa, iqb, len * 4) || iqa[len] != 0xabcdef01u)
+        return 1;
+    }
     unsigned n=N-(trial%5);
     uint32_t p1=0x11112222u, p2=p1;
     if(avg){ quad8_iq_avg(rec,iqa,n,lanes,&p1); quad8_iq_avg_ref(rec,iqb,n,lanes,&p2);} else { quad8_iq(rec,iqa,n,lanes,&p1); quad8_iq_ref(rec,iqb,n,lanes,&p2);}

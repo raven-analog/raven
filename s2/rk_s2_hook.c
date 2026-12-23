@@ -593,12 +593,17 @@ RK_COLD static void fg_look(uint32_t settle_samples)
  * bits 0-6 the samples' gain in dB + FG_GAIN_ZERO. */
 __attribute__((noinline))
 static uint32_t fg_block(uint32_t base, uint32_t ring_base, uint32_t ring_len, uint32_t rd_byte,
-                         uint32_t sb, uint32_t lv, uint32_t n, uint32_t clip_cnt, uint32_t peak_mag)
+                         uint32_t sb, uint32_t lv, uint32_t n, uint32_t clip_cnt, uint32_t peak_mag,
+                         uint32_t wide_rate)
 {
     if (!g_fg.on) return 0u;
     const uint32_t report = 0x80u | (uint32_t)((g_fg.in + FG_GAIN_ZERO) & 0x7f);
     if (g_fg.left > 0) { g_fg.left -= (int32_t)n; return report; }
     g_fg.in = g_fg.db - RK_FG_STEP_DB * g_fg.g.d;
+    /* The gain policy uses a 15.36 MHz clock. Settle above still tracks
+     * actual unread samples. At 20 MHz the ring always fills at 16 B per
+     * reference tick, regardless of the requested output rate. */
+    if (wide_rate) n = n * sb / 16u;
 #if RK_SMARTGAIN_ENABLE
     const int32_t step = rk_smartgain_block_ex(&g_fg.g, n, lv, clip_cnt, peak_mag);
 #else
@@ -989,7 +994,8 @@ struct rk_dma_cursor {
     uint32_t previous, cycles;
 };
 
-static uint64_t rk_dma_observe(struct rk_dma_cursor *cursor, uint32_t sample, uint32_t ring_n)
+static uint64_t rk_dma_observe(struct rk_dma_cursor *cursor, uint32_t sample, uint32_t ring_n,
+                               uint32_t per_tick64)
 {
     uint32_t now = rk_dwt_cycles();
     uint32_t elapsed = now - cursor->cycles;
@@ -997,7 +1003,7 @@ static uint64_t rk_dma_observe(struct rk_dma_cursor *cursor, uint32_t sample, ui
     /* Use the cursor for short polls. Infer extra wraps only when the timebase supports
      * it and the pointer moved. A stalled producer must never manufacture samples. */
     if (sample != cursor->previous && g_prof.cpt >= 64u) {
-        uint32_t elapsed_samples = elapsed / (g_prof.cpt >> 6) * 240u;
+        uint32_t elapsed_samples = elapsed / (g_prof.cpt >> 6) * per_tick64;
         if (elapsed_samples >= ring_n / 2u)
             wraps = rk_stream_wraps(cursor->previous, sample, ring_n, elapsed_samples);
     }
@@ -1149,7 +1155,8 @@ __attribute__((noinline)) static void run_iq_stream_blk(void *dev, uint32_t ant_
 {
     const uint32_t requested_modes = decim & (RK_FM_ASYNC_USB_FLAG | RK_FM_DMA_HALVES_FLAG | RK_FM_BENCH_FLAG |
                                               RK_FM_IQ8X4_FLAG | RK_FM_SHORT_BLOCK_FLAG | RK_FM_TINY_BLOCK_FLAG |
-                                              RK_FM_4K_BLOCK_FLAG);
+                                              RK_FM_4K_BLOCK_FLAG | RK_FM_RATE_MASK);
+    const uint32_t per_tick64 = rk_fm_rate(requested_modes) / 64000u;
     /* one gain for all four receivers, as upstream tinkerglass does for IQ8X4 (hook.c fg_frame) */
     const uint32_t fast = (decim & RK_FM_FAST_GAIN_FLAG) != 0;
     if (ant_sel != 3u || fmt != RK_FMT_FM_S8 || !(decim & RK_FM_IQ8X4_FLAG) || !cfg_ok()) {
@@ -1239,7 +1246,15 @@ __attribute__((noinline)) static void run_iq_stream_blk(void *dev, uint32_t ant_
             }
             return;
         }
-        sb = stride * 4u;
+        sb = rk_fm_stride(stride, requested_modes,
+                          g_cfg.layout == LAYOUT_G3 && REG32(g_cfg.slot[2]) == 5u);
+        if (!sb) {
+            struct odji_rsp fail = { ODJI_MAGIC, CMD_IQ_STREAM_BLK, RK_FM_STATUS_RATE, 0u };
+            dump_stop(base);
+            rk_cache_off();
+            if (!continuous) (void)usb_send_all(dev, (const uint8_t *)&fail, sizeof(fail));
+            return;
+        }
         ring_n = ring_len / sb;
         cursor.previous = offset / sb;
         cursor.cycles = rk_dwt_cycles();
@@ -1309,7 +1324,7 @@ __attribute__((noinline)) static void run_iq_stream_blk(void *dev, uint32_t ant_
             }
             uint32_t wr_s = (wr - ring_base) / sb;
             if (wr_s != cursor.previous) dma_tick = XTASK_GET_TICK();
-            uint64_t wnow = rk_dma_observe(&cursor, wr_s, ring_n);
+            uint64_t wnow = rk_dma_observe(&cursor, wr_s, ring_n, per_tick64);
             uint64_t backlog = wnow - rd_abs;
             if (backlog * sb > g_prof.max_backlog_bytes)
                 g_prof.max_backlog_bytes = (uint32_t)(backlog * sb);
@@ -1395,7 +1410,7 @@ __attribute__((noinline)) static void run_iq_stream_blk(void *dev, uint32_t ant_
             uint32_t clip_cnt = clip_w >> 16, peak_mag = clip_w & 0xffffu;
             uint32_t clip_byte = clip_cnt > 255u ? 255u : clip_cnt;
             uint32_t fg_byte = fast ? fg_block(base, ring_base, ring_len, rd_pos * sb, sb, lv, nin,
-                                               clip_cnt, peak_mag) : 0u;
+                                               clip_cnt, peak_mag, requested_modes & RK_FM_RATE_MASK) : 0u;
             h->cvr = (h->cvr & 0x0000ffffu) | (clip_byte << 16) | (fg_byte << 24);
         }
 
@@ -1572,6 +1587,7 @@ RK_COLD static void rk_sdr_task(void *arg)
             if (RK_GAIN_CHAINS != 0u && RK_SEARCH_BR != 0u) info[2] |= RK_FM_CAP_FAST_GAIN << 8;
             /* 20 MHz pair-averaged IQ8X4 path is only qualified/advertised on G3 layout. */
             if (g_cfg.layout == LAYOUT_G3) info[2] |= (RK_FM_CAP_BW20 | RK_FM_CAP_4K_BLOCK) << 8;
+            if (g_cfg.layout == LAYOUT_G3) info[2] |= RK_FM_CAP_SAMPLING << 8;
             info[3] = XTASK_GET_TICK();
             memcpy(&info[4], k_profile_id, 32);
             send_rsp(opened, CMD_INFO, ST_OK, info, sizeof(info));

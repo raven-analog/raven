@@ -10,10 +10,11 @@
 
 #define RK_CANVAS_WIDTH 640u
 #define RK_CANVAS_HEIGHT 360u
-/* Same slot ABI. A packed 800 x 288 PAL field occupies exactly the space
- * of the 640 x 360 preview. The OSD and file canvas always stay 640 wide. */
-#define RK_FIELD_MAX_WIDTH 800
-_Static_assert(RK_FIELD_MAX_WIDTH * 288u <= RK_CANVAS_WIDTH * RK_CANVAS_HEIGHT, "field capacity");
+/* Shared NV12 storage is sized for the widest PAL field. The daemon
+ * checks the exact mapping size. File previews and OSD stay 640 x 360. */
+#define RK_FIELD_MAX_WIDTH 1600
+#define RK_FIELD_BYTES (RK_FIELD_MAX_WIDTH * 288u)
+_Static_assert(RK_FIELD_BYTES >= RK_CANVAS_WIDTH * RK_CANVAS_HEIGHT, "preview capacity");
 #define RK_CANVAS_MAGIC 0x5244534fu
 #define RK_NV12_MAGIC 0x3231564eu
 /* decoder working field + prev hold + published front + whole-field pin + beam zero-copy pin */
@@ -107,8 +108,8 @@ struct rk_canvas_frame {
 };
 
 struct rk_nv12_pixels {
-    uint8_t y[RK_CANVAS_WIDTH * RK_CANVAS_HEIGHT];
-    uint8_t uv[RK_CANVAS_WIDTH * (RK_CANVAS_HEIGHT / 2u)];
+    uint8_t y[RK_FIELD_BYTES];
+    uint8_t uv[RK_FIELD_BYTES / 2u];
 };
 
 /* Only bridge a single missing NV12 pair between two complete original

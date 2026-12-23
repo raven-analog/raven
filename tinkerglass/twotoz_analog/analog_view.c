@@ -296,6 +296,17 @@ static int receiver_mode(enum demod_choice *choice, int *tune_error)
 }
 
 static char receiver_error[192];
+static int session_sampling;
+static int session_deinterlace;
+
+/* Workers are mutually exclusive. Bind and invalidate history before
+ * starting the selected worker, never during a stripe. */
+static void start_history(struct v0_bilinear_rows *rows)
+{
+    static struct v0_history hist;
+    hist.width = 0;
+    rows->history = session_deinterlace ? &hist : NULL;
+}
 
 static int request_receiver(const char *command)
 {
@@ -448,7 +459,8 @@ static pid_t start_installed_receiver(struct menu_start *start)
         if (canvas_fd >= 0 && fcntl(canvas_fd, F_SETFD, 0) == 0 && fcntl(canvas_event, F_SETFD, 0) == 0)
             execl(daemon_path, "rk_analogd", "--ipc", RK_ANALOG_IPC, "--live",
                   "--canvas-fd", canvas_arg, "--canvas-event", event_arg,
-                  "--decode-width", width_arg, (char *)NULL);
+                  "--decode-width", width_arg, "--sampling",
+                  session_sampling == 2 ? "2" : session_sampling == 1 ? "1" : "0", (char *)NULL);
         execl(daemon_path, "rk_analogd", "--ipc", RK_ANALOG_IPC, "--live", (char *)NULL);
         dprintf(STDERR_FILENO, "exec rk_analogd failed (errno %d)\n", errno);
         _exit(127);
@@ -964,6 +976,7 @@ static void start_jit_mode(struct v0_jit_state *jit)
     if (!V0.active || !shared_canvas) return;
     v0_restore_panel_mode();
     v0_jit_start(jit, &shared_canvas->jit);
+    start_history(&jit->bilin_cache[0]);
     jit->frames = shared_canvas->frames;
     if (canvas_event >= 0 && v0_jit_worker_start(jit, canvas_event, &shared_canvas->jit,
                                                  &shared_canvas->beam, &shared_canvas->front) == 0)
@@ -981,6 +994,7 @@ static void start_beam_mode(struct v0_beam_state *beam, unsigned fixed_height, i
     stop_beam_mode(beam);
     if (mode <= 0 || mode >= 3 || !V0.active || !shared_canvas) return;
     v0_beam_start_mode(beam, fixed_height, mode, margin_us, &shared_canvas->beam);
+    start_history(&beam->scale_cache[0]);
     beam->frames = shared_canvas->frames;
     if (canvas_event >= 0 && v0_beam_worker_start(beam, canvas_event,
                                                   &shared_canvas->beam, &shared_canvas->front) == 0)
@@ -1012,7 +1026,9 @@ static int run_video0_loop(struct menu_start *start, int lock_fd)
     rk_conf_t session;
     (void)rk_conf_load(&session);
     /* One geometry for this viewer, its daemon and all their workers. */
-    v0_src_width = (unsigned)session.decode_width;
+    v0_src_width = (unsigned)rk_session_width(&session);
+    session_deinterlace = session.deinterlace;
+    session_sampling = session.rf_bw ? session.sampling : 0;
     unsigned fixed_height = session.low_latency == RK_LAT_PHASELOCK ? (session.std == 2 ? 288u : 240u) : 0u;
     int use_beam = fixed_height ? RK_LAT_BEAM : session.low_latency;
     struct v0_standard_watch standard = {0};

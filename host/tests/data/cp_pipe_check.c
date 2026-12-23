@@ -77,14 +77,14 @@ int main(void)
     int bad = 0;
     g_job = low_alloc(4096);
     g_out = (uintptr_t)low_alloc(2 * RK_CP_SLOT_BYTES);
-    for (unsigned stride = 2; stride <= 4; stride += 2) {
+    for (unsigned stride = 2; stride <= 4; ++stride) {
         uint32_t *ring = low_alloc(RING_N * stride * 4u);
         if (!g_job || !g_out || !ring) { puts("mmap failed"); return 2; }
         g_ring_lo = (uintptr_t)ring;
         g_ring_hi = g_ring_lo + RING_N * stride * 4u;
         /* four antennas, one FM tone each with its own phase and level, plus noise */
-        for (unsigned k = 0; k < RING_N; ++k) {
-            for (unsigned w = 0; w < stride; ++w) {
+        for (unsigned k = 0; k < RING_N * stride / 2u; ++k) {
+            for (unsigned w = 0; w < 2; ++w) {
                 uint32_t word = 0;
                 for (unsigned a = 0; a < 2; ++a) {
                     unsigned ant = (w & 1u) * 2u + a;
@@ -95,7 +95,7 @@ int main(void)
                             - amp + (int)(rnd() % 7u) - 3;
                     word |= ((uint32_t)(uint8_t)(int8_t)i | (uint32_t)(uint8_t)(int8_t)q << 8) << (16u * a);
                 }
-                ring[k * stride + w] = word;
+                ring[k * 2u + w] = word;
             }
         }
         memset(g_job, 0, sizeof(*g_job));

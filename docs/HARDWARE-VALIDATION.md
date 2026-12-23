@@ -107,15 +107,50 @@ request falls back to 8, 16 or 32 KiB according to the radio's capabilities.
 At 15.36 MS/s, collecting the payload takes 1.065, 0.531 or 0.265 ms at
 16, 8 or 4 KiB. Each halving doubles the block rate. Compare CPU, CP overruns,
 `st_gap_overrun`, frame rate and backlog at 20 MHz before reducing the margin.
-On G3, change **Receiver > Experimental > Resolution** and reopen Analog.
-Check that `decode_width` reports the saved value (640 by default, 704, 720,
-768 or 800). The choice sets the decoded samples per active line. Fields
-remain 240 lines for NTSC and 288 for PAL. The panel mode stays unchanged.
-Compare each width against 640 with the same source, bandwidth and margin.
-Check the right edge, colour alignment, 4:3 and 16:9, OSD, retuning and
-signal recovery, including the 640 × 360 scan preview. Record frame rate,
-late stripes, dropped fields and decoder CPU time in JIT and PhaseLock.
-Confirm N3 still uses 640 and has no resolution control.
+### G3 experimental sampling and resolution
+
+Use a matched daemon, viewer and radio build. The shared NV12 slots now
+hold up to 1600 × 288 pixels. File previews and the OSD remain 640 × 360.
+Change **Receiver > Experimental > Sampling**, **Resolution** or
+**Deinterlacing**, then close and reopen Analog. Start at 16 KiB USB,
+1.2 ms margin and 800 px with deinterlacing off for a fixed-width comparison.
+
+| Sampling | FM_S8 output | Widths in pixels |
+| --- | --- | --- |
+| Standard (default) | 15.36 MS/s | 640 (default), 704, 720, 768, 800 |
+| High | 20.48 MS/s | Standard plus 960, 1024 |
+| Full | 30.72 MS/s | High plus 1152, 1280, 1440, 1600 |
+
+High and Full require G3, 20 MHz and a verified 30.72 MS/s IQ8X4 stream.
+High uses quarter-phase linear interpolation of each group of three IQ
+records before the weighted MACs. This short filter can alias high-frequency
+noise. Full runs the single-record kernel on every record. Neither mode
+guarantees extra optical detail or real-time throughput. Check the same
+resolution chart for contrast, false colour and aliasing at all three rates.
+
+Check `input_hz`, `sampling_requested`, `sampling_fallback`, `decode_width`
+and `st_gap_overrun` in analog.status. Compare measured USB sample counts
+per second and cp-status against Standard, including CP cycles, AP phase
+time, overruns, field rate, stripe deadlines and CPU. At 600 MHz the
+1024-output budgets are 40k, 30k and 20k cycles respectively. Confirm
+Standard on a 10 MHz switch and N3 at 640 without experimental controls.
+Check both standards and aspect ratios, right edge, scan preview and OSD.
+
+A rate refusal or three consecutive 100 ms windows with gaps, empty
+blocks, dropped/skipped blocks or shed fields latches Standard until
+reopening Analog. Check Diagnostics for the fallback indicator. The
+session keeps its output width to avoid changing stride under live
+readers. Wider output then interpolates the Standard stream. If the
+viewer remains overloaded, reopen at 800 px or less. Verify the saved
+preference survives the fallback.
+
+Adaptive deinterlacing is off by default. It reuses opposite-field luma
+only in live bilinear stripes after both parities repeat with stable
+16-pixel groups. The older lines are about 16.7 ms (NTSC) or 20 ms (PAL)
+old. Check fine stationary lines, fast pans, alternating patterns, broken
+sync, progressive sources and retunes for combing and ghosts. Chroma,
+whole-field presentation and urgent causal stripes stay single-field.
+The decoder still emits 240/288 rows per field. No panel timing changes.
 
 Test NTSC and PAL at 1.2 ms first, then lower **Scanout margin** one step
 at a time. Watch for late rows, tearing and changes in p99 under fades.

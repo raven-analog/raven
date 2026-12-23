@@ -540,7 +540,11 @@ static s32 rms_to_dbm(float rms)
 }
 
 /* ------------------------------------------------------------------ capture + DSP */
-#define SAMPLE_RATE 15360000u
+/* Rate and decoder change together only after the previous stream drains.
+ * The viewer keeps the session width, including on a rate fallback. */
+static u32 g_sample_hz = 15360000u;
+static u32 g_sampling, g_sampling_flags, g_sampling_fallback, g_sampling_epoch;
+static struct rk_sampling_guard g_sampling_guard;
 
 static fm_cvbs_demod_t g_demod;
 static int g_demod_init;
@@ -1288,7 +1292,7 @@ static int gain_frame(u32 code, u32 ns, int now, u32 clip_cnt)
 {
     if (now == GAIN_NONE || !ns) return now;
     int to = rk_smartagc_window_update(&G, ns, code, clip_cnt, now,
-                                        GAIN_MIN, GAIN_MAX, SAMPLE_RATE);
+                                        GAIN_MIN, GAIN_MAX, g_sample_hz);
     if (to < now && (code >= RK_SG_HARD || clip_cnt >= RK_SG_CLIP_HARD))
         g_gain_fast++;
     return to;
@@ -1587,7 +1591,10 @@ static void reader_main(void)
         while (next && r >= 0) {
             r = stream_request(&reader, ++req_no, &next);
             if (r == 1) {
-                if ((ld_acq(&g_stream_reject) & 0xff0000ffu) == RK_FM_STATUS_LAYOUT) {
+                if (ld_acq(&g_stream_reject) == RK_FM_STATUS_RATE) {
+                    st_rel(&g_sampling_fallback, 1u);
+                    sti(&g_stream_want, 0);
+                } else if ((ld_acq(&g_stream_reject) & 0xff0000ffu) == RK_FM_STATUS_LAYOUT) {
                     /* the probe found no usable IQ8X4 window (silent antennas, no signal yet,
                      * DMA not running): keep the hook and the session, try again in a second */
                     st_rel(&g_quad_retries, ld_acq(&g_quad_retries) + 1u);
@@ -1896,8 +1903,7 @@ static void usb_late_add(u64 first_sample, u64 rx_us, int restart)
 {
     static s64 best, next;
     static u32 n;
-    _Static_assert(SAMPLE_RATE == 15360000, "25 / 384 us a sample");
-    const s64 d = (s64)rx_us - (s64)(first_sample * 25u / 384u);
+    const s64 d = (s64)rx_us - (s64)(first_sample * 25u / (g_sample_hz / 40000u));
     if (restart || !n) { best = next = d; n = 0u; }
     if (d < best) best = d;
     if (d < next) next = d;
@@ -1979,7 +1985,7 @@ static void rec_block(const u32 *h, const u8 *data, u32 ns)
 static void demod_main(void)
 {
     u64 next_abs = 0;
-    u32 cur_req = 0, rd = g_sr;
+    u32 cur_req = 0, rd = g_sr, epoch = 0;
     int pend_begin = 1;
     u32 pend_gap = 0;
     u32 fed = rk_cvbs_feed_count();
@@ -2011,11 +2017,11 @@ static void demod_main(void)
         const u32 block_bytes = rk_fm_block_bytes(ld_acq(&g_stream_modes));
         const u32 sb_skip = g_sb_skip_override
             ? g_sb_skip
-            : rk_fm_budget_blocks(g_sb_skip_us, block_bytes, SAMPLE_RATE, 2u, SB_N / 2u);
+            : rk_fm_budget_blocks(g_sb_skip_us, block_bytes, g_sample_hz, 2u, SB_N / 2u);
         const u32 sb_keep = g_sb_skip_override
             ? g_sb_keep
-            : rk_fm_budget_blocks(g_sb_keep_us, block_bytes, SAMPLE_RATE, 2u, sb_skip / 2u ? sb_skip / 2u : 1u);
-        const u32 sb_shed = rk_fm_budget_blocks(g_sb_shed_us, block_bytes, SAMPLE_RATE, 4u, SB_N / 2u);
+            : rk_fm_budget_blocks(g_sb_keep_us, block_bytes, g_sample_hz, 2u, sb_skip / 2u ? sb_skip / 2u : 1u);
+        const u32 sb_shed = rk_fm_budget_blocks(g_sb_shed_us, block_bytes, g_sample_hz, 4u, SB_N / 2u);
         g_sb_skip = sb_skip;
         g_sb_keep = sb_keep;
 
@@ -2043,7 +2049,7 @@ static void demod_main(void)
             u64 first_rx = g_sring_rx_us[rd % SB_N], last_rx = g_sring_rx_us[(w - 1u) % SB_N];
             u64 span = first_rx && last_rx >= first_rx ? last_rx - first_rx : 0u;
             __atomic_add_fetch(&g_sk_events, 1u, __ATOMIC_RELAXED);
-            if (span * 2u < (u64)(w - rd - 1u) * 1064u) __atomic_add_fetch(&g_sk_burst, 1u, __ATOMIC_RELAXED);
+            if (span * 2u * g_sample_hz < (u64)(w - rd - 1u) * (block_bytes - SB_HDR) * 1000000u) __atomic_add_fetch(&g_sk_burst, 1u, __ATOMIC_RELAXED);
             max_u32(&g_sk_span_max_us, span);
             count_work(&st_skipped, w - sb_keep - rd);
             rd = w - sb_keep;
@@ -2070,8 +2076,18 @@ static void demod_main(void)
             }
             continue;
         }
+        /* A new rate can restart at any absolute index, even next_abs. */
+        u32 generation = ld_acq(&g_sampling_epoch);
+        if (generation != epoch) {
+            epoch = generation;
+            pend_begin = 1;
+            pend_gap = 0;
+            next_abs = ab;
+            g_sig_ref_q9 = g_sig_seen = 0;
+            rk_beam_skew_init(&g_beam_skew, 0);
+        }
         if (ab != next_abs) {                     /* a restart or a known gap */
-            if (ab < next_abs || ab - next_abs > 15360000u) {
+            if (ab < next_abs || ab - next_abs > g_sample_hz) {
                 if (cur_req) count_work(&st_resync, 1u);
                 pend_begin = 1;
                 g_sig_ref_q9 = 0;
@@ -2105,7 +2121,7 @@ static void demod_main(void)
         u64 rx_us = g_sring_rx_us[slot % SB_N];
         if (rx_us) usb_late_add(ab, rx_us, pend_begin);
         if (g_beam_enabled && rx_us &&
-            rk_beam_skew_add(&g_beam_skew, (double)ns * (1000000.0 / (double)SAMPLE_RATE), (double)rx_us) &&
+            rk_beam_skew_add(&g_beam_skew, (double)ns * (1000000.0 / (double)g_sample_hz), (double)rx_us) &&
             g_shared_canvas) {
             __atomic_store_n(&g_shared_canvas->beam.skew_ppm_x100, rk_beam_skew_ppm_x100(&g_beam_skew),
                              __ATOMIC_RELAXED);
@@ -2207,7 +2223,7 @@ static void apply_std(u32 std) /* 0 auto (demod decides), 1 NTSC, 2 PAL */
     g_demod.force_std = std == 2u ? CVBS_STD_PAL : CVBS_STD_NTSC;
     if ((u32)g_demod.detected_std != std) {
         g_demod.detected_std = g_demod.force_std;
-        g_demod.nom_line_samples = (float)SAMPLE_RATE / (std == 2u ? 15625.0f : 15734.2657f);
+        g_demod.nom_line_samples = (float)g_sample_hz / (std == 2u ? 15625.0f : 15734.2657f);
     }
 }
 
@@ -2909,7 +2925,7 @@ static void write_bench_status(void)
     p = p_str(p, "\nmonotonic_ms="); p = p_u64(p, now_ms());
     p = p_str(p, "\nmode="); p = p_str(p, S.mode == MODE_ANALOG ? "analog" : "inactive");
     p = p_str(p, "\nstream="); p = p_u64(p, (u64)(g_threads_up && ldi(&g_stream_want)));
-    p = p_str(p, "\ninput_hz="); p = p_u64(p, SAMPLE_RATE);
+    p = p_str(p, "\ninput_hz="); p = p_u64(p, g_sample_hz);
     p = p_str(p, "\nfrequency_mhz="); p = p_u64(p, S.freq_mhz);
     /* Phase A: always the direct native-height slot path; no stage copy. Kept for the bench report. */
     p = p_str(p, "\ndirect_field=2\nnative_height=1\nstage_frame_copy_bytes=0");
@@ -3080,6 +3096,16 @@ static char *p_s2prof(char *p)
     return p;
 }
 
+static u32 sampling_losses(void)
+{
+    return ld_acq(&g_rx_empty) + ld_acq(&st_drops) + ld_acq(&st_skipped) + ld_acq(&st_shed);
+}
+
+static u32 sampling_gaps(void)
+{
+    return ld_acq(&st_gap_overrun) + ld_acq(&st_gap_other);
+}
+
 static void write_status(void)
 {
     static u32 last_published, last_submitted, last_windows, last_prefetches;
@@ -3087,7 +3113,7 @@ static void write_status(void)
     static u32 last_blocks, last_fields, last_drops, last_resync, last_rx_away, last_gap_overrun;
     static u32 last_gap_away, last_gap_other, last_shed, last_req_err, last_skipped;
     /* Each scan entry can use five frequency digits, a signed 16-bit level and separators. */
-    char buf[4608 + MAX_SCAN * sizeof("65535:-32768,")], *p = buf;
+    char buf[4800 + MAX_SCAN * sizeof("65535:-32768,")], *p = buf;
     p = p_str(p, "mode="); p = p_str(p, S.mode == MODE_ANALOG ? "analog" : (S.mode == MODE_SCANNING ? "scanning" : "digital"));
     p = p_str(p, "\ndemod=");
     p = p_str(p, ldi(&g_quad_failed) ? "unavailable" : "quadversity");
@@ -3160,6 +3186,10 @@ static void write_status(void)
     p = p_str(p, "\nst_gap_away="); p = p_u64(p, work_delta(&st_gap_away, &last_gap_away));
     p = p_str(p, "\nst_gap_other="); p = p_u64(p, work_delta(&st_gap_other, &last_gap_other));
     p = p_str(p, "\nantenna_policy=quadfusion");
+    p = p_str(p, "\ninput_hz="); p = p_u64(p, g_sample_hz);
+    p = p_str(p, "\nsampling_requested="); p = p_u64(p, g_sampling);
+    p = p_str(p, "\nsampling_fallback="); p = p_u64(p, ld_acq(&g_sampling_fallback));
+    p = p_str(p, "\ndecode_width="); p = p_u64(p, g_field_width);
     p = p_str(p, "\nbw_mhz="); p = p_u64(p, g_bw_cur == RK_BW_CODE_20M ? 20u : (g_bw_cur == RK_BW_CODE_10M ? 10u : 0u));
     p = p_str(p, "\nbw20_bridged_pairs="); p = p_u64(p, ld_acq(&g_bridged_pairs));
     if (g_shared_canvas) {
@@ -3691,6 +3721,7 @@ int c_main(int argc, char **argv)
         }
         else if (streq(argv[i], "--help")) { usage(); return 0; }
         else if (streq(argv[i], "--freq") && i + 1 < argc) { start_freq = parse_u32(argv[++i], NULL); }
+        else if (streq(argv[i], "--sampling") && i + 1 < argc) { g_sampling = parse_u32(argv[++i], NULL); }
         else if (streq(argv[i], "--decode-width") && i + 1 < argc) { decode_width = parse_u32(argv[++i], NULL); }
         else if (streq(argv[i], "--canvas-fd") && i + 1 < argc) { canvas_fd = (int)parse_u32(argv[++i], NULL); }
         else if (streq(argv[i], "--canvas-event") && i + 1 < argc) { g_canvas_event = (int)parse_u32(argv[++i], NULL); }
@@ -3777,9 +3808,16 @@ int c_main(int argc, char **argv)
             /* continuous stream: the threads do the work, the main thread draws */
             static u32 seen_seq, rendered_seq, seen_epoch;
             static u64 last_render, last_field_ms;
-            if (!g_demod_init) {
-                fm_cvbs_init(&g_demod, SAMPLE_RATE, (int)S.color); g_demod_init = 1; }
-            if (S.std_mode) apply_std(S.std_mode);
+            if (g_sampling_flags && ldi(&g_stream_want) &&
+                rk_sampling_overloaded(&g_sampling_guard, t, sampling_gaps(), sampling_losses()))
+                st_rel(&g_sampling_fallback, 1u);
+            if (g_sampling_flags && ld_acq(&g_sampling_fallback)) {
+                if (pause_video() != 0) continue;
+                reset_video();
+                g_sampling_flags = 0;
+                out_str("Sampling: returning to Standard for this session\n");
+            }
+            if (g_demod_init && S.std_mode) apply_std(S.std_mode);
             if (!ldi(&g_stream_want) && !ldi(&g_reader_busy) &&
                 t >= __atomic_load_n(&g_quad_retry_at, __ATOMIC_ACQUIRE)) {
                 u32 caps = hook_caps();
@@ -3796,7 +3834,24 @@ int c_main(int argc, char **argv)
                  * the drains relative to 16 KiB, and at 20 MHz the Sparrow2 has the least room for them. */
                 int blocks = !g_bw20_cap ? 2 : g_usb_kib == 4 ? 3 : g_usb_kib == 8 ? 2 : 1;
                 if (g_short_blocks >= 0) blocks = g_short_blocks;
-                st_rel(&g_stream_modes, g_s2_bench_modes | rk_fm_block_mode(caps, blocks));
+                int wide = g_canvas_viewer && g_bw20_cap && g_bw_cur == RK_BW_CODE_20M;
+                if (wide && g_sampling && !(caps & RK_FM_CAP_SAMPLING))
+                    st_rel(&g_sampling_fallback, 1u);
+                u32 flags = rk_fm_select_rate(g_sampling, caps, wide, ld_acq(&g_sampling_fallback));
+                if (g_demod_init && g_sample_hz != rk_fm_rate(flags)) {
+                    if (pause_video() != 0) continue;
+                    reset_video();
+                }
+                g_sampling_flags = flags;
+                if (!g_demod_init) {
+                    g_sample_hz = rk_fm_rate(flags);
+                    fm_cvbs_init(&g_demod, g_sample_hz, (int)S.color);
+                    g_demod_init = 1;
+                    if (S.std_mode) apply_std(S.std_mode);
+                    __atomic_add_fetch(&g_sampling_epoch, 1u, __ATOMIC_RELEASE);
+                }
+                g_sampling_guard = (struct rk_sampling_guard){t, sampling_gaps(), sampling_losses(), 0};
+                st_rel(&g_stream_modes, g_s2_bench_modes | rk_fm_block_mode(caps, blocks) | flags);
                 if (g_agc_src.have && !g_agc_src.sent) {
                     struct odji_rsp rsp;
                     u32 e = 0;

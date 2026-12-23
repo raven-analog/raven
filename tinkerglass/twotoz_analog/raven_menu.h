@@ -225,7 +225,9 @@ static void vm_sync_conf(struct view_menu *vm)
     vm->m.lock_ppm = vm->conf.lock_ppm;
     vm->m.usb_kib = vm->conf.usb_kib;
     vm->m.margin_us = vm->conf.margin_us;
-    vm->m.decode_width = vm->conf.decode_width;
+    vm->m.deinterlace = vm->conf.deinterlace;
+    vm->m.sampling = vm->conf.rf_bw ? vm->conf.sampling : 0;
+    vm->m.decode_width = rk_session_width(&vm->conf);
 }
 
 /* --- actions ---------------------------------------------------------------------------- */
@@ -522,6 +524,9 @@ static void vm_load_diag(struct view_menu *vm)
         }
     }
     d->req_err = rk_kv_int(buf, "st_req_err", 0);
+    d->input_hz = rk_kv_int(buf, "input_hz", 0);
+    d->fallback = rk_kv_int(buf, "sampling_fallback", 0);
+    d->lost_samples = rk_kv_int(buf, "st_gap_overrun", 0) + rk_kv_int(buf, "st_gap_other", 0);
     d->drops = rk_kv_int(buf, "st_drops", 0);
     d->shed = rk_kv_int(buf, "st_shed", 0);
     d->uptime_s = rk_kv_int(buf, "uptime_s", 0);
@@ -560,6 +565,8 @@ static void vm_rx_change(struct view_menu *vm, int dir)
     case RAVEN_RX_RF_BW:
         vm->conf.rf_bw = !vm->conf.rf_bw;
         vm->m.rf_bw = vm->conf.rf_bw;
+        vm->m.sampling = vm->conf.rf_bw ? vm->conf.sampling : 0;
+        vm->m.decode_width = rk_session_width(&vm->conf);
         snprintf(cmd, sizeof cmd, "set-bw %s\n", rk_rf_bw_name(vm->conf.rf_bw));
         vm_rx_send(cmd);
         break;
@@ -588,9 +595,15 @@ static void vm_exp_key(struct view_menu *vm, enum vm_key k)
     }
     if (vm->exp_sel == RAVEN_EXP_LOCK_PPM) {
         vm->m.lock_ppm = vm->conf.lock_ppm = rk_lock_ppm_next(vm->conf.lock_ppm, k == VM_LEFT ? -1 : 1);
+    } else if (vm->exp_sel == RAVEN_EXP_DEINTERLACE) {
+        vm->m.deinterlace = vm->conf.deinterlace = !vm->conf.deinterlace;
+    } else if (vm->exp_sel == RAVEN_EXP_SAMPLING) {
+        if (!vm->conf.rf_bw) return;
+        vm->m.sampling = vm->conf.sampling = (vm->conf.sampling + (k == VM_LEFT ? 2 : 1)) % 3;
+        vm->m.decode_width = vm->conf.decode_width = rk_session_width(&vm->conf);
     } else if (vm->exp_sel == RAVEN_EXP_RESOLUTION) {
         vm->m.decode_width = vm->conf.decode_width =
-            rk_resolution_next(vm->conf.decode_width, k == VM_LEFT ? -1 : 1);
+            rk_sampling_width(vm->m.sampling, vm->m.decode_width, k == VM_LEFT ? -1 : 1);
     } else if (vm->exp_sel == RAVEN_EXP_MARGIN) {
         vm->m.margin_us = vm->conf.margin_us = rk_margin_next(vm->conf.margin_us, k == VM_LEFT ? -1 : 1);
     } else {

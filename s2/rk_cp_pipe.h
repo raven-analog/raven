@@ -42,7 +42,7 @@ static inline void rk_cp_serve(struct rk_cp_job *job, struct quad_state *fusion,
     unsigned pos = job->position, count = job->count, stride = job->stride;
     uintptr_t ring = job->ring;
     uint32_t ring_n = job->ring_n, slot = job->out_slot;
-    unsigned valid = (stride == 2u || stride == 4u) && count && count <= QUAD_BLOCK &&
+    unsigned valid = (stride == 2u || stride == 3u || stride == 4u) && count && count <= QUAD_BLOCK &&
                      count <= ring_n && pos < ring_n && !((pos | count | ring_n) & 3u) &&
                      ring >= ring_lo && ring < ring_hi &&
                      ring_n <= (ring_hi - ring) / (stride * 4u) && slot < 2u;

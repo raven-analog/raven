@@ -17,9 +17,23 @@
 // Exact for any |b| <= 16383; quad8_lanes makes at most |b| <= 128.
 .macro sample8 cur, avg=0
     .if \avg
+    .if \avg == 2
+    // High left phase. A + (A+B)/2, halved. Keep B for the next load.
+    ldrd r10, r11, [r0, #8]
+    ldrd r8, r9, [r0], #8
+    shadd8 r10, r10, r8
+    shadd8 r11, r11, r9
+    .elseif \avg == 3
+    // High right phase. C + (B+C)/2, halved. Advance to next triple.
+    ldrd r8, r9, [r0, #8]
+    ldrd r10, r11, [r0], #16
+    shadd8 r10, r10, r8
+    shadd8 r11, r11, r9
+    .else
     // 20 MHz: the byte-wise mean of the two 8-byte records of a 16-byte step (as quad8_copy)
     ldrd r10, r11, [r0, #8]
     ldrd r8, r9, [r0], #16
+    .endif
     shadd8 r8, r8, r10
     shadd8 r9, r9, r11
     // Start the low pair's MACs around the independent high pair extracts.
@@ -141,4 +155,29 @@
 .endm
 kernel_iq quad8_iq, 0
 kernel_iq quad8_iq_avg, 1
+
+// High always receives a multiple of four outputs (rk_cp_serve).
+.p2align 3
+.global quad8_iq_high
+.type quad8_iq_high, %function
+.thumb_func
+quad8_iq_high:
+    push.w {r4-r11, lr}
+    mov lr, r2
+    ldr r8, [r3, #16]
+    ldm r3, {r4-r7}
+    sxth r12, r8
+    lsl.w r12, r12, #6
+    asr.w r2, r8, #16
+    lsl.w r2, r2, #6
+.Lhigh:
+    pld [r0, #144]
+    sample8 r3, 2
+    sample8 r3, 3
+    subs lr, lr, #2
+    bne .Lhigh
+    ldr r12, [sp, #36]
+    str r3, [r12]
+    pop.w {r4-r11, pc}
+.size quad8_iq_high, .-quad8_iq_high
 .section .note.GNU-stack,"",%progbits

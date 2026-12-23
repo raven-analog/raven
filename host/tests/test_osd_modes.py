@@ -63,10 +63,18 @@ int main(void) {
     /* Experimental PhaseLock trim: 200 by default, 100..300 in steps of 25 */
     rk_conf_parse(&c, NULL); assert(c.usb_kib == 16 && c.margin_us == 1200 && c.decode_width == 640);
     rk_conf_parse(&c, "decode_width=801\n"); assert(c.decode_width == 640);
+    rk_conf_parse(&c, "sampling=1\ndecode_width=1600\n");
+    assert(c.sampling == 1 && rk_session_width(&c) == 1024);
+    rk_conf_parse(&c, "sampling=2\ndecode_width=1600\nrf_bw=10\n");
+    assert(c.sampling == 2 && c.decode_width == 1600 && rk_session_width(&c) == 800);
+    rk_conf_parse(&c, "sampling=-1\ndecode_width=1440\n");
+    assert(c.sampling == 0 && rk_session_width(&c) == 800);
+    assert(rk_sampling_width(1, 800, 1) == 960 && rk_sampling_width(1, 1024, 1) == 640);
+    assert(rk_sampling_width(2, 640, -1) == 1600 && rk_sampling_width(2, 1024, 1) == 1152);
     const int widths[] = {640, 704, 720, 768, 800};
     for (int i = 0; i < 5; ++i) {
-        assert(rk_resolution_next(widths[i], 1) == widths[(i+1)%5]);
-        assert(rk_resolution_next(widths[i], -1) == widths[(i+4)%5]);
+        assert(rk_sampling_width(0, widths[i], 1) == widths[(i+1)%5]);
+        assert(rk_sampling_width(0, widths[i], -1) == widths[(i+4)%5]);
     }
     rk_conf_parse(&c, "usb_kib=4\nscanout_us=400\n"); assert(c.usb_kib == 4 && c.margin_us == 400);
     rk_conf_parse(&c, "scanout_us=500\n"); assert(c.margin_us == 1200);
@@ -140,12 +148,17 @@ int main(void) {
         c.topbar = modes[i];
         c.low_latency = RK_LAT_JIT;
         c.rf_bw = i % 2;
+        c.sampling = i % 3;
+        c.deinterlace = i % 2;
+        c.decode_width = rk_sampling_width(c.sampling, 640, -1);
         assert(rk_conf_save(&c) == 0);
         rk_conf_t loaded;
         assert(rk_conf_load(&loaded) == 0);
         assert(loaded.topbar == modes[i]);
         assert(loaded.low_latency == RK_LAT_JIT);
         assert(loaded.rf_bw == c.rf_bw);
+        assert(loaded.deinterlace == c.deinterlace);
+        assert(loaded.sampling == c.sampling && loaded.decode_width == c.decode_width);
     }
     return 0;
 }
