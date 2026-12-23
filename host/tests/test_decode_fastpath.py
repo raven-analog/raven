@@ -567,8 +567,37 @@ static void test_chroma_quarter(void)
     g_decode_width = CVBS_OUT_W;
 }
 
+static void test_detail960(void)
+{
+    uint8_t src[960], y[960];
+    for (int x = 0; x < 960; ++x) src[x] = (uint8_t)(16 + (43*x + x*x) % 220);
+    for (int level = 0; level <= RK_PQ_ONE; ++level) {
+        memcpy(y, src, sizeof y);
+        rk_detail960_y(y, level);
+        for (int x = 0; x < 960; ++x) {
+            int c = src[x], d = 2*c - src[x ? x-1 : x] - src[x < 959 ? x+1 : x];
+            int b = level >= 128 ? 0 : (d * (128-level) + 512) >> 10;
+            int v = c + (b < -12 ? -12 : b > 12 ? 12 : b);
+            assert(y[x] == (v < 16 ? 16 : v > 235 ? 235 : v));
+        }
+    }
+    g_decode_width = 960;
+    assert(rk_cvbs_set_detail960(1) == 480 && !rk_mixer_half() && rk_chroma_half());
+    for (int pal = 0; pal <= 1; ++pal) {
+        int16_t cp[960], cq[960];
+        const float turn = TWO_PI_F * 2 * (pal ? 4.433619f * 52.0f : 3.579545f * 52.4f) / 960;
+        for (int x = 0; x < 960; ++x)
+            cp[x] = cq[x] = (int16_t)(16000.0f * __builtin_sinf(turn*x));
+        rk_chroma_decimate(cp, cq, 480, 0);
+        for (int x = 4; x < 476; ++x) assert(cp[x] > -320 && cp[x] < 320);
+    }
+    assert(rk_cvbs_set_detail960(0) == 960 && !rk_chroma_half());
+    g_decode_width = CVBS_OUT_W;
+}
+
 int main(void)
 {
+    test_detail960();
     test_chroma_quarter();
     test_picture_widths();
     test_fir();

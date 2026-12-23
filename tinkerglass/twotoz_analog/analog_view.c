@@ -1052,7 +1052,10 @@ static int run_video0_loop(struct menu_start *start, int lock_fd)
     session_quarter = rk_hires_quarter((int)v0_src_width, session.hires_saver);
     session_deinterlace = session.deinterlace;
 #ifndef RK_N3
-    v0_smooth = session.smooth_scaling;
+    /* The Standard 960 preset leaves the user's choices for other widths intact. */
+    const int detail960 = v0_src_width == 960u && !(session.rf_bw && session.sampling);
+    v0_smooth = session.smooth_scaling || detail960;
+    session_deinterlace |= detail960;
 #endif
     session_sampling = session.rf_bw ? session.sampling : 0;
     unsigned fixed_height = session.low_latency == RK_LAT_PHASELOCK ? (session.std == 2 ? 288u : 240u) : 0u;

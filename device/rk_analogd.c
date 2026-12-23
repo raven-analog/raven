@@ -3782,8 +3782,9 @@ int c_main(int argc, char **argv)
     rk_cvbs_set_line_sink(scale_decoded_line);
     rk_cvbs_set_nv12_target(nv12_line_target);
     if (g_canvas_viewer) g_field_width = rk_cvbs_set_width(decode_width);
-    g_chroma_columns = g_field_width / (chroma_quarter && g_field_width >= 1280u ? 4u : g_field_width > 1024u ? 2u : 1u);
     rk_cvbs_set_chroma_quarter(chroma_quarter != 0u);
+    /* Match the requested session, never switch filters on a live rate fallback. */
+    g_chroma_columns = rk_cvbs_set_detail960(g_canvas_viewer && !g_sampling && g_field_width == 960u);
     load_config_files();
     if (!g_sync_field_end) rk_cvbs_set_field_end(field_end_async);
     if (!g_cfg_have) out_str("warning: no l1c.cfg yet - RF commands wait for l1c.cfg\n");

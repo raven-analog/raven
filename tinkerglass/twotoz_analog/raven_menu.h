@@ -605,6 +605,8 @@ static void vm_exp_key(struct view_menu *vm, enum vm_key k)
     case VM_LEFT: case VM_RIGHT: case VM_OK: break;
     default: return;
     }
+    if (vm->m.decode_width == 960 && !vm->m.sampling &&
+        (vm->exp_sel == RAVEN_EXP_SMOOTH || vm->exp_sel == RAVEN_EXP_DEINTERLACE)) return;
     if (vm->exp_sel == RAVEN_EXP_LOCK_PPM) {
         vm->m.lock_ppm = vm->conf.lock_ppm = rk_lock_ppm_next(vm->conf.lock_ppm, k == VM_LEFT ? -1 : 1);
     } else if (vm->exp_sel == RAVEN_EXP_SMOOTH) {

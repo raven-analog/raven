@@ -36,14 +36,14 @@ int main(void) {
     rk_conf_parse(&a, "rf_bw=20\n"); a.rf_bw = 1; b = a;
     assert(rk_session_same(&a, &b));
     assert(!a.smooth_scaling);
-    b.smooth_scaling = 1;
+    b.smooth_scaling = 1; b.decode_width = 960;
     assert(!rk_session_same(&a, &b));
 #ifdef _WIN32
     _putenv_s("TG_DATA_DIR", ".");
 #else
     setenv("TG_DATA_DIR", ".", 1);
 #endif
-    assert(!rk_conf_save(&b) && !rk_conf_load(&b) && b.smooth_scaling);
+    assert(!rk_conf_save(&b) && !rk_conf_load(&b) && b.smooth_scaling && b.decode_width == 960);
     b = a;
     /* these work at once */
     b.usb_kib = 8; b.margin_us = 800; b.lock_ppm = 300; b.std = 2; b.channel = 4;
@@ -108,6 +108,20 @@ int main(void) {
     vm = fresh(); vm.exp_sel = RAVEN_EXP_SMOOTH; vm_exp_key(&vm, VM_OK);
     assert(vm.m.smooth_scaling && vm.conf.smooth_scaling && !vm.conf.deinterlace);
     vm_exp_key(&vm, VM_BACK); assert(vm.screen == VM_SCR_RESTART);
+
+    vm = fresh(); vm.exp_sel = RAVEN_EXP_RESOLUTION;
+    vm.m.decode_width = vm.conf.decode_width = 800;
+    vm_exp_key(&vm, VM_RIGHT);
+    assert(vm.m.decode_width == 960 && rk_session_width(&vm.conf) == 960 && !vm.conf.sampling);
+    vm.exp_sel = RAVEN_EXP_SMOOTH; vm_exp_key(&vm, VM_OK);
+    vm.exp_sel = RAVEN_EXP_DEINTERLACE; vm_exp_key(&vm, VM_RIGHT);
+    assert(!vm.conf.smooth_scaling && !vm.conf.deinterlace); /* preset preserves both preferences */
+    vm_exp_key(&vm, VM_BACK); assert(vm.screen == VM_SCR_RESTART);
+    vm.screen = VM_SCR_EXP; vm.exp_sel = RAVEN_EXP_RESOLUTION;
+    vm_exp_key(&vm, VM_LEFT); assert(vm.m.decode_width == 800);
+    vm_exp_key(&vm, VM_RIGHT); vm.exp_sel = RAVEN_EXP_SAMPLING; vm_exp_key(&vm, VM_RIGHT);
+    vm.exp_sel = RAVEN_EXP_SMOOTH; vm_exp_key(&vm, VM_OK);
+    assert(vm.m.decode_width == 960 && vm.conf.sampling == 1 && vm.conf.smooth_scaling);
 
     vm = fresh(); vm.exp_sel = RAVEN_EXP_USB_KIB; vm_exp_key(&vm, VM_RIGHT);
     vm_exp_key(&vm, VM_BACK); assert(vm.screen == VM_SCR_RX);                 /* works at once */

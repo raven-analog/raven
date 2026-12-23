@@ -253,6 +253,8 @@ int main(int argc, char **argv)
     rk_cvbs_set_nv12_target(target);
     assert(rk_cvbs_set_width(799) == 640);
     assert(rk_cvbs_set_width(width) == width);
+    int detail = width == 960 && rate == 15360000;
+    if (width == 960) assert(rk_cvbs_set_detail960(detail) == (detail ? 480 : 960));
     rk_cvbs_set_line_sink(sink);
     for (unsigned i = 0; i < n; i += 4064)
         rk_cvbs_feed(&d, input+i, n-i > 4064 ? 4064 : n-i, !i, 0);
@@ -260,6 +262,14 @@ int main(int argc, char **argv)
     assert(lines > height*2 && chroma > height);
     if (rate != 15360000 && (width == 640 || width == 1152))
         assert(decode(n, rate, pal, 1) == decode(n, rate, pal, 77));
+    if (detail) {
+        const uint64_t filtered = decode(n, rate, pal, 1);
+        assert(filtered == decode(n, rate, pal, 77));
+        assert(rk_cvbs_set_detail960(0) == 960);
+        assert(filtered != decode(n, rate, pal, 1));
+        assert(rk_cvbs_set_detail960(1) == 480);
+        assert(filtered == decode(n, rate, pal, 1));
+    }
     if (width >= 1280) {                        /* the high-res saver's colour columns */
         const uint64_t pairs = decode(n, rate, pal, 1);
         rk_cvbs_set_chroma_quarter(1);
@@ -284,7 +294,7 @@ int main(int argc, char **argv)
         subprocess.run([*cc, "-target", "aarch64-linux-musl", "-static", "-o", str(arm)],
                        cwd=ROOT, check=True)
         runners.append([qemu, str(arm)])
-    for rate, widths in [(15360000, (640, 704, 720, 768, 800, 1600)),
+    for rate, widths in [(15360000, (640, 704, 720, 768, 800, 960, 1600)),
                          (20480000, (640, 800, 960, 1024)),
                          (30720000, (640, 800, 1152, 1280, 1440, 1600))]:
         monkeypatch.setattr(nr, "FS", rate)
