@@ -140,6 +140,73 @@ static void smooth_scaling(void)
     v0_vshift = 0;
 }
 
+static void detail960(unsigned w, unsigned h)
+{
+    static uint8_t src[960*288], plain[1920*1080], band[1920*1080];
+    static struct v0_bilinear_map map;
+    static struct v0_bilinear_rows rows;
+    static struct v0_history hist;
+    uint16_t q2[1920];
+    uint8_t fast[1920];
+    v0_src_width = 960;
+    v0_smooth = v0_detail960 = 1;
+    v0_bilinear_map_init(&map, w);
+    for (unsigned i = 0; i < sizeof src; ++i) src[i] = (uint8_t)(i*19 + i/960);
+    v0_bilinear_horizontal(&map, src, 0, q2);
+    v0_detail_horizontal(src, fast, w);
+    for (unsigned x = 0; x < w; ++x) assert(fast[x] == (q2[x]+2)/4);
+    v0_vshift = -1;
+    v0_resample_bilinear_cached(w,src,h,0,h,0,1080,0,plain,1920,NULL,NULL,NULL,&map);
+    v0_bilinear_rows_reset(&rows);
+    memset(band, 0xab, sizeof band);
+    for (unsigned y = 0; y < 1080; y += 13)
+        v0_resample_bilinear_with_cache(w,src,h,0,h,y,y+13 < 1080 ? y+13 : 1080,
+            0,band,1920,NULL,NULL,NULL,&map,&rows,1);
+    assert(!memcmp(plain, band, sizeof plain));
+
+    /* Four uniform source rows, comparing all 32 phases to clamped Catmull-Rom. */
+    unsigned pad = (1920-w)/2;
+    static const unsigned sample[] = {215, 37, 173, 74};
+    for (unsigned i = 0; i < 4; ++i) memset(src+960*(i+4), sample[i], 960);
+    v0_bilinear_rows_reset(&rows);
+    uint8_t *out[] = {band+pad};
+    for (unsigned t = 0; t < 32; ++t) {
+        v0_detail_vertical(&map, src, &rows, 4, 8, 5, h, 0, 1, &t, out, 1, NULL);
+        uint8_t coeff[4];
+        v0_cubic(t/32., coeff);
+        unsigned ref = v0_cubic_px(215,37,173,74,coeff,6);
+        ref = ref < 37 ? 37 : ref > 173 ? 173 : ref;
+        for (unsigned x = 0; x < w; ++x) assert(out[0][x] == ref);
+    }
+    /* No read through either boundary of the available stripe. */
+    unsigned half = 16;
+    v0_detail_vertical(&map,src,&rows,5,7,5,h,0,1,&half,out,1,NULL);
+    assert(out[0][32] == 105);
+    /* Four pixels of diagonal displacement, two at the midpoint. */
+    if (w == 1920) {
+        for (unsigned i = 0; i < 960; ++i) {
+            src[5*960+i] = i < 101 ? 16 : 235;
+            src[6*960+i] = i < 103 ? 16 : 235;
+        }
+        v0_bilinear_rows_reset(&rows);
+        v0_detail_vertical(&map,src,&rows,4,8,5,h,0,1,&half,out,1,NULL);
+        assert(out[0][202] == 16 && out[0][204] == 235);
+    }
+    /* Only valid, still, alternating history may supply a missing row. */
+    hist.width = 0;
+    for (unsigned gen = 1; gen <= 5; ++gen) {
+        memset(src, gen&1 ? 30 : 170, 960*h);
+        v0_bilinear_rows_reset(&rows);
+        for (unsigned r = 2; r <= 7; ++r)
+            v0_detail_vertical(&map,src,&rows,0,h,r,h,gen&1 ? -1 : 1,gen,&half,out,1,&hist);
+        if (gen == 5) assert(out[0][32] == 170);
+    }
+    v0_detail_vertical(&map,src,&rows,0,h,4,h,-1,9,&half,out,1,&hist);
+    assert(out[0][32] == 30);
+    v0_smooth = v0_detail960 = 0;
+    v0_vshift = 0;
+}
+
 static void adaptive(void)
 {
     static struct v0_history hist;
@@ -280,6 +347,7 @@ int main(int argc, char **argv)
     }
     scale(1440);
     scale(1920);
+    if (detail) { detail960(1440,height); detail960(1920,height); }
     if (width == 800 && !pal && rate == 15360000) smooth_scaling();
     return 0;
 }

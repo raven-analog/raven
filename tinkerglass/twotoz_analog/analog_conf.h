@@ -182,7 +182,7 @@ static inline int rk_sampling_width(int mode, int width, int dir)
     static const int widths[] = {640, 704, 720, 768, 800, 960, 1024, 1152, 1280, 1440, 1600};
     const int n = mode == 2 ? 11 : mode == 1 ? 7 : 6;
     for (int i = n; i < (int)(sizeof widths / sizeof widths[0]); i++)
-        if (widths[i] == width) width = widths[n-1];
+        if (widths[i] == width) width = mode ? widths[n-1] : 800;  /* Detail requires explicit selection. */
     for (int i = 0; i < n; ++i)
         if (widths[i] == width)
             return widths[(i + n + (dir < 0 ? -1 : dir > 0)) % n];

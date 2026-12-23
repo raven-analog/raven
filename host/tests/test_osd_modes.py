@@ -81,10 +81,10 @@ int main(void) {
     assert(c.sampling == 0 && rk_session_width(&c) == 800);
     assert(rk_sampling_width(1, 800, 1) == 960 && rk_sampling_width(1, 1024, 1) == 640);
     assert(rk_sampling_width(2, 640, -1) == 1600 && rk_sampling_width(2, 1024, 1) == 1152);
-    const int widths[] = {640, 704, 720, 768, 800};
-    for (int i = 0; i < 5; ++i) {
-        assert(rk_sampling_width(0, widths[i], 1) == widths[(i+1)%5]);
-        assert(rk_sampling_width(0, widths[i], -1) == widths[(i+4)%5]);
+    const int widths[] = {640, 704, 720, 768, 800, 960};
+    for (int i = 0; i < 6; ++i) {
+        assert(rk_sampling_width(0, widths[i], 1) == widths[(i+1)%6]);
+        assert(rk_sampling_width(0, widths[i], -1) == widths[(i+5)%6]);
     }
     rk_conf_parse(&c, "usb_kib=4\nscanout_us=400\n"); assert(c.usb_kib == 4 && c.margin_us == 400);
     rk_conf_parse(&c, "scanout_us=500\n"); assert(c.margin_us == 1200);
