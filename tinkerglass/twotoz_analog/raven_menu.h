@@ -82,6 +82,9 @@ struct view_menu {
     int confirm_exit;
     int requested_band, requested_ch, requested_freq;
     int want_exit;
+    int can_restart;        /* the viewer: it can start itself again with the new settings */
+    int want_restart;
+    rk_conf_t running;      /* what the viewer started with (can_restart) */
     int want_close;         /* a tune from the grid or scan result: close after this key */
     uint64_t show_until;             /* Auto mode: minimum visibility hold timer */
     int auto_poor;                   /* Auto mode: hysteresis latch for poor signal quality */
@@ -91,7 +94,7 @@ struct view_menu {
     char busy_path[256];
 };
 
-enum { VM_SCR_MENU, VM_SCR_SCAN, VM_SCR_GRID, VM_SCR_LEAVE, VM_SCR_RX, VM_SCR_DIAG, VM_SCR_ABOUT, VM_SCR_EXP };
+enum { VM_SCR_MENU, VM_SCR_SCAN, VM_SCR_GRID, VM_SCR_LEAVE, VM_SCR_RX, VM_SCR_DIAG, VM_SCR_ABOUT, VM_SCR_EXP, VM_SCR_RESTART };
 #define VM_SCAN_POLL_MS    200
 #define VM_AUTO_SHOW_MS    4000    /* Auto mode: minimum visibility duration (ms) */
 #define VM_AUTO_POOR_ENTER 45      /* Auto mode: show when signal_pct <= this */
@@ -588,7 +591,14 @@ static void vm_exp_key(struct view_menu *vm, enum vm_key k)
 {
     char cmd[32];
     switch (k) {
-    case VM_BACK: vm->screen = VM_SCR_RX; vm->dirty = 1; return;
+    case VM_BACK:
+        vm->screen = VM_SCR_RX;
+        if (vm->can_restart && !rk_session_same(&vm->conf, &vm->running)) {
+            vm->screen = VM_SCR_RESTART;
+            vm->confirm_exit = 0;   /* "Later": a restart takes the picture away */
+        }
+        vm->dirty = 1;
+        return;
     case VM_UP: vm->exp_sel = (vm->exp_sel + RAVEN_EXP_COUNT - 1) % RAVEN_EXP_COUNT; vm->dirty = 1; return;
     case VM_DOWN: vm->exp_sel = (vm->exp_sel + 1) % RAVEN_EXP_COUNT; vm->dirty = 1; return;
     case VM_LEFT: case VM_RIGHT: case VM_OK: break;
@@ -686,11 +696,13 @@ static void vm_key(struct view_menu *vm, enum vm_key k)
         if (k == VM_OK) vm_open(vm);
         return;
     }
-    if (vm->screen == VM_SCR_LEAVE) {
+    if (vm->screen == VM_SCR_LEAVE || vm->screen == VM_SCR_RESTART) {
+        const int restart = vm->screen == VM_SCR_RESTART;
         if (k == VM_BACK || (k == VM_OK && !vm->confirm_exit)) {
-            vm->screen = VM_SCR_MENU;
+            vm->screen = restart ? VM_SCR_RX : VM_SCR_MENU;
         } else if (k == VM_OK) {
-            vm->want_exit = 1;
+            if (restart) vm->want_restart = 1;
+            else vm->want_exit = 1;
             vm_close(vm);
         } else if (k == VM_UP || k == VM_DOWN || k == VM_LEFT || k == VM_RIGHT) {
             vm->confirm_exit = !vm->confirm_exit;
@@ -802,6 +814,9 @@ static void vm_draw_screen(tg_ui *ui, const raven_model *m, int screen, int sel,
     } else if (screen == VM_SCR_EXP) {
         raven_draw_experimental(ui, m, cur);
         raven_receiver_rows(top, bottom);
+    } else if (screen == VM_SCR_RESTART) {
+        raven_draw_restart(ui, cur);
+        raven_menu_rows(top, bottom);
 #endif
     } else if (screen == VM_SCR_DIAG) {
         raven_draw_diag(ui, m, d);
@@ -820,7 +835,7 @@ static void vm_draw_screen(tg_ui *ui, const raven_model *m, int screen, int sel,
 
 static int vm_cur(const struct view_menu *vm)
 {
-    if (vm->screen == VM_SCR_LEAVE) return vm->confirm_exit;
+    if (vm->screen == VM_SCR_LEAVE || vm->screen == VM_SCR_RESTART) return vm->confirm_exit;
     return vm->screen == VM_SCR_GRID ? vm->grid_b * 8 + vm->grid_c
          : vm->screen == VM_SCR_RX ? vm->rx_sel : vm->screen == VM_SCR_EXP ? vm->exp_sel : vm->scan_sel;
 }

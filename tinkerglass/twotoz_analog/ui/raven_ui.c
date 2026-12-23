@@ -430,10 +430,10 @@ void raven_draw_experimental(tg_ui *ui, const raven_model *m, int sel)
     row(ui, MENU_X, y, MENU_W, ROW_H, "Deinterlacing", m->deinterlace ? "Adaptive" : "Off",
         ROW_CHOICE, sel == RAVEN_EXP_DEINTERLACE, RV_TEXT); y += ROW_H;
     hint(ui, MENU_X, y + 24, MENU_W, sel == RAVEN_EXP_DEINTERLACE ?
-         "Reopen Analog to apply deinterlacing" : sel == RAVEN_EXP_SAMPLING ?
-         (!m->rf_bw ? "High and Full require 20 MHz" : "Reopen Analog to apply sampling") :
-         sel == RAVEN_EXP_HIRES ? (m->decode_width < 1280 ? "For 1280 px and up" : "Reopen Analog to apply high-res saver") :
-         sel == RAVEN_EXP_RESOLUTION ? "Reopen Analog to apply resolution" : "‹ › change   BACK receiver");
+         "Needs a restart of Analog" : sel == RAVEN_EXP_SAMPLING ?
+         (!m->rf_bw ? "High and Full require 20 MHz" : "Needs a restart of Analog") :
+         sel == RAVEN_EXP_HIRES ? (m->decode_width < 1280 ? "For 1280 px and up" : "Needs a restart of Analog") :
+         sel == RAVEN_EXP_RESOLUTION ? "Needs a restart of Analog" : "‹ › change   BACK receiver");
 }
 #endif
 
@@ -697,6 +697,21 @@ void raven_draw_leave(tg_ui *ui, int confirm)
     row(ui, x, y + 108 + ROW_H, w, ROW_H, "Exit digital", NULL, ROW_PLAIN, confirm, RV_TEXT);
     hint(ui, x, y + h - 72, w, "OK select   BACK cancel");
 }
+
+#ifndef RK_N3
+void raven_draw_restart(tg_ui *ui, int confirm)
+{
+    const int w = MENU_W, h = 2 * ROW_H + 292;
+    const int x = MENU_X, y = (TG_UI_H - h) / 2;
+    card(ui, x, y, w, h);
+    text_c(ui, TG_FONT_STRONG, x + 48, y + 60, "Analog needs to be restarted.", RV_TEXT);
+    text_c(ui, TG_FONT_STRONG, x + 48, y + 108, "Want to restart?", RV_TEXT);
+    text_c(ui, TG_FONT_SMALL, x + 48, y + 156, "There is no picture until it is back.", RV_MUTED);
+    row(ui, x, y + 204, w, ROW_H, "Later", NULL, ROW_PLAIN, !confirm, RV_TEXT);
+    row(ui, x, y + 204 + ROW_H, w, ROW_H, "Restart", NULL, ROW_PLAIN, confirm, RV_TEXT);
+    hint(ui, x, y + h - 72, w, "OK select   BACK later");
+}
+#endif
 
 void raven_draw_message(tg_ui *ui, const char *title, const char *text)
 {

@@ -212,6 +212,15 @@ static inline int rk_hires_quarter(int width, int mode)
     return (mode & RK_HIRES_COLOUR) && width >= 1280;
 }
 
+/* 1: a and b run the viewer and its receiver the same way. These settings only apply at their start. */
+static inline int rk_session_same(const rk_conf_t *a, const rk_conf_t *b)
+{
+    int wa = rk_hires_width(rk_session_width(a), a->hires_saver);
+    int wb = rk_hires_width(rk_session_width(b), b->hires_saver);
+    return wa == wb && rk_hires_quarter(wa, a->hires_saver) == rk_hires_quarter(wb, b->hires_saver) &&
+           (a->rf_bw ? a->sampling : 0) == (b->rf_bw ? b->sampling : 0) && !a->deinterlace == !b->deinterlace;
+}
+
 static inline int rk_usb_kib_normalize(int kib)
 {
     return kib == 4 || kib == 8 ? kib : 16;

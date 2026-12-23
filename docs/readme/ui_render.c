@@ -79,6 +79,8 @@ int main(int argc, char **argv)
         raven_draw_scan(&ui, &m, 0);
     } else if (!strcmp(s, "receiver")) {
         raven_draw_receiver(&ui, &m, RAVEN_RX_ASPECT);
+    } else if (!strcmp(s, "restart")) {
+        raven_draw_restart(&ui, 0);
     } else if (!strcmp(s, "experimental")) {
         m.display_mode = 4;
         raven_draw_experimental(&ui, &m, RAVEN_EXP_SAMPLING);

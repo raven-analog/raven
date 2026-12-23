@@ -984,6 +984,27 @@ static void start_jit_mode(struct v0_jit_state *jit)
         beam_wake_fd = jit->wake_out_fd;
 }
 
+#if !defined(RK_N3) && !defined(RK_NO_RAVEN_MENU)
+/* Restart from the menu: run this program again, as if Analog was left and opened once more. The view
+ * lock goes along, so DJI's UI stays in analog and no second viewer can come in between. Only
+ * returns on an error. */
+static void restart_view(int lock_fd, int freq)
+{
+    char self[512], lock_arg[16], freq_arg[16];
+    ssize_t n = readlink("/proc/self/exe", self, sizeof self - 1);
+    if (n <= 0 || (size_t)n == sizeof self - 1) return;
+    self[n] = 0;
+    for (int fd = 3; fd < 1024; fd++)
+        if (fd != lock_fd) (void)fcntl(fd, F_SETFD, FD_CLOEXEC);
+    if (fcntl(lock_fd, F_SETFD, 0) < 0) return;
+    snprintf(lock_arg, sizeof lock_arg, "%d", lock_fd);
+    snprintf(freq_arg, sizeof freq_arg, "%d", freq);
+    execl(self, self, "--video0", "--lock-fd", lock_arg, freq ? "--freq" : (char *)NULL, freq_arg, (char *)NULL);
+    fprintf(stderr, "restart: exec failed (errno %d)\n", errno);
+    (void)fcntl(lock_fd, F_SETFD, FD_CLOEXEC);
+}
+#endif
+
 static void stop_beam_mode(struct v0_beam_state *beam)
 {
     beam_wake_fd = -1;
@@ -1076,6 +1097,10 @@ static int run_video0_loop(struct menu_start *start, int lock_fd)
         }
 #endif
         vm_init(&vm, logo);
+#ifndef RK_N3
+        vm.running = session;
+        vm.can_restart = 1;
+#endif
         vm.m.display_mode = session.low_latency;
         vm.m.lock_ppm = session.lock_ppm;
         vm.m.margin_us = session.margin_us;
@@ -1117,6 +1142,10 @@ static int run_video0_loop(struct menu_start *start, int lock_fd)
 #ifndef RK_NO_RAVEN_MENU
         if (vm.want_exit) {
             fprintf(stderr, "menu: exit to digital\n");
+            break;
+        }
+        if (vm.want_restart) {
+            fprintf(stderr, "menu: restart analog\n");
             break;
         }
         if (housekeep_due || ((beam.worker_up || !beam.target) && vm.dirty)) {
@@ -1633,15 +1662,30 @@ static int run_video0_loop(struct menu_start *start, int lock_fd)
     v0_observe_returns(-1, NULL);
     if (return_fd >= 0) close(return_fd);
     if (frame_watch >= 0) close(frame_watch);
-    write_view_status("stopping", "Restoring stock digital receiver...");
+    int restart = 0;
+#if !defined(RK_N3) && !defined(RK_NO_RAVEN_MENU)
+    restart = vm.want_restart;
+#endif
+    write_view_status(restart ? "starting" : "stopping",
+                      restart ? "Restarting analog..." : "Restoring stock digital receiver...");
     v0_close_plane();
     if ((start->owns_receiver || receiver_running(start)) && stop_menu_receiver(start) < 0) {
         fprintf(stderr, "Stock radio recovery failed. See rk_analogd.log.\n");
         if (!*failure) snprintf(failure, sizeof failure, "RX111  Stock radio recovery failed.");
     }
     stock_ui_restore();
-    (void)stop_requested(); /* consume any trailing stop.req before freeing view.lock */
+    int stop = stop_requested(); /* consume any trailing stop.req before freeing view.lock */
     close_shared_canvas();
+#if !defined(RK_N3) && !defined(RK_NO_RAVEN_MENU)
+    if (restart && !stop && !*failure) {
+        /* the tuned channel, also when it is not the saved one */
+        int freq = vm.m.freq >= 5470 && vm.m.freq <= 5969 && vm.m.freq != vm.conf.freq ? vm.m.freq : 0;
+        restart_view(lock_fd, freq);
+        snprintf(failure, sizeof failure, "Analog did not restart. Open it again.");
+    }
+#else
+    (void)stop;
+#endif
     write_view_status(*failure ? "error" : "stopped", failure);
     close(lock_fd);
     if (*failure) show_view_failure(failure);
@@ -1657,6 +1701,7 @@ int main(int argc, char **argv)
     int do_stop = 0;
     int scan_only = 0;
     int start_frequency = 0;
+    int lock_fd = -1;       /* --lock-fd N: restarted from the menu, with the view lock held (restart_view) */
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--video0") == 0) prefer_video0 = 1;
         else if (strcmp(argv[i], "--fullscreen") == 0) prefer_video0 = 0;
@@ -1668,6 +1713,11 @@ int main(int argc, char **argv)
             long freq = strtol(argv[i], &end, 10);
             if (*end || freq < 5470 || freq > 5969) return 1;
             start_frequency = (int)freq;
+        }
+        else if (strcmp(argv[i], "--lock-fd") == 0) {
+            if (++i == argc) return 1;
+            lock_fd = atoi(argv[i]);
+            if (lock_fd < 3 || fcntl(lock_fd, F_SETFD, FD_CLOEXEC) < 0) return 1;
         }
     }
 
@@ -1696,7 +1746,8 @@ int main(int argc, char **argv)
     signal(SIGTERM, on_stop_sig);
     signal(SIGINT, on_stop_sig);
 
-    int lock_fd = try_acquire_view_lock();
+    const int restarted = lock_fd >= 0;
+    if (!restarted) lock_fd = try_acquire_view_lock();
     if (lock_fd < 0) {
         if (scan_only) return 1;
         /* If the previous viewer is mid-teardown, wait briefly instead of dropping the start request. */
@@ -1713,7 +1764,7 @@ int main(int argc, char **argv)
     if (lock_fd < 0)
         return 0;   /* a viewer runs already */
 
-    (void)stop_requested(); /* clear any stale stop.req from an earlier stopped session */
+    if (!restarted) (void)stop_requested(); /* clear any stale stop.req from an earlier stopped session */
 
     struct menu_start start = { .scan_only = scan_only, .start_frequency = start_frequency };
 #ifdef RAVEN_TG_MOD

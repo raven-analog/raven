@@ -176,7 +176,7 @@ static void vm_poll_events(struct view_menu *vm, int video_up, unsigned key_mask
                 if (ev[j].type != EV_KEY || ev[j].value == 0) continue;
                 enum vm_key k = vm_map(i, ev[j].code);
                 if (k == VM_NONE) continue;
-                if (ev[j].value != 1 && (k == VM_OK || vm->screen == VM_SCR_LEAVE)) continue;
+                if (ev[j].value != 1 && (k == VM_OK || vm->screen == VM_SCR_LEAVE || vm->screen == VM_SCR_RESTART)) continue;
                 /* DJI's own menu has the buttons while it is busy */
                 if (busy) continue;
                 if (!vm->open && (!video_up || ev[j].value != 1)) continue;   /* open on a press, not a repeat */

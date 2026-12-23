@@ -112,7 +112,8 @@ At 15.36 MS/s, collecting the payload takes 1.065, 0.531 or 0.265 ms at
 Use a matched daemon, viewer and radio build. The shared NV12 slots now
 hold up to 1600 × 288 pixels. File previews and the OSD remain 640 × 360.
 Change **Receiver > Experimental > Sampling**, **Resolution** or
-**Deinterlacing**, then close and reopen Analog. Start at 16 KiB USB,
+**Deinterlacing**. BACK then asks to restart Analog.
+**Later** keeps the running settings until Analog opens again. Start at 16 KiB USB,
 1.2 ms margin and 800 px with deinterlacing off for a fixed-width comparison.
 
 | Sampling | FM_S8 output | Widths in pixels |
