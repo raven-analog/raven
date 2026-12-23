@@ -27,8 +27,7 @@ static inline uint8_t v0_cubic_px(int m, int a, int b, int p, const uint8_t w[4]
 
 /* Set once by the VIDEO0 viewer, before initializing any tap caches. */
 static unsigned v0_src_width = 640u;
-static int v0_detail960;
-static int v0_smooth; /* fixed for the session, before tap construction */
+static int v0_smooth;   /* Smooth Scaling, luma: fixed for the session, before the maps are made */
 
 /* Horizontal taps for packed video -> 1440 or 1920. Each group of 16 output bytes
  * comes from one source window: 16 bytes when every group of the plane fits it, which
@@ -311,7 +310,7 @@ struct v0_row_cache {
 static inline void v0_row_cache_reset(struct v0_row_cache *rc)
 {
     if (!rc) return;
-    rc->tag[0] = rc->tag[1] = rc->tag[2] = rc->tag[3] = ~0u;
+    rc->tag[0] = rc->tag[1] = ~0u;
     rc->gen = 0u;
     rc->src_base = NULL;
 }
@@ -337,7 +336,7 @@ static inline void v0_resample_cached(const struct v0_filter *f, const uint8_t *
         if (rc->width != f->width || rc->height != height || rc->uv != uv ||
             rc->pq_level != pq || rc->vshift != shift || rc->gen != gen ||
             rc->src_base != src_base) {
-            rc->tag[0] = rc->tag[1] = rc->tag[2] = rc->tag[3] = ~0u;
+            rc->tag[0] = rc->tag[1] = ~0u;
             rc->width = f->width;
             rc->height = height;
             rc->uv = uv;
@@ -454,7 +453,7 @@ struct v0_bilinear_map {
     unsigned width;
     int neon_valid;
     int smooth;
-    uint8_t detail_w[32][4];
+    uint8_t fine_w[32][4];          /* cubic weights per 1/32 row */
     unsigned window[2];             /* as v0_filter's */
     uint16_t y_q[1920];
     uint16_t uv_q[960];
@@ -472,7 +471,7 @@ static inline void v0_bilinear_map_init(struct v0_bilinear_map *map, unsigned wi
     map->width = width;
     map->neon_valid = 0;
     map->smooth = v0_smooth;
-    for (unsigned i = 0; i < 32; ++i) v0_cubic(i / 32.0, map->detail_w[i]);
+    for (unsigned i = 0; i < 32; ++i) v0_cubic(i / 32.0, map->fine_w[i]);
     /* A group of 16 outputs must fit in one bounded source window.
      * UV uses pairs, so U and V are gathered from the same pair phase. */
     if (width < 1280u || (width & 15u)) return;
@@ -520,10 +519,11 @@ static inline void v0_bilinear_map_init(struct v0_bilinear_map *map, unsigned wi
  * horizontal luma results, never a pointer into an old canvas slot.
  * Require both alternating fields to match their own previous parity
  * before taking the missing half-line from the preceding field.
- * still: 0xff for a group of 16 pixels that stood still, else 0. */
+ * still: 0xff for a group of 16 pixels that stood still, else 0.
+ * v0_fine_vertical keeps source rows here instead, in groups of 8. */
 struct v0_history_line {
     uint32_t field;
-    uint8_t y[1920], still[1920/16];
+    uint8_t y[1920], still[1920/8];
     unsigned valid;
 };
 
@@ -586,11 +586,8 @@ struct v0_between {
  * entries modulo 2. Can be reused across bands of the same field. */
 struct v0_bilinear_rows {
     struct v0_history *history;
-    union {
-        uint16_t row[2][1920];
-        uint8_t detail[4][1920]; /* Standard 960 luma only */
-    } __attribute__((aligned(64)));
-    unsigned tag[4];
+    uint16_t row[2][1920] __attribute__((aligned(64)));
+    unsigned tag[2];
     unsigned width, height, uv;
     uint32_t gen;
     const uint8_t *src_base;
@@ -602,7 +599,7 @@ struct v0_bilinear_rows {
 static inline void v0_bilinear_rows_reset(struct v0_bilinear_rows *rc)
 {
     if (!rc) return;
-    rc->tag[0] = rc->tag[1] = rc->tag[2] = rc->tag[3] = ~0u;
+    rc->tag[0] = rc->tag[1] = ~0u;
     rc->gen = 0u;
     rc->src_base = NULL;
     rc->history = NULL;
@@ -621,21 +618,19 @@ static inline void v0_side_bars(uint8_t *row, unsigned pad, unsigned uv, uint8_t
 #ifdef __aarch64__
 static inline __attribute__((always_inline)) void v0_bilinear_horizontal_w(const struct v0_bilinear_taps *t, unsigned width,
                                                                            const uint8_t *in, uint16_t *out,
-                                                                           const unsigned window, int smooth)
+                                                                           const unsigned window)
 {
-    const uint8x16_t unit = vdupq_n_u8(smooth ? 32u : 4u);
+    const uint8x16_t four = vdupq_n_u8(4u);
 #ifdef __clang__
 #pragma clang loop unroll_count(4)
 #endif
     for (unsigned x = 0; x < width; x += 16u, ++t) {
         const uint8x16x2_t s = v0_load(in + t->offset, window);
         uint8x16_t a = v0_gather(s, t->a, window), b = v0_gather(s, t->b, window);
-        uint8x16_t frac = vld1q_u8(t->frac), inv = vsubq_u8(unit, frac);
-        uint16x8_t lo = vmlal_u8(vmull_u8(vget_low_u8(a), vget_low_u8(inv)),
-                                vget_low_u8(b), vget_low_u8(frac));
-        uint16x8_t hi = vmlal_high_u8(vmull_high_u8(a, inv), b, frac);
-        vst1q_u16(out + x, smooth ? vrshrq_n_u16(lo, 3) : lo);
-        vst1q_u16(out + x + 8u, smooth ? vrshrq_n_u16(hi, 3) : hi);
+        uint8x16_t frac = vld1q_u8(t->frac), inv = vsubq_u8(four, frac);
+        vst1q_u16(out + x, vmlal_u8(vmull_u8(vget_low_u8(a), vget_low_u8(inv)),
+                                   vget_low_u8(b), vget_low_u8(frac)));
+        vst1q_u16(out + x + 8u, vmlal_high_u8(vmull_high_u8(a, inv), b, frac));
     }
 }
 #endif
@@ -643,19 +638,16 @@ static inline __attribute__((always_inline)) void v0_bilinear_horizontal_w(const
 static inline void v0_bilinear_horizontal(const struct v0_bilinear_map *map,
                                           const uint8_t *in, unsigned uv, uint16_t *out)
 {
-    const int smooth = map->smooth && !uv;
 #ifdef __aarch64__
-    if (map->window[uv] == 32u) v0_bilinear_horizontal_w(map->taps[uv], map->width, in, out, 32u, smooth);
-    else v0_bilinear_horizontal_w(map->taps[uv], map->width, in, out, 16u, smooth);
+    if (map->window[uv] == 32u) v0_bilinear_horizontal_w(map->taps[uv], map->width, in, out, 32u);
+    else v0_bilinear_horizontal_w(map->taps[uv], map->width, in, out, 16u);
 #else
     /* Host uses exactly the same tap map, including the bounded gathers. */
     for (unsigned x = 0; x < map->width; x += 16u) {
         const struct v0_bilinear_taps *t = &map->taps[uv][x / 16u];
         const uint8_t *src = in + t->offset;
-        for (unsigned k = 0; k < 16u; ++k) {
-            unsigned sum = src[t->a[k]] * ((smooth ? 32u : 4u) - t->frac[k]) + src[t->b[k]] * t->frac[k];
-            out[x+k] = (uint16_t)(smooth ? (sum + 4u) >> 3 : sum);
-        }
+        for (unsigned k = 0; k < 16u; ++k)
+            out[x+k] = (uint16_t)(src[t->a[k]] * (4u - t->frac[k]) + src[t->b[k]] * t->frac[k]);
     }
 #endif
 }
@@ -792,83 +784,6 @@ static inline void v0_bilinear_vertical(const uint16_t *a, const uint16_t *b, un
     v0_bilinear_vertical_mid(a, b, width, w1, outs, cnt, NULL);
 }
 
-/* Smooth Scaling. Work in eight Q2 luma lanes (NEON on AArch64), reusing
- * one directional midpoint for all panel rows between a and b. No future
- * field or additional source row is needed. Unaligned loads are intentional. */
-typedef uint16_t v0_lanes __attribute__((vector_size(16)));
-typedef uint8_t v0_bytes __attribute__((vector_size(8)));
-
-static inline v0_lanes v0_read8(const uint16_t *p)
-{
-    v0_lanes v;
-    memcpy(&v, p, sizeof v);
-    return v;
-}
-
-static inline v0_lanes v0_diff8(const uint16_t *a, const uint16_t *b)
-{
-    v0_lanes x = v0_read8(a), y = v0_read8(b);
-    v0_lanes sign = x < y;
-    return ((x - y) ^ sign) - sign;
-}
-
-static inline v0_lanes v0_cost8(const uint16_t *a, const uint16_t *b)
-{
-    return v0_diff8(a-1, b-1) + v0_diff8(a, b) + v0_diff8(a+1, b+1);
-}
-
-static inline v0_lanes v0_mid8(const uint16_t *a, const uint16_t *b,
-                                unsigned x, unsigned width, const struct v0_between *mid)
-{
-    unsigned g = x / 16u;
-    if (mid && (mid->still[0][g] & mid->still[1][g] & mid->still[2][g])) {
-        v0_bytes y;
-        memcpy(&y, mid->y + x, sizeof y);
-        return __builtin_convertvector(y, v0_lanes) << 2;
-    }
-    a += x;
-    b += x;
-    v0_lanes best = (v0_read8(a) + v0_read8(b) + 1) >> 1;
-    if (x < 5 || x + 8 + 5 > width) return best;
-    /* Require a convincing three-pixel match. Above 24 luma codes
-     * per pair on average, keep the vertical average instead of chasing noise.
-     * Bias by four codes per pixel of displacement, favouring vertical ties. */
-    v0_lanes cost = v0_cost8(a, b);
-    static const int offsets[] = {-2, 2, -4, 4};
-    for (unsigned i = 0; i < 4; ++i) {
-        int d = offsets[i];
-        v0_lanes score = v0_cost8(a+d, b-d) + (uint16_t)(16 * (d < 0 ? -d : d));
-        v0_lanes use = (score < cost) & (score <= 24 * 3 * 4);
-        v0_lanes candidate = (v0_read8(a+d) + v0_read8(b-d) + 1) >> 1;
-        cost = (use & score) | (~use & cost);
-        best = (use & candidate) | (~use & best);
-    }
-    return best;
-}
-
-static inline void v0_smooth_vertical(const uint16_t *a, const uint16_t *b, unsigned width,
-                                      const unsigned *phase, uint8_t *const *out, unsigned count,
-                                      const struct v0_between *mid)
-{
-    /* Complete one cache line per output before moving to the next block. */
-    for (unsigned x = 0; x < width; x += 64) {
-        unsigned n = width - x < 64 ? width - x : 64;
-        v0_lanes middle[8];
-        for (unsigned j = 0; j < n; j += 8)
-            middle[j/8] = v0_mid8(a, b, x+j, width, mid);
-        for (unsigned k = 0; k < count; ++k) {
-            unsigned w = phase[k];
-            const uint16_t *edge = (w < 16 ? a : b) + x;
-            uint16_t t = (uint16_t)(w < 16 ? w : 32 - w);
-            for (unsigned j = 0; j < n; j += 8) {
-                v0_lanes sum = v0_read8(edge+j) * (uint16_t)(16-t) + middle[j/8] * t;
-                v0_bytes y = __builtin_convertvector((sum + 32) >> 6, v0_bytes);
-                memcpy(out[k] + x+j, &y, sizeof y);
-            }
-        }
-    }
-}
-
 /* The bilinear rows with, where the picture stands still, the preceding field's row as their
  * midpoint. Moving groups keep the current field's spatial midpoint, so they equal
  * v0_bilinear_vertical. The two surrounding rows must already be ready. */
@@ -882,10 +797,12 @@ static inline void v0_adaptive_vertical(struct v0_history *hist, uint32_t gen,
     const struct v0_history_line *prev = hist->line[1u-parity] + r + parity;
     v0_history_put(cur, gen, a, width);
     v0_history_put(cur+1, gen, b, width);
+    if (!prev->valid || gen - prev->field != 1u) {
+        v0_bilinear_vertical(a, b, width, phase, out, count);
+        return;
+    }
     const struct v0_between mid = { prev->y, { cur->still, cur[1].still, prev->still } };
-    const struct v0_between *valid = prev->valid && gen - prev->field == 1u ? &mid : NULL;
-    if (v0_smooth) v0_smooth_vertical(a, b, width, phase, out, count, valid);
-    else v0_bilinear_vertical_mid(a, b, width, phase, out, count, valid);
+    v0_bilinear_vertical_mid(a, b, width, phase, out, count, &mid);
 }
 
 static inline const uint16_t *v0_bilinear_get_row(struct v0_bilinear_rows *rows,
@@ -900,252 +817,372 @@ static inline const uint16_t *v0_bilinear_get_row(struct v0_bilinear_rows *rows,
     return rows->row[slot];
 }
 
-/* Standard 960. Four byte rows occupy the same space as two Q2 rows.
- * The phase tables repeat at 2:1 and 3:2. Combine the two roundings
- * (Q5 to Q2, then Q2 to byte) so history matches Smooth exactly. */
+/* Smooth Scaling: luma rows between two source rows, at 1/32 row.
+ *
+ * All the work happens at source width, once per pair of source rows where it can; each panel
+ * row is then stretched to the panel in one pass. A pixel takes one of three ways:
+ *  - still (v0_history): cubic through the opposite field's rows too, a half-line grid;
+ *  - a hard slanted edge: towards the midpoint along the edge (v0_fine_edges);
+ *  - else: cubic through the field's own four rows.
+ * Cubic is Catmull-Rom, kept between its two centre samples: no halos. */
+static inline unsigned v0_step(unsigned a, unsigned b) { return a < b ? b - a : a - b; }
+
+struct v0_fine_edges {
+    unsigned count;
+    struct { unsigned x; uint8_t mid[16], mask[16]; } at[1600/16];
+};
+
 #ifdef __aarch64__
-static inline uint8x16_t v0_detail_third(uint8x16_t outside, uint16x8_t lo, uint16x8_t hi)
+#define V0_KEEP(v) __asm__("" : "+w"(v))    /* a constant stays in its register, not remade in the loop */
+#endif
+
+/* n: a multiple of 8. o = z*-w0 + a*w1 + b*w2 + c*-w3, held between a and b. */
+static inline void v0_fine_cubic(uint8_t *o, const uint8_t *z, const uint8_t *a, const uint8_t *b,
+                                 const uint8_t *c, unsigned n, const uint8_t w[4])
 {
-    uint8x16_t k = vdupq_n_u8(11);
-    return vshrn_high_n_u16(vshrn_n_u16(vmlal_u8(lo, vget_low_u8(outside), vget_low_u8(k)), 5),
-                            vmlal_high_u8(hi, outside, k), 5);
+    unsigned x = 0;
+#ifdef __aarch64__
+    uint8x16_t w0 = vld1q_dup_u8(w), w1 = vld1q_dup_u8(w+1), w2 = vld1q_dup_u8(w+2), w3 = vld1q_dup_u8(w+3);
+    V0_KEEP(w0); V0_KEEP(w1); V0_KEEP(w2); V0_KEEP(w3);
+/* N vectors at once: each product is four cycles away from its use on the Cortex-A53 */
+#define V0_CUBIC_BLOCK(N) for (; x + 16u*(N) <= n; x += 16u*(N)) {                              \
+        uint8x16_t p[N], q[N], l[N], r[N];                                                      \
+        uint16x8_t lo[N], hi[N];                                                                \
+        for (unsigned i = 0; i < (N); ++i) {                                                    \
+            p[i] = vld1q_u8(a+x+16u*i); q[i] = vld1q_u8(b+x+16u*i);                             \
+            l[i] = vld1q_u8(z+x+16u*i); r[i] = vld1q_u8(c+x+16u*i);                             \
+        }                                                                                       \
+        for (unsigned i = 0; i < (N); ++i) {                                                    \
+            lo[i] = vmull_u8(vget_low_u8(p[i]), vget_low_u8(w1));                               \
+            hi[i] = vmull_high_u8(p[i], w1);                                                    \
+        }                                                                                       \
+        for (unsigned i = 0; i < (N); ++i) {                                                    \
+            lo[i] = vmlal_u8(lo[i], vget_low_u8(q[i]), vget_low_u8(w2));                        \
+            hi[i] = vmlal_high_u8(hi[i], q[i], w2);                                             \
+        }                                                                                       \
+        for (unsigned i = 0; i < (N); ++i) {                                                    \
+            lo[i] = vmlsl_u8(lo[i], vget_low_u8(l[i]), vget_low_u8(w0));                        \
+            hi[i] = vmlsl_high_u8(hi[i], l[i], w0);                                             \
+        }                                                                                       \
+        for (unsigned i = 0; i < (N); ++i) {                                                    \
+            lo[i] = vmlsl_u8(lo[i], vget_low_u8(r[i]), vget_low_u8(w3));                        \
+            hi[i] = vmlsl_high_u8(hi[i], r[i], w3);                                             \
+        }                                                                                       \
+        for (unsigned i = 0; i < (N); ++i) {                                                    \
+            const uint8x16_t y = vqrshrun_high_n_s16(vqrshrun_n_s16(vreinterpretq_s16_u16(lo[i]), 6), \
+                                                     vreinterpretq_s16_u16(hi[i]), 6);          \
+            vst1q_u8(o+x+16u*i, vmaxq_u8(vminq_u8(p[i], q[i]), vminq_u8(vmaxq_u8(p[i], q[i]), y))); \
+        } }
+    V0_CUBIC_BLOCK(4u)
+    V0_CUBIC_BLOCK(1u)
+#undef V0_CUBIC_BLOCK
+    if (x < n) {
+        const uint8x8_t p = vld1_u8(a+x), q = vld1_u8(b+x);
+        uint16x8_t v = vmlal_u8(vmull_u8(p, vget_low_u8(w1)), q, vget_low_u8(w2));
+        v = vmlsl_u8(vmlsl_u8(v, vld1_u8(z+x), vget_low_u8(w0)), vld1_u8(c+x), vget_low_u8(w3));
+        vst1_u8(o+x, vmax_u8(vmin_u8(p, q), vmin_u8(vmax_u8(p, q), vqrshrun_n_s16(vreinterpretq_s16_u16(v), 6))));
+    }
+#else
+    for (; x < n; ++x) {
+        const int lo = a[x] < b[x] ? a[x] : b[x], hi = a[x] < b[x] ? b[x] : a[x];
+        const int y = v0_cubic_px(z[x], a[x], b[x], c[x], w, 6);
+        o[x] = (uint8_t)(y < lo ? lo : y > hi ? hi : y);
+    }
+#endif
+}
+
+/* Hard edges between rows a and b that lie one or two pixels aside per half row. Only where the
+ * rows differ by V0_EDGE_STEP or more, so noise and fine texture never come here, and only when
+ * three pixels along the slant match more than twice as well as straight down. */
+#define V0_EDGE_STEP 48
+static const int v0_slant[4] = {-1, 1, -2, 2};
+
+#ifdef __aarch64__
+/* How badly rows a and b match along slant d, over three pixels: 0..189. */
+static inline uint8x16_t v0_edge_cost(const uint8_t *a, const uint8_t *b, int d)
+{
+    return vsraq_n_u8(vsraq_n_u8(vshrq_n_u8(vabdq_u8(vld1q_u8(a+d-1), vld1q_u8(b-d-1)), 2),
+                                 vabdq_u8(vld1q_u8(a+d), vld1q_u8(b-d)), 2),
+                      vabdq_u8(vld1q_u8(a+d+1), vld1q_u8(b-d+1)), 2);
+}
+
+/* 16*N pixels from x on, N <= 2 vectors at once as in v0_fine_cubic */
+static inline __attribute__((always_inline)) void v0_edge_block(struct v0_fine_edges *e, const uint8_t *a,
+                                      const uint8_t *b, const uint8_t *still, unsigned x, const unsigned N)
+{
+    uint8x16_t step[2], best[2], mid[2], mask[2], cost[2];
+    for (unsigned i = 0; i < N; ++i) {
+        const uint8x16_t kept = vcombine_u8(vdup_n_u8(still[x/8u+2u*i]), vdup_n_u8(still[x/8u+2u*i+1u]));
+        step[i] = vcgeq_u8(vabdq_u8(vld1q_u8(a+x+16u*i), vld1q_u8(b+x+16u*i)), vdupq_n_u8(V0_EDGE_STEP));
+        step[i] = vbicq_u8(step[i], kept);
+    }
+    if (!vmaxvq_u8(vorrq_u8(step[0], step[N-1u]))) return;
+    for (unsigned i = 0; i < N; ++i) {
+        best[i] = vshrq_n_u8(v0_edge_cost(a+x+16u*i, b+x+16u*i, 0), 1);
+        mid[i] = mask[i] = vdupq_n_u8(0);
+    }
+    for (unsigned k = 0; k < 4u; ++k) {
+        const int d = v0_slant[k];
+        for (unsigned i = 0; i < N; ++i) cost[i] = v0_edge_cost(a+x+16u*i, b+x+16u*i, d);
+        for (unsigned i = 0; i < N; ++i) {
+            const uint8x16_t take = vcltq_u8(cost[i], best[i]);
+            best[i] = vminq_u8(best[i], cost[i]);
+            mid[i] = vbslq_u8(take, vrhaddq_u8(vld1q_u8(a+x+16u*i+d), vld1q_u8(b+x+16u*i-d)), mid[i]);
+            mask[i] = vorrq_u8(mask[i], take);
+        }
+    }
+    for (unsigned i = 0; i < N; ++i) {
+        mask[i] = vandq_u8(mask[i], step[i]);
+        if (!vmaxvq_u8(mask[i])) continue;
+        vst1q_u8(e->at[e->count].mid, mid[i]);
+        vst1q_u8(e->at[e->count].mask, mask[i]);
+        e->at[e->count++].x = x + 16u*i;
+    }
 }
 #endif
-static inline void v0_detail_horizontal(const uint8_t *in, uint8_t *out, unsigned width)
+
+static inline void v0_fine_find_edges(struct v0_fine_edges *e, const uint8_t *a, const uint8_t *b,
+                                      const uint8_t *still, unsigned width)
 {
-    if (width == 1920) {
+    unsigned x = 16;                /* not the outer 16 pixels: the slants look aside */
+    e->count = 0;
 #ifdef __aarch64__
-        for (unsigned i = 0; i < 960; i += 16) {
-            uint8x16_t a = vld1q_u8(in+i);
-            uint8x16_t b = i < 944 ? vld1q_u8(in+i+1) : vextq_u8(a, vdupq_n_u8(in[959]), 1);
-            uint8x16x2_t y = {{a, vrhaddq_u8(a, b)}};
-            vst2q_u8(out+2*i, y);
-        }
+    for (; x + 80u <= width; x += 64u) {        /* most of the picture has no step at all */
+        const uint8x16_t s = vmaxq_u8(vmaxq_u8(vabdq_u8(vld1q_u8(a+x), vld1q_u8(b+x)),
+                                               vabdq_u8(vld1q_u8(a+x+16), vld1q_u8(b+x+16))),
+                                      vmaxq_u8(vabdq_u8(vld1q_u8(a+x+32), vld1q_u8(b+x+32)),
+                                               vabdq_u8(vld1q_u8(a+x+48), vld1q_u8(b+x+48))));
+        if (vmaxvq_u8(s) < V0_EDGE_STEP) continue;
+        v0_edge_block(e, a, b, still, x, 2u);
+        v0_edge_block(e, a, b, still, x + 32u, 2u);
+    }
+    for (; x + 32u <= width; x += 16u) v0_edge_block(e, a, b, still, x, 1u);
 #else
-        for (unsigned i = 0; i < 960; ++i) {
-            out[2*i] = in[i];
-            out[2*i+1] = (uint8_t)((in[i] + in[i < 959 ? i+1 : i] + 1) >> 1);
+#define V0_STEP(d, k) v0_step(a[(int)i+(d)+(k)], b[(int)i-(d)+(k)])
+#define V0_COST(d) ((V0_STEP(d, -1) >> 2) + (V0_STEP(d, 0) >> 2) + (V0_STEP(d, 1) >> 2))
+    for (; x + 32u <= width; x += 16u) {
+        unsigned any = 0;
+        for (unsigned i = x; i < x + 16u; ++i) {
+            unsigned best = V0_COST(0) / 2u, take = 0, mid = 0;
+            for (unsigned k = 0; k < 4u; ++k) {
+                const int d = v0_slant[k];
+                if (V0_COST(d) >= best) continue;
+                best = V0_COST(d);
+                mid = (a[(int)i+d] + b[(int)i-d] + 1u) >> 1;
+                take = 1;
+            }
+            take &= V0_STEP(0, 0) >= V0_EDGE_STEP && !still[i/8u];
+            e->at[e->count].mid[i-x] = (uint8_t)mid;
+            e->at[e->count].mask[i-x] = take ? 255 : 0;
+            any |= take;
         }
+        if (any) e->at[e->count++].x = x;
+    }
+#undef V0_COST
+#undef V0_STEP
 #endif
-    } else {
+}
+
+/* The found edges in one row: from the nearer source row `from` t/16 of the way to the midpoint. */
+static inline void v0_fine_put_edges(const struct v0_fine_edges *e, uint8_t *row, const uint8_t *from, unsigned t)
+{
+    for (unsigned k = 0; k < e->count; ++k) {
+        const unsigned x = e->at[k].x;
+        const uint8_t *mid = e->at[k].mid, *mask = e->at[k].mask;
 #ifdef __aarch64__
-        uint8x16x2_t ab = vld2q_u8(in);
-        const uint8x16_t k = vdupq_n_u8(21);
-        const uint16x8_t bias = vdupq_n_u16(20);
-        for (unsigned i = 0; i < 480; i += 16) {
-            uint8x16x2_t next = i < 464 ? vld2q_u8(in+2*i+32) : ab;
-            if (i == 464) next.val[0] = vdupq_n_u8(in[959]);
-            uint8x16_t a = ab.val[0], b = ab.val[1], c = vextq_u8(a, next.val[0], 1);
-            uint16x8_t lo = vmlal_u8(bias, vget_low_u8(b), vget_low_u8(k));
-            uint16x8_t hi = vmlal_high_u8(bias, b, k);
-            uint8x16x3_t y = {{a, v0_detail_third(a,lo,hi), v0_detail_third(c,lo,hi)}};
-            vst3q_u8(out+3*i, y);
-            ab = next;
-        }
+        const uint8x16_t p = vld1q_u8(from+x), m = vld1q_u8(mid), u = vdupq_n_u8((uint8_t)(16u-t)), v = vdupq_n_u8((uint8_t)t);
+        const uint16x8_t lo = vmlal_u8(vmull_u8(vget_low_u8(p), vget_low_u8(u)), vget_low_u8(m), vget_low_u8(v));
+        const uint16x8_t hi = vmlal_high_u8(vmull_high_u8(p, u), m, v);
+        vst1q_u8(row+x, vbslq_u8(vld1q_u8(mask), vrshrn_high_n_u16(vrshrn_n_u16(lo, 4), hi, 4), vld1q_u8(row+x)));
 #else
-        for (unsigned i = 0; i < 480; ++i) {
-            unsigned a = in[2*i], b = in[2*i+1], c = in[i < 479 ? 2*i+2 : 959];
-            out[3*i] = (uint8_t)a;
-            out[3*i+1] = (uint8_t)((11*a + 21*b + 20) >> 5);
-            out[3*i+2] = (uint8_t)((21*b + 11*c + 20) >> 5);
-        }
+        for (unsigned i = 0; i < 16u; ++i)
+            if (mask[i]) row[x+i] = (uint8_t)((from[x+i]*(16u-t) + mid[i]*t + 8u) >> 4);
 #endif
     }
 }
 
-static inline const uint8_t *v0_detail_row(struct v0_bilinear_rows *rc, const uint8_t *src,
-                                            unsigned row, unsigned width)
+/* A source row to panel width, linear at 1/32 pixel: map->taps, or the same for whole ratios.
+ * in[] goes on for two bytes with its last pixel. */
+static inline void v0_fine_stretch(const struct v0_bilinear_map *map, const uint8_t *in, uint8_t *out)
 {
-    unsigned slot = row & 3u;
-    if (rc->tag[slot] != row) {
-        v0_detail_horizontal(src + 960u*row, rc->detail[slot], width);
-        rc->tag[slot] = row;
+    const unsigned width = map->width, n = v0_src_width;
+    if (width == n) { memcpy(out, in, width); return; }
+#ifdef __aarch64__
+/* a[i]*u[i] + b[i]*v[i] in 1/32, N vectors at once (see v0_fine_cubic) */
+#define V0_LERP32(N, y, a, b, u, v) do {                                                        \
+        uint16x8_t lo[N], hi[N];                                                                \
+        for (unsigned i = 0; i < (N); ++i) {                                                    \
+            lo[i] = vmull_u8(vget_low_u8(a), vget_low_u8(u)); hi[i] = vmull_high_u8(a, u); }    \
+        for (unsigned i = 0; i < (N); ++i) {                                                    \
+            lo[i] = vmlal_u8(lo[i], vget_low_u8(b), vget_low_u8(v)); hi[i] = vmlal_high_u8(hi[i], b, v); } \
+        for (unsigned i = 0; i < (N); ++i)                                                      \
+            y = vrshrn_high_n_u16(vrshrn_n_u16(lo[i], 5), hi[i], 5);                            \
+    } while (0)
+    uint8x16_t k11 = vdupq_n_u8(11), k21 = vdupq_n_u8(21);
+    V0_KEEP(k11); V0_KEEP(k21);
+    const uint8_t *const stop = in + n;
+    if (width == 2u*n) {
+#define V0_BLOCK(N) for (; in + 16u*(N) <= stop; in += 16u*(N), out += 32u*(N)) {               \
+            uint8x16_t a[N], m[N];                                                              \
+            for (unsigned i = 0; i < (N); ++i) { a[i] = vld1q_u8(in+16u*i); m[i] = vld1q_u8(in+16u*i+1u); } \
+            for (unsigned i = 0; i < (N); ++i) m[i] = vrhaddq_u8(a[i], m[i]);                   \
+            for (unsigned i = 0; i < (N); ++i) {                                                \
+                vst1q_u8(out+32u*i, vzip1q_u8(a[i], m[i])); vst1q_u8(out+32u*i+16u, vzip2q_u8(a[i], m[i])); } }
+        V0_BLOCK(4u)
+        V0_BLOCK(1u)
+#undef V0_BLOCK
+        return;
     }
-    return rc->detail[slot];
-}
-
-typedef uint8_t v0_pixels __attribute__((vector_size(16)));
-static inline v0_pixels v0_pixels_at(const uint8_t *p)
-{
-    v0_pixels v;
-    memcpy(&v, p, sizeof v);
-    return v;
-}
-
-static inline v0_pixels v0_absdiff(v0_pixels a, v0_pixels b)
-{
-#ifdef __aarch64__
-    return vabdq_u8(a, b);
+    if (width == 3u*n) {
+#define V0_BLOCK(N) for (; in + 16u*(N) <= stop; in += 16u*(N), out += 48u*(N)) {               \
+            uint8x16_t a[N], b[N];                                                              \
+            uint8x16x3_t y[N];                                                                  \
+            for (unsigned i = 0; i < (N); ++i) { y[i].val[0] = a[i] = vld1q_u8(in+16u*i); b[i] = vld1q_u8(in+16u*i+1u); } \
+            V0_LERP32(N, y[i].val[1], a[i], b[i], k21, k11);                                    \
+            V0_LERP32(N, y[i].val[2], a[i], b[i], k11, k21);                                    \
+            for (unsigned i = 0; i < (N); ++i) vst3q_u8(out+48u*i, y[i]); }
+        V0_BLOCK(4u)
+        V0_BLOCK(1u)
+#undef V0_BLOCK
+        return;
+    }
+    if (2u*width == 3u*n) {
+        for (; in < stop; in += 32u, out += 48u) {
+            const uint8x16x2_t p = vld2q_u8(in), q = vld2q_u8(in+2);
+            const uint8x16_t a[2] = {p.val[0], q.val[0]};
+            uint8x16x3_t y = {{p.val[0]}};
+            V0_LERP32(2u, y.val[1u+i], a[i], p.val[1], k11, k21);
+            vst3q_u8(out, y);
+        }
+        return;
+    }
+    const struct v0_bilinear_taps *t = map->taps[0];
+    const uint8_t *const last = out + width;
+    uint8x16_t unit = vdupq_n_u8(32);
+    V0_KEEP(unit);
+#define V0_BLOCK(N, window) for (; out + 16u*(N) <= last; out += 16u*(N), t += (N)) {           \
+        uint8x16_t a[N], b[N], u[N], v[N], y[N];                                                \
+        for (unsigned i = 0; i < (N); ++i) {                                                    \
+            const uint8x16x2_t s = v0_load(in + t[i].offset, window);                           \
+            a[i] = v0_gather(s, t[i].a, window); b[i] = v0_gather(s, t[i].b, window);           \
+            v[i] = vld1q_u8(t[i].frac); u[i] = vsubq_u8(unit, v[i]);                            \
+        }                                                                                       \
+        V0_LERP32(N, y[i], a[i], b[i], u[i], v[i]);                                             \
+        for (unsigned i = 0; i < (N); ++i) vst1q_u8(out+16u*i, y[i]); }
+    if (map->window[0] == 32u) { V0_BLOCK(4u, 32u) V0_BLOCK(1u, 32u) }
+    else { V0_BLOCK(4u, 16u) V0_BLOCK(1u, 16u) }
+#undef V0_BLOCK
+#undef V0_LERP32
 #else
-    v0_pixels mask = a < b;
-    return ((a-b) ^ mask) - mask;
+    for (unsigned x = 0; x < width; ++x) {
+        const struct v0_bilinear_taps *t = &map->taps[0][x/16u];
+        const uint8_t *p = in + t->offset;
+        const unsigned f = t->frac[x&15u];
+        out[x] = (uint8_t)((p[t->a[x&15u]]*(32u-f) + p[t->b[x&15u]]*f + 16u) >> 5);
+    }
 #endif
 }
 
-static inline int v0_any(v0_pixels mask)
-{
-#ifdef __aarch64__
-    return vmaxvq_u8(mask) != 0;
-#else
-    uint64_t words[2];
-    memcpy(words, &mask, sizeof words);
-    return (words[0] | words[1]) != 0;
-#endif
-}
-
-/* Three differences in one byte per lane. The largest possible score
- * including the direction penalty is 193. */
-static inline v0_pixels v0_detail_cost(const uint8_t *a, const uint8_t *b)
-{
-    v0_pixels l = v0_absdiff(v0_pixels_at(a-1), v0_pixels_at(b-1));
-    v0_pixels m = v0_absdiff(v0_pixels_at(a), v0_pixels_at(b));
-    v0_pixels r = v0_absdiff(v0_pixels_at(a+1), v0_pixels_at(b+1));
-    return (l >> 2) + (m >> 2) + (r >> 2);
-}
-
-static inline v0_pixels v0_average(v0_pixels a, v0_pixels b)
-{
-#ifdef __aarch64__
-    return vrhaddq_u8(a, b);
-#else
-    return (a | b) - ((a ^ b) >> 1);
-#endif
-}
-
-static inline void v0_detail_history(struct v0_history_line *l, uint32_t gen,
-                                     const uint8_t *src, unsigned width)
+/* v0_history_put for a source row. still: per 8 pixels. */
+static inline void v0_fine_history(struct v0_history_line *l, uint32_t gen, const uint8_t *src, unsigned width)
 {
     if (l->valid && l->field == gen) return;
     if (l->valid && gen - l->field == 2u) {
-        for (unsigned x = 0; x < width; x += 16) {
-            v0_pixels y = v0_pixels_at(src+x);
-            l->still[x/16] = v0_any(v0_absdiff(y, v0_pixels_at(l->y+x)) > 10) ? 0 : 255;
-            memcpy(l->y+x, &y, 16);
+        unsigned x = 0;
+#ifdef __aarch64__
+        const uint8x8_t limit = vdup_n_u8(10);
+        for (; x + 64u <= width; x += 64u) {
+            uint8x16_t y[4], d[4];
+            for (unsigned i = 0; i < 4u; ++i) y[i] = vld1q_u8(src+x+16u*i);
+            for (unsigned i = 0; i < 4u; ++i) d[i] = vabdq_u8(y[i], vld1q_u8(l->y+x+16u*i));
+            const uint8x16_t m = vpmaxq_u8(vpmaxq_u8(d[0], d[1]), vpmaxq_u8(d[2], d[3]));
+            vst1_u8(l->still+x/8u, vcle_u8(vpmax_u8(vget_low_u8(m), vget_high_u8(m)), limit));
+            for (unsigned i = 0; i < 4u; ++i) vst1q_u8(l->y+x+16u*i, y[i]);
         }
+        for (; x < width; x += 8u) {
+            const uint8x8_t y = vld1_u8(src+x);
+            l->still[x/8u] = vmaxv_u8(vabd_u8(y, vld1_u8(l->y+x))) <= 10u ? 255 : 0;
+            vst1_u8(l->y+x, y);
+        }
+#else
+        for (; x < width; x += 8u) {
+            int same = 1;
+            for (unsigned i = x; i < x+8u; ++i) same &= v0_step(src[i], l->y[i]) <= 10u;
+            l->still[x/8u] = same ? 255 : 0;
+        }
+        memcpy(l->y, src, width);
+#endif
     } else {
-        memset(l->still, 0, width/16);
+        memset(l->still, 0, width/8u);
         memcpy(l->y, src, width);
     }
     l->field = gen;
     l->valid = 1;
 }
 
-/* Clamp Catmull-Rom to its two central samples to avoid bright/dark halos. */
-static inline v0_pixels v0_detail_cubic(v0_pixels z, v0_pixels a, v0_pixels b, v0_pixels c,
-                                         const uint8_t *w)
+/* The cnt panel rows at phase[] (1/32) between source rows r and r+1. Reads rows first..end-1. */
+static void v0_fine_vertical(const struct v0_bilinear_map *map, const uint8_t *src,
+                             unsigned first, unsigned end, unsigned r, unsigned height, int shift,
+                             uint32_t gen, const unsigned *phase, uint8_t *const *out, unsigned cnt,
+                             struct v0_history *hist)
 {
-#ifdef __aarch64__
-    uint8x16_t y = V0_CUBIC_NEON(z, a, b, c, vdupq_n_u8(w[0]), vdupq_n_u8(w[1]),
-                                 vdupq_n_u8(w[2]), vdupq_n_u8(w[3]), 6);
-    return vmaxq_u8(vminq_u8(a,b), vminq_u8(vmaxq_u8(a,b), y));
-#else
-    typedef int16_t wide __attribute__((vector_size(32)));
-    wide lo = __builtin_convertvector(a, wide), hi = __builtin_convertvector(b, wide);
-    wide y = (lo*w[1] + hi*w[2] - __builtin_convertvector(z,wide)*w[0]
-              - __builtin_convertvector(c,wide)*w[3] + 32) >> 6;
-    wide swap = lo > hi, delta = (lo ^ hi) & swap;
-    lo ^= delta;
-    hi ^= delta;
-    y ^= (y ^ lo) & (y < lo);
-    y ^= (y ^ hi) & (y > hi);
-    return __builtin_convertvector(y, v0_pixels);
-#endif
-}
-
-static inline v0_pixels v0_detail_lerp(v0_pixels a, v0_pixels b, unsigned t)
-{
-#ifdef __aarch64__
-    uint8x16_t u = vdupq_n_u8(16-t), v = vdupq_n_u8(t);
-    uint16x8_t lo = vmlal_u8(vmull_u8(vget_low_u8(a), vget_low_u8(u)), vget_low_u8(b), vget_low_u8(v));
-    return vrshrn_high_n_u16(vrshrn_n_u16(lo, 4), vmlal_high_u8(vmull_high_u8(a,u), b,v), 4);
-#else
-    typedef uint16_t wide __attribute__((vector_size(32)));
-    wide l = __builtin_convertvector(a, wide), r = __builtin_convertvector(b, wide);
-    return __builtin_convertvector((l*16 + (r-l)*(uint16_t)t + 8) >> 4, v0_pixels);
-#endif
-}
-
-/* On still blocks use the opposite field as the half-line grid. Its
- * outer taps must independently pass the same age and motion checks.
- * On moving blocks retain the five-direction estimate on diagonals. */
-static void v0_detail_vertical(const struct v0_bilinear_map *map, const uint8_t *src,
-                               struct v0_bilinear_rows *rows, unsigned first, unsigned end,
-                               unsigned r, unsigned height, int shift, uint32_t gen,
-                               const unsigned *phase, uint8_t *const *out, unsigned count,
-                               struct v0_history *hist)
-{
-    unsigned width = map->width;
-    const uint8_t *a = v0_detail_row(rows, src, r, width);
-    const uint8_t *b = r+1 < end ? v0_detail_row(rows, src, r+1, width) : a;
-    const int four = r > first && r+2 < end;
-    const uint8_t *z = four ? v0_detail_row(rows, src, r-1, width) : a;
-    const uint8_t *c = four ? v0_detail_row(rows, src, r+2, width) : b;
-    const struct v0_history_line *mid = NULL, *before = NULL, *after = NULL;
-    struct v0_history_line *cur = NULL;
-    if (hist && a != b && (shift == -1 || shift == 1)) {
+    const unsigned width = v0_src_width, groups = width/8u;
+    const uint8_t *a = src + (size_t)r*width, *b = r+1u < end ? a+width : a;
+    const uint8_t *z = r > first ? a-width : a, *c = r+2u < end ? b+width : b;
+    const uint8_t *mid = NULL, *before = a, *after = b;
+    uint8_t still[1600/8] = {0}, row[1600+2];
+    if (hist && a != b && (shift == -1 || shift == 1) && (height == 240u || height == 288u)) {
         if (hist->width != width || hist->height != height) {
-            for (unsigned i = 0; i < 288; ++i)
+            for (unsigned i = 0; i < 288u; ++i)
                 hist->line[0][i].valid = hist->line[1][i].valid = 0;
             hist->width = width;
             hist->height = height;
         }
-        unsigned p = shift > 0, j = r + p;
-        cur = hist->line[p]+r;
-        v0_detail_history(cur, gen, a, width);
-        v0_detail_history(cur+1, gen, b, width);
-        mid = hist->line[1-p]+j;
-        if (!mid->valid || gen-mid->field != 1u) mid = NULL;
-        if (mid && j && mid[-1].valid && gen-mid[-1].field == 1u) before = mid-1;
-        if (mid && j+1 < height && mid[1].valid && gen-mid[1].field == 1u) after = mid+1;
+        const unsigned parity = shift > 0, j = r + parity;
+        struct v0_history_line *cur = hist->line[parity] + r;
+        const struct v0_history_line *prev = hist->line[1u-parity] + j;
+        v0_fine_history(cur, gen, a, width);
+        v0_fine_history(cur+1, gen, b, width);
+#define V0_LAST_FIELD(l) ((l)->valid && gen - (l)->field == 1u)
+        if (V0_LAST_FIELD(prev)) {
+            mid = prev->y;
+            for (unsigned g = 0; g < sizeof still; ++g) still[g] = cur[0].still[g] & cur[1].still[g] & prev->still[g];
+            if (j && V0_LAST_FIELD(prev-1)) before = prev[-1].y;
+            if (j+1u < height && V0_LAST_FIELD(prev+1)) after = prev[1].y;
+        }
+#undef V0_LAST_FIELD
     }
-    for (unsigned x = 0; x < width; x += 16) {
-        unsigned g = x/16;
-        v0_pixels l = v0_pixels_at(a+x), h = v0_pixels_at(b+x);
-        int still = mid && mid->still[g] && cur->still[g] && cur[1].still[g];
-        v0_pixels m = still ? v0_pixels_at(mid->y+x) : v0_average(l,h);
-        /* Constant central taps force the same result even after clamping. */
-        if (!v0_any((l^h) | (l^m))) {
-            for (unsigned k = 0; k < count; ++k) memcpy(out[k]+x, &l, 16);
-            continue;
+    /* runs of groups that take the same way: even ones the field's own rows, odd ones still */
+    uint16_t run[1600/8 + 2];
+    unsigned runs = 0;
+    run[0] = 0;
+    for (unsigned g = 0; g < groups; ++runs) {
+        const uint8_t want = runs & 1u ? 255 : 0;
+        for (uint64_t eight; g + 8u <= groups; g += 8u) {
+            memcpy(&eight, still + g, 8u);
+            if (eight != (want ? ~(uint64_t)0 : 0u)) break;
         }
-        if (still) {
-            int left = before && before->still[g], right = after && after->still[g];
-            v0_pixels u = left ? v0_pixels_at(before->y+x) : l;
-            v0_pixels v = right ? v0_pixels_at(after->y+x) : h;
-            for (unsigned k = 0; k < count; ++k) {
-                unsigned t = phase[k];
-                const uint8_t *w = map->detail_w[(2*t)&31];
-                v0_pixels y = t < 16 ? (left ? v0_detail_cubic(u,l,m,h,w) : v0_detail_lerp(l,m,t))
-                                     : (right ? v0_detail_cubic(l,m,h,v,w) : v0_detail_lerp(h,m,32-t));
-                memcpy(out[k]+x, &y, 16);
+        while (g < groups && still[g] == want) ++g;
+        run[runs+1u] = (uint16_t)(8u*g);
+    }
+    struct v0_fine_edges edges;
+    if (a != b) v0_fine_find_edges(&edges, a, b, still, width);
+    else edges.count = 0;
+    for (unsigned k = 0; k < cnt; ++k) {
+        const unsigned t = phase[k];
+        if (!t) memcpy(row, a, width);
+        else {
+            for (unsigned i = 0; i < runs; ++i) {
+                const unsigned x = run[i], n = run[i+1u] - x;
+                if (!n) continue;
+                if (!(i & 1u)) v0_fine_cubic(row+x, z+x, a+x, b+x, c+x, n, map->fine_w[t]);
+                else if (t < 16u) v0_fine_cubic(row+x, before+x, a+x, mid+x, b+x, n, map->fine_w[2u*t]);
+                else v0_fine_cubic(row+x, a+x, mid+x, b+x, after+x, n, map->fine_w[2u*t-32u]);
             }
-            continue;
+            v0_fine_put_edges(&edges, row, t < 16u ? a : b, t < 16u ? t : 32u-t);
         }
-        v0_pixels mask = {0};
-        if (x >= 5 && x+21 <= width && v0_any(v0_absdiff(l,h) >= 4)) {
-            v0_pixels cost = v0_detail_cost(a+x,b+x);
-            static const int offset[] = {-2,2,-4,4};
-            for (unsigned i = 0; i < 4; ++i) {
-                int d = offset[i];
-                const uint8_t *p = a+x+d, *q = b+x-d;
-                v0_pixels score = v0_detail_cost(p,q) + (uint8_t)(i < 2 ? 2 : 4);
-                v0_pixels take = (score < cost) & (score <= 18);
-                cost = (take & score) | (~take & cost);
-                m = (take & v0_average(v0_pixels_at(p),v0_pixels_at(q))) | (~take & m);
-                mask |= take;
-            }
-        }
-        const int diagonal = v0_any(mask);
-        v0_pixels u = v0_pixels_at(z+x), v = v0_pixels_at(c+x);
-        for (unsigned k = 0; k < count; ++k) {
-            unsigned t = phase[k];
-            v0_pixels y = v0_detail_cubic(u,l,h,v,map->detail_w[t]);
-            if (diagonal || !four) {
-                v0_pixels edge = t < 16 ? v0_detail_lerp(l,m,t) : v0_detail_lerp(h,m,32-t);
-                y = four ? (mask & edge) | (~mask & y) : edge;
-            }
-            memcpy(out[k]+x, &y, 16);
-        }
+        row[width] = row[width+1u] = row[width-1u];
+        v0_fine_stretch(map, row, out[k]);
     }
 }
 
@@ -1171,7 +1208,7 @@ static inline void v0_resample_bilinear_with_cache(unsigned out_width, const uin
     if (rc) {
         if (rc->width != out_width || rc->height != height || rc->uv != uv ||
             rc->gen != gen || rc->src_base != src_base) {
-            rc->tag[0] = rc->tag[1] = rc->tag[2] = rc->tag[3] = ~0u;
+            rc->tag[0] = rc->tag[1] = ~0u;
             rc->width = out_width;
             rc->height = height;
             rc->uv = uv;
@@ -1180,7 +1217,7 @@ static inline void v0_resample_bilinear_with_cache(unsigned out_width, const uin
         }
         rows = rc;
     } else {
-        local_rows.tag[0] = local_rows.tag[1] = local_rows.tag[2] = local_rows.tag[3] = ~0u;
+        local_rows.tag[0] = local_rows.tag[1] = ~0u;
     }
 
     uint8_t *const bars = rc ? rc->bars : NULL;
@@ -1220,10 +1257,9 @@ static inline void v0_resample_bilinear_with_cache(unsigned out_width, const uin
                 outs[cnt++] = row_full + pad;
                 y = y2;
             }
-            if (v0_detail960 && smooth && v0_src_width == 960 && (out_width == 1440 || out_width == 1920)
-                && (height == 240 || height == 288)) {
-                v0_detail_vertical(map, src_base, rows, avail_first, max_row, r0, height, shift, gen,
-                                   phase, outs, cnt, rc ? rc->history : NULL);
+            if (smooth) {
+                v0_fine_vertical(map, src_base, avail_first, max_row, r0, height, shift, gen,
+                                 phase, outs, cnt, rc ? rc->history : NULL);
             } else {
                 const uint16_t *a = v0_bilinear_get_row(rows, map, src_base, r0, uv);
                 const uint16_t *b = between ? v0_bilinear_get_row(rows, map, src_base, r1, uv) : a;
@@ -1237,8 +1273,7 @@ static inline void v0_resample_bilinear_with_cache(unsigned out_width, const uin
                         h->height = height;
                     }
                     v0_adaptive_vertical(h, gen, shift, r0, a, b, out_width, phase, outs, cnt);
-                } else if (smooth) v0_smooth_vertical(a, b, out_width, phase, outs, cnt, NULL);
-                else v0_bilinear_vertical(a, b, out_width, phase, outs, cnt);
+                } else v0_bilinear_vertical(a, b, out_width, phase, outs, cnt);
             }
         } else if (uv) {
             unsigned cw = out_width / 2u;

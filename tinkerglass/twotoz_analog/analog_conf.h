@@ -191,6 +191,8 @@ static inline int rk_sampling_width(int mode, int width, int dir)
 
 static inline int rk_session_width(const rk_conf_t *c)
 {
+    /* At Standard, 960 is the Detail preset. High's or Full's 960 does not become that at 10 MHz. */
+    if (!c->rf_bw && c->sampling && c->decode_width == 960) return 800;
     return rk_sampling_width(c->rf_bw ? c->sampling : 0, c->decode_width, 0);
 }
 

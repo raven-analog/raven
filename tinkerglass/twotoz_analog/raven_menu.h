@@ -616,10 +616,12 @@ static void vm_exp_key(struct view_menu *vm, enum vm_key k)
     } else if (vm->exp_sel == RAVEN_EXP_SAMPLING) {
         if (!vm->conf.rf_bw) return;
         vm->m.sampling = vm->conf.sampling = (vm->conf.sampling + (k == VM_LEFT ? 2 : 1)) % 3;
+        if (!vm->conf.sampling && vm->conf.decode_width == 960) vm->conf.decode_width = 800;   /* not Detail unasked */
         vm->m.decode_width = vm->conf.decode_width = rk_session_width(&vm->conf);
     } else if (vm->exp_sel == RAVEN_EXP_RESOLUTION) {
         vm->m.decode_width = vm->conf.decode_width =
             rk_sampling_width(vm->m.sampling, vm->m.decode_width, k == VM_LEFT ? -1 : 1);
+        if (!vm->m.sampling && vm->m.decode_width == 960) vm->conf.sampling = 0;   /* Detail is a Standard preset */
     } else if (vm->exp_sel == RAVEN_EXP_HIRES) {
         if (vm->m.decode_width < 1280) return;
         vm->m.hires_saver = vm->conf.hires_saver = (vm->conf.hires_saver + (k == VM_LEFT ? 3 : 1)) % 4;

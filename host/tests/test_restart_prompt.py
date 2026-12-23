@@ -123,6 +123,23 @@ int main(void) {
     vm.exp_sel = RAVEN_EXP_SMOOTH; vm_exp_key(&vm, VM_OK);
     assert(vm.m.decode_width == 960 && vm.conf.sampling == 1 && vm.conf.smooth_scaling);
 
+    /* 960 at High or Full is not a choice for Detail: Standard and 10 MHz then run 800 */
+    for (int full = 0; full <= 1; ++full) {
+        vm = fresh(); vm.exp_sel = RAVEN_EXP_SAMPLING;
+        vm.m.sampling = vm.conf.sampling = 1 + full;
+        vm.m.decode_width = vm.conf.decode_width = 960;
+        assert(rk_session_width(&vm.conf) == 960);
+        vm.conf.rf_bw = 0; assert(rk_session_width(&vm.conf) == 800); vm.conf.rf_bw = 1;
+        vm_exp_key(&vm, full ? VM_RIGHT : VM_LEFT);
+        assert(!vm.conf.sampling && vm.m.decode_width == 800 && vm.conf.decode_width == 800);
+    }
+    /* but at 10 MHz it can be chosen, whatever sampling is saved for 20 MHz */
+    vm = fresh(); vm.exp_sel = RAVEN_EXP_RESOLUTION;
+    vm.conf.rf_bw = vm.m.rf_bw = 0; vm.conf.sampling = 1; vm.m.sampling = 0;
+    vm.m.decode_width = vm.conf.decode_width = 800;
+    vm_exp_key(&vm, VM_RIGHT);
+    assert(vm.m.decode_width == 960 && rk_session_width(&vm.conf) == 960);
+
     vm = fresh(); vm.exp_sel = RAVEN_EXP_USB_KIB; vm_exp_key(&vm, VM_RIGHT);
     vm_exp_key(&vm, VM_BACK); assert(vm.screen == VM_SCR_RX);                 /* works at once */
 
