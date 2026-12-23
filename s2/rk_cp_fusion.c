@@ -231,7 +231,7 @@ static void rk_cp_main(uint32_t stock_rbar12, uint32_t stock_rasr12)
             uint32_t peak = 0u, clips = 0u;
             if (!job->error && job->ring_n) {
                 const uint32_t *ring = (const uint32_t *)(uintptr_t)job->ring;
-                uint32_t rn = job->ring_n, st = job->stride, cnt = job->count, p = pos0;
+                uint32_t rn = job->ring_n, st = job->stride & ~(uint32_t)QUAD_HOLD, cnt = job->count, p = pos0;
                 for (uint32_t s = 0u; s < cnt; s += 64u) {
                     const uint32_t *row = ring + p * st;
                     uint32_t m = max4(abs4(row[0]), abs4(row[1]));

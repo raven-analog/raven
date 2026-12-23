@@ -13,7 +13,12 @@ struct quad_state {
     uint32_t previous;
     uint32_t weights[4];
     uint32_t noise[4];     /* each chain's averaged noise power; 0 = no estimate yet */
+    uint32_t held, level;  /* QUAD_HOLD: the samples these weights have served, and their level */
 };
+
+/* Or'd into stride_words: weights serve up to two blocks of samples before the next estimate. At
+ * Full that is 67 us, one block at Standard: the weights move at Standard's pace, for half the work. */
+enum { QUAD_HOLD = 0x100 };
 
 /* IQ8X4 (Phase D, g3_1600 only): four chains of native signed 8-bit I/Q, one 8-byte record
  * per sample instant at bw=4 (at bw=5 there are two records per Standard output,
@@ -42,7 +47,7 @@ extern int32_t quad8_bias_q8;
 void quad8_lanes(const uint32_t weights[4], uint32_t lanes[5]);
 
 /* n combined samples (Im << 16 | Re, int16) per call into out (4 B each). stride_words 2
- * (single), 3 (3:2, aligned groups of four outputs), or 4 (pair mean). Returns the summed probe power. */
+ * (single), 3 (3:2, aligned groups of four outputs), or 4 (pair mean), and QUAD_HOLD. Returns the summed probe power. */
 uint64_t quad8_iq_ring(struct quad_state *state, const uint32_t *ring, unsigned ring_n,
                        unsigned *position, uint32_t *out, unsigned samples, unsigned stride_words);
 void quad8_iq(const uint32_t *rec, uint32_t *out, unsigned n, const uint32_t lanes[5], uint32_t *previous);

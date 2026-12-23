@@ -1157,6 +1157,7 @@ __attribute__((noinline)) static void run_iq_stream_blk(void *dev, uint32_t ant_
                                               RK_FM_IQ8X4_FLAG | RK_FM_SHORT_BLOCK_FLAG | RK_FM_TINY_BLOCK_FLAG |
                                               RK_FM_4K_BLOCK_FLAG | RK_FM_RATE_MASK);
     const uint32_t per_tick64 = rk_fm_rate(requested_modes) / 64000u;
+    const uint32_t hold = (requested_modes & RK_FM_RATE_MASK) == RK_FM_FULL_FLAG ? QUAD_HOLD : 0u;
     /* one gain for all four receivers, as upstream tinkerglass does for IQ8X4 (hook.c fg_frame) */
     const uint32_t fast = (decim & RK_FM_FAST_GAIN_FLAG) != 0;
     if (ant_sel != 3u || fmt != RK_FMT_FM_S8 || !(decim & RK_FM_IQ8X4_FLAG) || !cfg_ok()) {
@@ -1389,7 +1390,7 @@ __attribute__((noinline)) static void run_iq_stream_blk(void *dev, uint32_t ant_
             /* CP reads and invalidates its own ring lines inside rk_cp_serve; AP never reads the ring. */
             uint32_t tc1 = rk_dwt_cycles();
             uint32_t pos = rd_pos;
-            if (!rk_cp_push(ring_base, ring_n, &pos, want, sb / 4u, dst + blk_out_done, &pw)) goto dma_failed;
+            if (!rk_cp_push(ring_base, ring_n, &pos, want, sb / 4u | hold, dst + blk_out_done, &pw)) goto dma_failed;
             blk_out_done += want;
             uint32_t demod_cycles = rk_dwt_cycles() - tc1;
             g_prof.demod_cycles += demod_cycles;

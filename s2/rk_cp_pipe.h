@@ -39,7 +39,8 @@ enum { RK_CP_SLOT_BYTES = QUAD_BLOCK * 4u };
 static inline void rk_cp_serve(struct rk_cp_job *job, struct quad_state *fusion,
                                uintptr_t ring_lo, uintptr_t ring_hi)
 {
-    unsigned pos = job->position, count = job->count, stride = job->stride;
+    unsigned pos = job->position, count = job->count;
+    unsigned stride = job->stride & ~(unsigned)QUAD_HOLD, hold = job->stride & QUAD_HOLD;
     uintptr_t ring = job->ring;
     uint32_t ring_n = job->ring_n, slot = job->out_slot;
     unsigned valid = (stride == 2u || stride == 3u || stride == 4u) && count && count <= QUAD_BLOCK &&
@@ -56,11 +57,11 @@ static inline void rk_cp_serve(struct rk_cp_job *job, struct quad_state *fusion,
             RK_CP_SERVE_INV(ring, (count - first) * stride * 4u);
     }
     if (job->reset) {
-        fusion->previous = 0;
+        fusion->previous = fusion->held = 0;
         for (unsigned a = 0; a < 4; ++a) fusion->weights[a] = fusion->noise[a] = 0;
     }
     job->power = quad8_iq_ring(fusion, (const uint32_t *)ring, ring_n, &pos,
-                               (uint32_t *)(RK_CP_OUT + slot * RK_CP_SLOT_BYTES), count, stride);
+                               (uint32_t *)(RK_CP_OUT + slot * RK_CP_SLOT_BYTES), count, stride | hold);
     job->position = pos;
 }
 
@@ -148,8 +149,9 @@ static inline uint64_t rk_cp_power(const struct rk_cp_job *job)
 }
 
 /* Hand `count` samples at *position to the CP, and take the phase of the chunk before while it
- * works. The FM for this chunk is written later (the next push or rk_cp_drain). *position moves
- * on by count; the pending chunk's power is added to *power. 0: the CP failed or did not answer. */
+ * works. stride: words a record, with QUAD_HOLD at Full. The FM for this chunk is written later
+ * (the next push or rk_cp_drain). *position moves on by count; the pending chunk's power is added
+ * to *power. 0: the CP failed or did not answer. */
 static inline int rk_cp_push(uint32_t ring, unsigned ring_n, unsigned *position, unsigned count,
                              unsigned stride, uint8_t *fm, uint64_t *power)
 {

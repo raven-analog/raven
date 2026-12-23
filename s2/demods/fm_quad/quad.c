@@ -400,6 +400,8 @@ uint64_t quad8_iq_ring(struct quad_state *state, const uint32_t *ring, unsigned 
                        unsigned *position, uint32_t *out, unsigned samples, unsigned stride_words)
 {
     unsigned pos = *position;
+    unsigned hold = stride_words & QUAD_HOLD;
+    stride_words &= ~(unsigned)QUAD_HOLD;
     uint64_t power = 0;
     uint32_t lanes[5];
     for (unsigned done = 0; done < samples;) {
@@ -411,9 +413,16 @@ uint64_t quad8_iq_ring(struct quad_state *state, const uint32_t *ring, unsigned 
         const uint32_t *rec = ring + pos * stride_words;
         /* A 12-byte effective stride is not an IQ record boundary.
          * Probe the original 8-byte records, never split the antenna pairs. */
-        uint32_t level = stride_words == 3
-            ? quad8_weights(state, rec, count * 3u / 2u, 2u)
-            : quad8_weights(state, rec, count, stride_words);
+        uint32_t level = state->level;
+        if (hold && state->held && state->held + count <= 2u * QUAD_BLOCK) {
+            state->held += count;
+        } else {
+            level = stride_words == 3
+                ? quad8_weights(state, rec, count * 3u / 2u, 2u)
+                : quad8_weights(state, rec, count, stride_words);
+            state->level = level;
+            state->held = count >= QUAD_POINTS ? count : 0;   /* fewer: nothing was estimated */
+        }
         quad8_lanes(state->weights, lanes);
         if (stride_words == 3)
             quad8_iq_high(rec, out + done, count, lanes, &state->previous);

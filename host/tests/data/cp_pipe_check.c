@@ -77,13 +77,14 @@ int main(void)
     int bad = 0;
     g_job = low_alloc(4096);
     g_out = (uintptr_t)low_alloc(2 * RK_CP_SLOT_BYTES);
-    for (unsigned stride = 2; stride <= 4; ++stride) {
-        uint32_t *ring = low_alloc(RING_N * stride * 4u);
+    for (unsigned mode = 2; mode <= 5; ++mode) {      /* 5: Full, stride 2 with the weights held */
+        const unsigned words = mode == 5 ? 2u : mode, stride = mode == 5 ? words | QUAD_HOLD : words;
+        uint32_t *ring = low_alloc(RING_N * words * 4u);
         if (!g_job || !g_out || !ring) { puts("mmap failed"); return 2; }
         g_ring_lo = (uintptr_t)ring;
-        g_ring_hi = g_ring_lo + RING_N * stride * 4u;
+        g_ring_hi = g_ring_lo + RING_N * words * 4u;
         /* four antennas, one FM tone each with its own phase and level, plus noise */
-        for (unsigned k = 0; k < RING_N * stride / 2u; ++k) {
+        for (unsigned k = 0; k < RING_N * words / 2u; ++k) {
             for (unsigned w = 0; w < 2; ++w) {
                 uint32_t word = 0;
                 for (unsigned a = 0; a < 2; ++a) {
@@ -110,6 +111,7 @@ int main(void)
         uint64_t pw[BLOCKS] = {0}, ref_pw[BLOCKS] = {0};
         struct quad_state one = {0};
         uint32_t ref_prev = 0;
+        unsigned chunks = 0, kept = 0, age = 0;
         unsigned pos = 1000u, ref_pos = 1000u;
         rk_cp_begin();
         for (unsigned b = 0; b < BLOCKS; ++b) {
@@ -121,8 +123,17 @@ int main(void)
                 if (!rk_cp_push((uint32_t)(uintptr_t)ring, RING_N, &pos, want, stride, fm[b] + done, &pw[b])) {
                     printf("push failed b=%u done=%u\n", b, done); return 1;
                 }
+                const struct quad_state was = one;
                 ref_pw[b] += quad8_iq_ring(&one, ring, RING_N, &ref_pos, iq, want, stride) >> 8;
                 quad_iq16_phase(iq, ref[b] + done, want, &ref_prev);
+                {   /* weights never serve more than two blocks, and only Full keeps them at all */
+                    const int same = !memcmp(was.weights, one.weights, sizeof was.weights) &&
+                                     !memcmp(was.noise, one.noise, sizeof was.noise);
+                    age = same ? age + want : want;
+                    chunks += want >= 32u;
+                    kept += want >= 32u && same;
+                    if (age > (mode == 5 ? 2048u : 1024u + 31u)) { printf("mode %u: weights %u samples old\n", mode, age); bad++; }
+                }
                 done += want;
                 if (pos != ref_pos) { printf("position %u != %u\n", pos, ref_pos); bad++; }
             }
@@ -133,6 +144,7 @@ int main(void)
                 bad++;
             }
         }
+        if (mode == 5 ? kept < chunks / 3u : kept) { printf("mode %u: %u of %u chunks kept\n", mode, kept, chunks); bad++; }
         {   /* the scene must give a real FM signal, not a constant */
             unsigned seen[256] = {0}, kinds = 0;
             for (unsigned k = 0; k < BLOCK; ++k) kinds += !seen[fm[3][k]]++;
