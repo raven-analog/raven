@@ -337,45 +337,55 @@ static void rk_pq_luma(int16_t *ycol, int level)
     if (k <= 0) return;
     rk_pq_tables();
     const int32_t t0 = g_pq_taps[k][0], t1 = g_pq_taps[k][1], t2 = g_pq_taps[k][2], t3 = g_pq_taps[k][3];
-    /* Edge-padded L1-hot buffer avoids loop-carried dependencies and enables branchless 8-wide NEON. */
-    int16_t src[RK_FIELD_MAX_WIDTH + 6];
+    const unsigned pairs = rk_decode_luma_pairs((int16_t)t2, (int16_t)t3);
+#if RK_NEON
+    /* In place, two vectors a round: the neighbours are cut from four vectors in registers, so each
+     * sample is loaded once and the line needs no copy. The ends repeat the edge pixel. The number
+     * of pairs is a constant per line: a zero coefficient costs nothing. */
+#define RK_LUMA_PAIR(N, T) do { \
+        const int16x8_t m0 = vextq_s16(before, c0, 8 - (N)), p0 = vextq_s16(c0, c1, N); \
+        const int16x8_t m1 = vextq_s16(c0, c1, 8 - (N)), p1 = vextq_s16(c1, next, N); \
+        a0 = vmlal_n_s16(a0, vget_low_s16(m0), (int16_t)(T)); a1 = vmlal_high_n_s16(a1, m0, (int16_t)(T)); \
+        a2 = vmlal_n_s16(a2, vget_low_s16(m1), (int16_t)(T)); a3 = vmlal_high_n_s16(a3, m1, (int16_t)(T)); \
+        a0 = vmlal_n_s16(a0, vget_low_s16(p0), (int16_t)(T)); a1 = vmlal_high_n_s16(a1, p0, (int16_t)(T)); \
+        a2 = vmlal_n_s16(a2, vget_low_s16(p1), (int16_t)(T)); a3 = vmlal_high_n_s16(a3, p1, (int16_t)(T)); \
+    } while (0)
+#define RK_LUMA_KERNEL(PAIRS) do { \
+        for (int x = 0; x < width; x += 16) { \
+            const int16x8_t c1 = vld1q_s16(ycol + x + 8); \
+            const int16x8_t next = x + 16 < width ? vld1q_s16(ycol + x + 16) : last; \
+            int32x4_t a0 = vmull_n_s16(vget_low_s16(c0), (int16_t)t0), a1 = vmull_high_n_s16(c0, (int16_t)t0); \
+            int32x4_t a2 = vmull_n_s16(vget_low_s16(c1), (int16_t)t0), a3 = vmull_high_n_s16(c1, (int16_t)t0); \
+            RK_LUMA_PAIR(1, t1); \
+            if ((PAIRS) >= 2) RK_LUMA_PAIR(2, t2); \
+            if ((PAIRS) >= 3) RK_LUMA_PAIR(3, t3); \
+            vst1q_s16(ycol + x, vrshrn_high_n_s32(vrshrn_n_s32(a0, 14), a1, 14)); \
+            vst1q_s16(ycol + x + 8, vrshrn_high_n_s32(vrshrn_n_s32(a2, 14), a3, 14)); \
+            before = c1; \
+            c0 = next; \
+        } \
+    } while (0)
+    const int width = g_decode_width;             /* a multiple of 16 */
+    const int16x8_t last = vdupq_n_s16(ycol[width - 1]);
+    int16x8_t before = vdupq_n_s16(ycol[0]), c0 = vld1q_s16(ycol);
+    if (pairs == 1u) RK_LUMA_KERNEL(1);
+    else if (pairs == 2u) RK_LUMA_KERNEL(2);
+    else RK_LUMA_KERNEL(3);
+#undef RK_LUMA_PAIR
+#undef RK_LUMA_KERNEL
+#else
+    int16_t src[RK_FIELD_MAX_WIDTH + 6];          /* the line with its edges repeated */
     __builtin_memcpy(src + 3, ycol, g_decode_width * sizeof(int16_t));
     src[0] = src[1] = src[2] = ycol[0];
     src[g_decode_width + 3] = src[g_decode_width + 4] = src[g_decode_width + 5] = ycol[g_decode_width - 1];
     const int16_t *s = src + 3;
-    const unsigned pairs = rk_decode_luma_pairs((int16_t)t2, (int16_t)t3);
-    int x = 0;
-#if RK_NEON
-    /* Specialize once per line, not per pixel. Zero coefficients were previously
-     * still loaded and multiplied at the low picture levels. */
-#define RK_LUMA_KERNEL(PAIRS) do { \
-    for (; x + 8 <= g_decode_width; x += 8) { \
-        int16x8_t c0 = vld1q_s16(s + x); \
-        int32x4_t al = vmull_n_s16(vget_low_s16(c0), (int16_t)t0); \
-        int32x4_t ah = vmull_high_n_s16(c0, (int16_t)t0); \
-        RK_LUMA_PAIR(1, t1); \
-        if ((PAIRS) >= 2) { RK_LUMA_PAIR(2, t2); } \
-        if ((PAIRS) >= 3) { RK_LUMA_PAIR(3, t3); } \
-        vst1q_s16(ycol + x, vcombine_s16(vrshrn_n_s32(al, 14), vrshrn_n_s32(ah, 14))); \
-    } \
-} while (0)
-#define RK_LUMA_PAIR(N, T) do { \
-    int16x8_t m = vld1q_s16(s + x - (N)), p = vld1q_s16(s + x + (N)); \
-    al = vmlal_n_s16(vmlal_n_s16(al, vget_low_s16(m), (int16_t)(T)), vget_low_s16(p), (int16_t)(T)); \
-    ah = vmlal_high_n_s16(vmlal_high_n_s16(ah, m, (int16_t)(T)), p, (int16_t)(T)); \
-} while (0)
-    if (pairs == 1u) { RK_LUMA_KERNEL(1); }
-    else if (pairs == 2u) { RK_LUMA_KERNEL(2); }
-    else { RK_LUMA_KERNEL(3); }
-#undef RK_LUMA_PAIR
-#undef RK_LUMA_KERNEL
-#endif
-    for (; x < g_decode_width; x++) {
+    for (int x = 0; x < g_decode_width; x++) {
         int32_t a = t0 * s[x] + t1 * (s[x - 1] + s[x + 1]);
         if (pairs >= 2u) a += t2 * (s[x - 2] + s[x + 2]);
         if (pairs >= 3u) a += t3 * (s[x - 3] + s[x + 3]);
         ycol[x] = (int16_t)((a + 8192) >> 14);
     }
+#endif
 }
 
 /* Colour strength (Q8) for this line: rescue is grey, sharp and a clean signal full colour. */
@@ -2107,12 +2117,27 @@ static void rk_pq_blend_y(uint8_t *y, const uint8_t *prev, int t)
 {
 #if RK_NEON
     const uint8x16_t span = vdupq_n_u8((uint8_t)(2 * t));
-    for (int x = 0; x < g_decode_width; x += 16) {
-        uint8x16_t a = vld1q_u8(y + x), b = vld1q_u8(prev + x);
-        uint8x16_t d = vabdq_u8(a, b);
-        uint8x16_t delta = vshrq_n_u8(vminq_u8(d, vqsubq_u8(span, d)), 1);
-        vst1q_u8(y + x, vbslq_u8(vcgtq_u8(a, b), vsubq_u8(a, delta), vaddq_u8(a, delta)));
+#define RK_BLEND(A, B) do { \
+        const uint8x16_t d = vabdq_u8(A, B); \
+        const uint8x16_t delta = vshrq_n_u8(vminq_u8(d, vqsubq_u8(span, d)), 1); \
+        A = vbslq_u8(vcgtq_u8(A, B), vsubq_u8(A, delta), vaddq_u8(A, delta)); \
+    } while (0)
+    int x = 0;
+    /* four vectors, loads before stores: their waits then overlap */
+    for (; x + 64 <= g_decode_width; x += 64) {
+        uint8x16_t a0 = vld1q_u8(y + x), a1 = vld1q_u8(y + x + 16), a2 = vld1q_u8(y + x + 32), a3 = vld1q_u8(y + x + 48);
+        const uint8x16_t b0 = vld1q_u8(prev + x), b1 = vld1q_u8(prev + x + 16);
+        const uint8x16_t b2 = vld1q_u8(prev + x + 32), b3 = vld1q_u8(prev + x + 48);
+        RK_BLEND(a0, b0); RK_BLEND(a1, b1); RK_BLEND(a2, b2); RK_BLEND(a3, b3);
+        vst1q_u8(y + x, a0); vst1q_u8(y + x + 16, a1); vst1q_u8(y + x + 32, a2); vst1q_u8(y + x + 48, a3);
     }
+    for (; x < g_decode_width; x += 16) {
+        uint8x16_t a = vld1q_u8(y + x);
+        const uint8x16_t b = vld1q_u8(prev + x);
+        RK_BLEND(a, b);
+        vst1q_u8(y + x, a);
+    }
+#undef RK_BLEND
 #else
     for (int x = 0; x < g_decode_width; x++) {
         int d = (int)prev[x] - y[x];

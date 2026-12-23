@@ -449,8 +449,44 @@ static void test_comb_modes(void)
     g_decode_width = CVBS_OUT_W;
 }
 
+/* The in-place luma filter and the row blend at every width (their last 16 to 48 pixels too),
+ * full-range input, against the scalar definitions; nothing is written past the line. */
+static void test_picture_widths(void)
+{
+    static const int widths[] = {640, 704, 720, 768, 800, 960, 1024, 1152, 1280, 1440, 1600};
+    static int16_t in[RK_FIELD_MAX_WIDTH + 16], got[RK_FIELD_MAX_WIDTH + 16];
+    static uint8_t y[RK_FIELD_MAX_WIDTH + 16], prev[RK_FIELD_MAX_WIDTH + 16], out[RK_FIELD_MAX_WIDTH + 16];
+    uint32_t seed = 19;
+    rk_pq_tables();
+    for (unsigned c = 0; c < sizeof widths / sizeof widths[0]; ++c) {
+        const int w = g_decode_width = widths[c];
+        for (int k = 1; k <= 8; ++k) {
+            for (int x = 0; x < w + 16; ++x) {
+                seed = 1664525u * seed + 1013904223u;
+                got[x] = in[x] = (int16_t)(seed >> 16);
+                y[x] = out[x] = (uint8_t)(seed >> 8);
+                prev[x] = (uint8_t)(y[x] + (int)(seed >> 26) - 32);
+            }
+            rk_pq_luma(got, k * RK_PQ_ONE / 8);
+            rk_pq_blend_y(out, prev, 3 * k);
+            for (int x = 0; x < w + 16; ++x) {
+                if (x >= w) { assert(got[x] == in[x] && out[x] == y[x]); continue; }
+                int32_t acc = in[x] * g_pq_taps[k][0];
+                for (int t = 1; t <= 3; ++t)
+                    acc += (in[x - t < 0 ? 0 : x - t] + in[x + t >= w ? w - 1 : x + t]) * g_pq_taps[k][t];
+                assert(got[x] == (int16_t)((acc + 8192) >> 14));
+                const int d = prev[x] - y[x], a = d < 0 ? -d : d, m = a < 3 * k ? a : 6 * k - a;
+                const int delta = m > 0 ? m / 2 : 0;
+                assert(out[x] == y[x] + (d < 0 ? -delta : delta));
+            }
+        }
+    }
+    g_decode_width = CVBS_OUT_W;
+}
+
 int main(void)
 {
+    test_picture_widths();
     test_fir();
     test_means4();
     test_comb_modes();
