@@ -258,8 +258,91 @@ static void test_chroma_half(void)
     g_decode_width = CVBS_OUT_W;
 }
 
+/* The 16-bit rows (rk_line_narrow) give the wide kernels' integers and bytes, also where a
+ * wide line comes between them. */
+static void test_narrow(void)
+{
+#if RK_NEON
+    static int16_t cp[RK_FIELD_MAX_WIDTH], cq[RK_FIELD_MAX_WIDTH], cc[RK_FIELD_MAX_WIDTH], cs[RK_FIELD_MAX_WIDTH];
+    static int16_t k[RK_FIELD_MAX_WIDTH], y[2][RK_FIELD_MAX_WIDTH];
+    static int32_t hu[RK_FIELD_MAX_WIDTH], hv[RK_FIELD_MAX_WIDTH];
+    static uint8_t oy[2][RK_FIELD_MAX_WIDTH], ouv[2][RK_FIELD_MAX_WIDTH], oh[2][RK_FIELD_MAX_WIDTH];
+    const int widths[] = {640, 800, 1024, 1152, 1280, 1600};
+    uint32_t seed = 5;
+    int took = 0;
+    unsigned shifts = 0;
+#define RND(n) ((int)((seed = 1664525u * seed + 1013904223u) >> 8) % (n))
+    for (int t = 0; t < 600; ++t) {
+        g_decode_width = widths[t % 6];
+        const int cols = rk_chroma_cols(), vneg = t >> 1 & 1;
+        struct rk_front *f = &g_front[0][0];
+        f->top = (uint16_t)(20 + RND(108));
+        /* what rk_line_narrow says such a line's chroma and picture stay within */
+        const int lb = (int)((int64_t)f->top * 25939 / 256 * 45964 / 32768) + 20;
+        const double turn = t * 0.37, gain = 0.3 + RND(1000) * 0.002;
+        const int32_t bc2 = (int32_t)(4096 * gain * __builtin_cos(turn)), bs2 = (int32_t)(4096 * gain * __builtin_sin(turn));
+        const int32_t blank = RND(4000) - 2000;
+        for (int x = 0; x < g_decode_width; ++x) {
+            const double a = x * 1.46 + t, h = t & 8 ? x * 0.01 - turn : RND(1000) * 0.00628;  /* like the row above, or not */
+            const int raw = RND(4) ? RND(2 * lb + 1) - lb : RND(2) ? lb : -lb;
+            const int r = t & 4 ? lb : RND(lb);
+            cc[x] = (int16_t)(16384 * __builtin_cos(a));
+            cs[x] = (int16_t)(16384 * __builtin_sin(a));
+            cp[x] = (int16_t)(r * __builtin_cos(h));
+            cq[x] = (int16_t)(r * __builtin_sin(h));
+            k[x] = (int16_t)(RND(2 * lb + 1) - lb);
+            y[0][x] = y[1][x] = (int16_t)rk_sat16(rk_sat16(raw - k[x]) - blank);
+        }
+        const int level = t % 5 == 0 ? 0 : t % 5 == 1 ? RK_PQ_ONE : RND(RK_PQ_ONE + 1);
+        const struct rk_line_rec r = {.v = {.row = (unsigned)t, .frames_completed = 1}, .valid = 1};
+        const float inv = 1.0f / (0.3f + RND(1000) * 0.002f);
+        const int ok = rk_line_narrow(f, bc2, bs2, blank);
+        g_pq_vc.row = t - 1; g_pq_vc.field = 1; g_pq_vc.valid = 1;
+        /* the wide answer from the same row above, whichever form that has */
+        const int was = g_pq_vc16.on;
+        static int16_t su[RK_FIELD_MAX_WIDTH], sv[RK_FIELD_MAX_WIDTH];
+        static int32_t wu[RK_FIELD_MAX_WIDTH], wv[RK_FIELD_MAX_WIDTH];
+        memcpy(su, g_pq_vc16.u, sizeof su); memcpy(sv, g_pq_vc16.v, sizeof sv);
+        memcpy(wu, g_pq_vc.u, sizeof wu); memcpy(wv, g_pq_vc.v, sizeof wv);
+        assert(!rk_pq_chroma_vertical_any(cp, cq, bc2, bs2, vneg, &r, level, inv, 0));
+        memcpy(hu, g_pq_vc.u, sizeof hu); memcpy(hv, g_pq_vc.v, sizeof hv);
+        g_pq_vc16.on = was;
+        memcpy(g_pq_vc16.u, su, sizeof su); memcpy(g_pq_vc16.v, sv, sizeof sv);
+        memcpy(g_pq_vc.u, wu, sizeof wu); memcpy(g_pq_vc.v, wv, sizeof wv);
+        g_pq_vc.row = t - 1;
+        const int narrow = rk_pq_chroma_vertical_any(cp, cq, bc2, bs2, vneg, &r, level, inv, ok);
+        for (int x = 0; x < cols; ++x) {
+            assert((narrow ? g_pq_vc16.u[x] : g_pq_vc.u[x]) == hu[x]);
+            assert((narrow ? g_pq_vc16.v[x] : g_pq_vc.v[x]) == hv[x]);
+        }
+        if (!narrow) continue;
+        took++;
+        rk_pq_luma_detail(y[0], k, cc, cs, g_decode_width, 0, 0, (int16_t)bc2, (int16_t)bs2, hu, hv, vneg, level);
+        rk_pq_luma_detail16(y[1], k, cc, cs, (int16_t)bc2, (int16_t)bs2, g_pq_vc16.u, g_pq_vc16.v, vneg, level);
+        assert(!memcmp(y[0], y[1], (size_t)g_decode_width * 2));
+        struct rk_fx_mat m;
+        rk_fx_matrix(inv, t % 7 ? 0.5f + RND(100) * 0.01f : 6.0f, &m);
+        shifts |= 1u << m.shift;
+        for (int i = 0; i < 2; ++i) {
+            struct rk_nv12_out o = {.y = oy[i], .uv = ouv[i], .hist = t % 3 ? oh[i] : 0, .top = t % 3 == 2};
+            if (i) rk_fx_yuv_nv12_16(y[1], g_pq_vc16.u, g_pq_vc16.v, &m, &o);
+            else rk_fx_yuv_nv12(y[0], hu, hv, &m, &o);
+        }
+        assert(!memcmp(oy[0], oy[1], (size_t)g_decode_width) && !memcmp(ouv[0], ouv[1], (size_t)g_decode_width));
+        assert(!memcmp(oh[0], oh[1], sizeof oh[0]));
+    }
+    assert(shifts & (shifts - 1));              /* the usual precision and a high gain's */
+    assert(took > 100 && took < 590);           /* both forms, and the changes between them */
+#undef RND
+    g_pq_vc16.on = 0;
+    g_pq_vc.row = -9;
+    g_decode_width = CVBS_OUT_W;
+#endif
+}
+
 int main(void)
 {
+    test_narrow();
     test_chroma_half();
     test_lpf();
     test_means8();
