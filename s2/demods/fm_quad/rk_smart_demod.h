@@ -58,10 +58,9 @@ static inline int8_t rk_sd_phase_raw(uint32_t cur, uint32_t prev, const uint8_t 
     const uint32_t mag = (uint32_t)((im ^ (im >> 31)) | (re ^ (re >> 31)));
     const uint32_t lz = mag ? (uint32_t)__builtin_clz(mag) : 32u;
     const uint32_t sh = lz - 1u;
-    const uint32_t im6 = ((uint32_t)im << sh) >> 26;
-    const uint32_t re6 = ((uint32_t)re << sh) >> 26;
+    const uint32_t down = sh <= 26u ? 26u - sh : 31u;   /* tiny products: their signs only */
     if (lz_out) *lz_out = lz;
-    return (int8_t)lut[(im6 << 6) | re6];
+    return (int8_t)lut[((im >> down) + 32) * 64 + (re >> down) + 32];
 }
 
 /* Fixed-cost O(1)-per-sample FM demodulator supporting baseline + all 4 SmartDemod candidates. */

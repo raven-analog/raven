@@ -92,6 +92,7 @@ int main(int argc, char **argv)
                 if (!strcmp(event, "gain_down") && t >= 40) g = 0.25;
                 if (!strcmp(event, "gain_up") && t < 40) g = 0.25;
                 if (!strcmp(event, "two_chains") && a < 2) g = 0;
+                if (!strcmp(event, "one_chain") && a > 0) g = 0;
                 now[a] *= g; nn[a] *= g * g;
             }
             block(rec, now, nn);
@@ -100,6 +101,8 @@ int main(int argc, char **argv)
             for (unsigned a = 0; a < 4; ++a)
                 total += abs32(i_part(st.weights[a])) + abs32(q_part(st.weights[a]));
             if (total > 8192u) { printf("weights over 8192\n"); return 1; }
+            for (unsigned a = 0; a < 4; ++a)        /* quad8_iq takes them times four in 16 bits */
+                if (abs32(i_part(st.weights[a])) > 8191u || abs32(q_part(st.weights[a])) > 8191u) return 3;
             if (!strcmp(event, "two_chains") && (st.weights[0] | st.weights[1])) return 2;
             if (t < 16) continue;
             unsigned w = t < 40 ? 0 : t < 44 ? 1 : 2;
@@ -167,6 +170,11 @@ def test_two_live_chains(losses):
     got = losses("two_chains", 6, 20, EQUAL)
     print(got)
     assert max(got) < 0.12
+
+
+def test_one_live_chain(losses):
+    """One chain takes all the weight: at most 8191 (exit code)."""
+    assert max(losses("one_chain", 6, 20, EQUAL)) < 0.12
 
 
 @pytest.mark.parametrize("amp", [2, 100])
