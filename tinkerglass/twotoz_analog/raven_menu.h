@@ -228,6 +228,7 @@ static void vm_sync_conf(struct view_menu *vm)
     vm->m.lock_ppm = vm->conf.lock_ppm;
     vm->m.usb_kib = vm->conf.usb_kib;
     vm->m.margin_us = vm->conf.margin_us;
+    vm->m.smooth_scaling = vm->conf.smooth_scaling;
     vm->m.deinterlace = vm->conf.deinterlace;
     vm->m.sampling = vm->conf.rf_bw ? vm->conf.sampling : 0;
     vm->m.decode_width = rk_session_width(&vm->conf);
@@ -606,6 +607,8 @@ static void vm_exp_key(struct view_menu *vm, enum vm_key k)
     }
     if (vm->exp_sel == RAVEN_EXP_LOCK_PPM) {
         vm->m.lock_ppm = vm->conf.lock_ppm = rk_lock_ppm_next(vm->conf.lock_ppm, k == VM_LEFT ? -1 : 1);
+    } else if (vm->exp_sel == RAVEN_EXP_SMOOTH) {
+        vm->m.smooth_scaling = vm->conf.smooth_scaling = !vm->conf.smooth_scaling;
     } else if (vm->exp_sel == RAVEN_EXP_DEINTERLACE) {
         vm->m.deinterlace = vm->conf.deinterlace = !vm->conf.deinterlace;
     } else if (vm->exp_sel == RAVEN_EXP_SAMPLING) {

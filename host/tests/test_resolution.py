@@ -84,6 +84,62 @@ static void scale(unsigned panel)
     }
 }
 
+static void smooth_scaling(void)
+{
+    static uint8_t src[1600*288], plain[1920*1080], smooth[1920*1080];
+    static struct v0_bilinear_map map;
+    static struct v0_bilinear_rows rows;
+    static struct v0_history hist;
+    /* A diagonal step moves four panel pixels from one row to the next.
+     * Its halfway edge should move two, without the grey staircase. */
+    uint16_t a[64], b[64];
+    uint8_t out[64], *dst[] = {out};
+    unsigned phase[] = {16};
+    for (unsigned i = 0; i < 64; ++i) {
+        a[i] = i < 30 ? 0 : 1020;
+        b[i] = i < 34 ? 0 : 1020;
+    }
+    v0_smooth_vertical(a, b, 64, phase, dst, 1, NULL);
+    assert(out[31] == 0 && out[32] == 255);
+    /* Interlaced still detail, then a gap in history. */
+    v0_smooth = 1;
+    for (unsigned gen = 1; gen <= 5; ++gen) {
+        unsigned odd = gen & 1;
+        for (unsigned i = 0; i < 64; ++i)
+            a[i] = b[i] = odd ? 80 : 800;
+        v0_adaptive_vertical(&hist, gen, odd ? -1 : 1, odd, a, b, 64, phase, dst, 1);
+        assert(out[32] == (gen < 4 ? (odd ? 20 : 200) : (odd ? 200 : 20)));
+    }
+    v0_adaptive_vertical(&hist, 9, -1, 1, a, b, 64, phase, dst, 1);
+    assert(out[32] == 20);
+
+    v0_src_width = 800;
+    for (unsigned i = 0; i < sizeof src; ++i) src[i] = (uint8_t)(i*19 + i/800);
+    for (unsigned w = 1440; w <= 1920; w += 480)
+        for (unsigned h = 240; h <= 288; h += 48)
+            for (unsigned uv = 0; uv < 2; ++uv) {
+                unsigned n = h >> uv, end = 1080 >> uv;
+                v0_vshift = h == 240 ? -1 : 1;
+                v0_smooth = 0;
+                v0_bilinear_map_init(&map, w);
+                v0_resample_bilinear_cached(w,src,n,0,n,0,end,uv,plain,1920,NULL,NULL,NULL,&map);
+                v0_resample_bilinear_cached(w,src,n,0,n,0,end,uv,smooth,1920,NULL,NULL,NULL,NULL);
+                assert(!memcmp(plain,smooth,1920*end));
+                v0_smooth = 1;
+                v0_bilinear_map_init(&map, w);
+                assert(map.neon_valid);
+                v0_resample_bilinear_cached(w,src,n,0,n,0,end,uv,smooth,1920,NULL,NULL,NULL,&map);
+                assert((memcmp(plain,smooth,1920*end) == 0) == uv);
+                memset(plain, 0xab, sizeof plain);
+                v0_bilinear_rows_reset(&rows);
+                for (unsigned y = 0; y < end; y += 17)
+                    v0_resample_bilinear_with_cache(w,src,n,0,n,y,y+17 < end ? y+17 : end,
+                        uv,plain,1920,NULL,NULL,NULL,&map,&rows,1);
+                assert(!memcmp(plain,smooth,1920*end));
+            }    v0_smooth = 0;
+    v0_vshift = 0;
+}
+
 static void adaptive(void)
 {
     static struct v0_history hist;
@@ -214,6 +270,7 @@ int main(int argc, char **argv)
     }
     scale(1440);
     scale(1920);
+    if (width == 800 && !pal && rate == 15360000) smooth_scaling();
     return 0;
 }
 """)

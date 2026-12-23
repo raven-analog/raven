@@ -35,6 +35,16 @@ int main(void) {
     rk_conf_t a, b;
     rk_conf_parse(&a, "rf_bw=20\n"); a.rf_bw = 1; b = a;
     assert(rk_session_same(&a, &b));
+    assert(!a.smooth_scaling);
+    b.smooth_scaling = 1;
+    assert(!rk_session_same(&a, &b));
+#ifdef _WIN32
+    _putenv_s("TG_DATA_DIR", ".");
+#else
+    setenv("TG_DATA_DIR", ".", 1);
+#endif
+    assert(!rk_conf_save(&b) && !rk_conf_load(&b) && b.smooth_scaling);
+    b = a;
     /* these work at once */
     b.usb_kib = 8; b.margin_us = 800; b.lock_ppm = 300; b.std = 2; b.channel = 4;
     assert(rk_session_same(&a, &b));
@@ -94,6 +104,10 @@ static struct view_menu fresh(void) {
 int main(void) {
     struct view_menu vm = fresh();
     vm_exp_key(&vm, VM_BACK); assert(vm.screen == VM_SCR_RX);                 /* nothing changed */
+
+    vm = fresh(); vm.exp_sel = RAVEN_EXP_SMOOTH; vm_exp_key(&vm, VM_OK);
+    assert(vm.m.smooth_scaling && vm.conf.smooth_scaling && !vm.conf.deinterlace);
+    vm_exp_key(&vm, VM_BACK); assert(vm.screen == VM_SCR_RESTART);
 
     vm = fresh(); vm.exp_sel = RAVEN_EXP_USB_KIB; vm_exp_key(&vm, VM_RIGHT);
     vm_exp_key(&vm, VM_BACK); assert(vm.screen == VM_SCR_RX);                 /* works at once */

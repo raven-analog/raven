@@ -429,7 +429,9 @@ void raven_draw_experimental(tg_ui *ui, const raven_model *m, int sel)
         ROW_CHOICE, sel == RAVEN_EXP_HIRES, m->decode_width >= 1280 ? RV_TEXT : RV_MUTED); y += ROW_H;
     row(ui, MENU_X, y, MENU_W, ROW_H, "Deinterlacing", m->deinterlace ? "Adaptive" : "Off",
         ROW_CHOICE, sel == RAVEN_EXP_DEINTERLACE, RV_TEXT); y += ROW_H;
-    hint(ui, MENU_X, y + 24, MENU_W, sel == RAVEN_EXP_DEINTERLACE ?
+    row(ui, MENU_X, y, MENU_W, ROW_H, "Smooth Scaling", m->smooth_scaling ? "On" : "Off",
+        ROW_CHOICE, sel == RAVEN_EXP_SMOOTH, RV_TEXT); y += ROW_H;
+    hint(ui, MENU_X, y + 24, MENU_W, (sel == RAVEN_EXP_DEINTERLACE || sel == RAVEN_EXP_SMOOTH) ?
          "Needs a restart of Analog" : sel == RAVEN_EXP_SAMPLING ?
          (!m->rf_bw ? "High and Full require 20 MHz" : "Needs a restart of Analog") :
          sel == RAVEN_EXP_HIRES ? (m->decode_width < 1280 ? "For 1280 px and up" : "Needs a restart of Analog") :

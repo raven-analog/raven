@@ -1051,6 +1051,9 @@ static int run_video0_loop(struct menu_start *start, int lock_fd)
     v0_src_width = (unsigned)rk_hires_width(rk_session_width(&session), session.hires_saver);
     session_quarter = rk_hires_quarter((int)v0_src_width, session.hires_saver);
     session_deinterlace = session.deinterlace;
+#ifndef RK_N3
+    v0_smooth = session.smooth_scaling;
+#endif
     session_sampling = session.rf_bw ? session.sampling : 0;
     unsigned fixed_height = session.low_latency == RK_LAT_PHASELOCK ? (session.std == 2 ? 288u : 240u) : 0u;
     int use_beam = fixed_height ? RK_LAT_BEAM : session.low_latency;
