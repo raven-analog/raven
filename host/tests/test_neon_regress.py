@@ -118,6 +118,53 @@ def test_auto_standard_detects_pal_and_keeps_ntsc(tmp_path, split):
             assert any(color for _rows, color, _hash in r["fields"]), case.name
 
 
+@pytest.mark.parametrize("first_pal", [True, False])
+def test_auto_standard_follows_another_camera(tmp_path, first_pal):
+    exe = nr.build_host(tmp_path)
+    src = tmp_path / "swap.fm8"
+    nr.to_fm_s8(np.concatenate([nr.composite(first_pal, 16, color=True, box=False),
+                                nr.composite(not first_pal, 24, color=True, box=False)])).view(np.uint8).tofile(src)
+    r = subprocess.run([str(exe), f"in={src}", "std=auto"], capture_output=True, text=True, timeout=60)
+    assert r.returncode == 0, r.stderr
+    assert nr.parse(r.stdout)["summary"]["std"] == ("ntsc" if first_pal else "pal")
+
+
+@pytest.mark.parametrize("cn, seed", [(0, 1), (-2, 2)])
+def test_weak_pal_stays_pal(tmp_path, monkeypatch, cn, seed):
+    """One false V-sync in a weak PAL picture made it NTSC for up to 77 fields."""
+    monkeypatch.setattr(nr, "FS", 15360000)
+    monkeypatch.setattr(nr, "DEV_CODES", 3.6e6 * 2 / 15360000 * 127)
+    prog, exe, src = tmp_path / "std.c", tmp_path / "std.exe", tmp_path / "weak.fm8"
+    prog.write_text(r'''
+#include <stdio.h>
+#include <stdint.h>
+#include "fm_cvbs_demod.h"
+#include "rk_cvbs_stream.h"
+static fm_cvbs_demod_t d;
+static uint8_t blk[64][16352];
+int main(int argc, char **argv)
+{
+    FILE *f = fopen(argv[argc - 1], "rb");
+    int pal = 0, back = 0;
+    fm_cvbs_init(&d, 15360000, 1);
+    for (unsigned i = 0; fread(blk[i & 63u], 1, 16352, f) == 16352; i++) {
+        rk_cvbs_feed(&d, blk[i & 63u], 16352, !i, 0);
+        pal |= d.detected_std == CVBS_STD_PAL;
+        back += pal && d.detected_std != CVBS_STD_PAL;
+    }
+    printf("%d %d\n", pal, back);
+    return 0;
+}
+''', encoding="utf-8")
+    subprocess.run([sys.executable, "-m", "ziglang", "cc", "-O2", "-w", f"-I{nr.OPENDJI}", f"-I{nr.DEVICE}",
+                    prog, nr.DEVICE / "rk_cvbs_demod.c", "-o", exe, "-lm"], check=True)
+    bb = nr.composite(True, 100)
+    level = np.where(np.arange(len(bb)) < 4000000, 30.0, cn)
+    nr.through_channel(bb, level, seed).tofile(src)
+    out = subprocess.run([exe, src], check=True, capture_output=True, text=True, timeout=60).stdout
+    assert out.split() == ["1", "0"]
+
+
 def test_noise_is_shown_as_static_and_does_not_lock(tmp_path):
     """#18: with no carrier the decoder draws the noise (static) on its flywheel instead of
     blanking every line, and never claims a lock."""

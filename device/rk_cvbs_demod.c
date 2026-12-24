@@ -4251,7 +4251,10 @@ static void rk_fs_event(fm_cvbs_demod_t *d, int32_t thr)
             if (g_st.on) { g_st.synced = 1; g_st.vs_miss = 0; }
             d->vsync_count++;
             d->lines_last_field = d->cur_line;
-            if (d->force_std == CVBS_STD_AUTO && d->cur_line > 200 && d->cur_line < 350) {
+            /* A stream goes by three field lengths in a row (rk_std_from_field_length). Its line count
+             * wraps at the standard it already has, so here one false V-sync in a weak PAL picture
+             * could only ever say NTSC. */
+            if (!g_st.on && d->force_std == CVBS_STD_AUTO && d->cur_line > 200 && d->cur_line < 350) {
                 const float fs = (float)d->sample_rate_hz;
                 if (d->cur_line > 285) {
                     d->detected_std = CVBS_STD_PAL;
