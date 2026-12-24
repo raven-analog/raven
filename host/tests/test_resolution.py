@@ -248,12 +248,12 @@ static void fine_rows(unsigned panel, unsigned h, int slow)
             uint8_t *s = still[p][r] + 1, *f = field[gen] + (int)r*across;
             stretched(src[gen] + r*width, (int)width, across, f);
             for (int g = 0; g < across/8; ++g) {
-                int max = gen > 2 ? 0 : 255;
+                int sum = gen > 2 ? 0 : 2040;
                 for (int x = 8*g; gen > 2 && x < 8*g+8; ++x) {
                     const int d = step(f[x], field[gen-2][(int)r*across+x]);
-                    if (d > max) max = d;
+                    sum += d;
                 }
-                s[g] = max <= 10;
+                s[g] = sum <= 64 + (noise < 256 ? noise : 256) / 8;
             }
         }
         memset(out[0], 0xab, sizeof out[0]);
@@ -316,7 +316,7 @@ static void smooth_scaling(void)
     uint8_t *dst[] = {out};
     unsigned half = 16;
 #define FINE(first, end, r, shift, gen, t) do { v0_bilinear_rows_reset(&rows); rows.level = noise; rows.history = history; \
-        v0_fine_vertical(&map, src, first, end, r, 240, shift, gen, t, dst, 1, 0, &rows); } while (0)
+        v0_fine_vertical(&map, src, first, end, r, 240, shift, gen, t, dst, 1, 0, 1440, &rows); } while (0)
     struct v0_history *history = NULL;
     unsigned noise = 0;
     v0_smooth = 1;
@@ -445,6 +445,54 @@ static void adaptive_reference(void)
     assert(still > 10000 && moving > 10000);
 }
 
+/* A camera that stands still, interlaced: the two fields are drawn in the same place, sharp edges in
+ * noise and soft colour too. (They hopped by 1.5 and 2.3 panel rows.) */
+static void field_hop(void)
+{
+    static uint8_t src[1600*288], uvs[1600*144], out[2][1920*1080], outc[2][1920*540];
+    static struct v0_bilinear_map map;
+    static struct v0_bilinear_rows rows, crows;
+    static struct v0_history hist;
+    unsigned seed = 5;
+    v0_src_width = 960;
+    v0_smooth = 1;
+    v0_bilinear_map_init(&map, 1440);
+    v0_pq_level = 256;
+    for (unsigned gen = 1; gen <= 8; ++gen) {
+        const int shift = gen & 1 ? -1 : 1, lower = shift > 0;
+        for (int i = 0; i < 960*240; ++i) {
+            seed = seed * 1664525u + 1013904223u;
+            const int row = 2*(i/960) + lower;                      /* of the frame's 480 */
+            src[i] = (uint8_t)((row/61 & 1 ? 170 : 60) + (int)((seed >> 24) % 21) - 10);
+        }
+        for (int i = 0; i < 960*120; ++i) uvs[i] = (uint8_t)(20 + (4*(i/960) + 1 + lower)*200/480);
+        v0_vshift = shift;
+        v0_bilinear_rows_reset(&rows);
+        rows.history = &hist;
+        v0_bilinear_rows_reset(&crows);
+        v0_resample_bilinear_with_cache(1440, src, 240, 0, 240, 0, 1080, 0, out[lower], 1920, NULL, NULL, NULL, &map, &rows, gen);
+        v0_resample_bilinear_with_cache(1440, uvs, 120, 0, 120, 0, 540, 1, outc[lower], 1920, NULL, NULL, NULL, &map, &crows, gen);
+    }
+    double hop = 0, colour = 0;             /* panel rows the edges and the ramp move between fields */
+    for (unsigned y = 50; y < 490; ++y)
+        for (unsigned x = 240; x < 1680; ++x) colour += outc[1][y*1920+x] - outc[0][y*1920+x];
+    for (int e = 1; e <= 6; ++e) {
+        const unsigned mid = (unsigned)e*61*1080/480;
+        double d = 0;
+        for (unsigned y = mid-20; y < mid+20; ++y)
+            for (unsigned x = 240; x < 1680; ++x) d += out[1][y*1920+x] - out[0][y*1920+x];
+        d /= 1440*110.;
+        hop += d < 0 ? -d : d;
+    }
+    hop /= 6;
+    colour /= 1440*440 * (200/1080.);
+    printf("hop: luma %.2f, colour %.2f panel rows\n", hop, colour);
+    assert(hop < 0.4 && colour < 0.7 && colour > -0.7);
+    v0_smooth = 0;
+    v0_vshift = 0;
+    v0_pq_level = 0;
+}
+
 /* However the stream is cut into blocks, the fields are the same (Full: groups of 8). */
 static uint64_t decode_hash;
 static void hash_sink(const struct rk_cvbs_line *l)
@@ -523,6 +571,7 @@ int main(int argc, char **argv)
         fine_rows(1920, height, detail);
     }
     if (width == 800 && !pal && rate == 15360000) smooth_scaling();
+    if (width == 960 && !pal && rate == 15360000) field_hop();
     return 0;
 }
 """)

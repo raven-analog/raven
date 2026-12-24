@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Generate NC01 RGBA assets for Twotoz-Analog:
-- tile.rgba (200x120): the ANALOG picture in DJI's Select Aircraft, from src/analog_camera.png
+- tile.rgba (200x120): the Analog picture in DJI's Select Aircraft, from src/analog_camera.png
   (an analog FPV camera on a transparent background; needs Pillow), or a drawn quad without it
 - icon.rgba (64x64):   clean 5.8G antenna icon for the More menu
 """

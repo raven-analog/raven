@@ -156,7 +156,8 @@ preference survives the fallback.
 
 Adaptive deinterlacing is off by default. It reuses opposite-field luma
 only in live bilinear stripes after both parities repeat with stable
-16-pixel groups. The older lines are about 16.7 ms (NTSC) or 20 ms (PAL)
+16-pixel groups. 960 Detail always uses it, with groups of 8 pixels that differ
+by 8 (clean) to 12 (noisy) levels on average. The older lines are about 16.7 ms (NTSC) or 20 ms (PAL)
 old. Check fine stationary lines, fast pans, alternating patterns, broken
 sync, progressive sources and retunes for combing and ghosts. Chroma,
 whole-field presentation and urgent causal stripes stay single-field.
@@ -177,8 +178,8 @@ option off. Test startup, idle, retune, stop and stock recovery as separate runs
 
 On Goggles 3 build 38460 the order is on by default. With recognizable O4
 and O4 Pro stock labels present, the expected top rows are O4 Pro, O4 and
-ANALOG. The rest retain their stock relative order. Without a unique match
-for both devices, the UI keeps its stock order and appends ANALOG. Writing
+Analog. The rest retain their stock relative order. Without a unique match
+for both devices, the UI keeps its stock order and appends Analog. Writing
 `0` to `aircraft_priority` in the `twotoz_analog` run directory before the
 DJI UI starts turns it off.
 

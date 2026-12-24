@@ -1,7 +1,7 @@
 # Raven standalone runtime
 
 Raven on DJI Goggles 3 (fw 01.00.1600) **without tinkerglass**: the receiver with its own small
-runtime, installed by the web flasher (`raven-analog/raven-webflasher`). Select **ANALOG** in
+runtime, installed by the web flasher (`raven-analog/raven-webflasher`). Select **Analog** in
 Select Aircraft. Press the 5D button for the Raven menu.
 
 Evidence level: `source-code verified` and `host-tested` (the package builds with the NDK, the

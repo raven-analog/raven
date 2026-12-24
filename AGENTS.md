@@ -47,7 +47,7 @@ replacement architecture.
 
 ## Goggles UI (tinkerglass mod, `tinkerglass/twotoz_analog/`)
 
-1. **Select Aircraft menu**: `ANALOG` in DJI's existing menu, original menus and settings kept.
+1. **Select Aircraft menu**: `Analog` in DJI's existing menu, original menus and settings kept.
 2. **Direct `VIDEO0` presentation**: NV12 on the native plane under the DJI OSD, no ARGB
    intermediate canvas.
 3. **DVR & Album**: native DVR works while analog runs; Album pauses without breaking the radio.
@@ -61,7 +61,7 @@ Build and try: `python -m raven_analog.tryout build|push|start` (`docs/TRY-ON-TI
 
 Raven without tinkerglass, installed by the web flasher: a cut-down copy of tinkerglass' runtime
 (`standalone/runtime`, credited in `standalone/NOTICE`) with its own tree (`/vendor/raven`,
-`/data/raven`). It adds only ANALOG to DJI's menus (`core.menu` is launch-only). Contract values
+`/data/raven`). It adds only Analog to DJI's menus (`core.menu` is launch-only). Contract values
 live in `standalone/contract/`; regenerate `standalone/runtime/sdk/tg_contract.h` with
 `python -m raven_analog.standalone gen`. Build: `python -m raven_analog.standalone build`
 (`standalone/README.md`). Never write `/system`; only `tgd` writes `/vendor`.

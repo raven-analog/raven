@@ -667,6 +667,6 @@ def test_jit_deadline_cost_is_not_ema_only():
     assert "fallback_whole" not in jit
     assert "unsigned jit_height = (native_frame && native_frame->hdr.mode == MODE_ANALOG &&" in view
     assert "if (!jit.front)" in view and "v0_vshift = rk_canvas_pq_vshift(" in view
-    assert "m.rf_bw != prev_m.rf_bw" in menu
+    assert "memcmp(&shown_m, &prev_m, sizeof shown_m)" in menu      # any setting redraws it
     assert "if (synced && (!l->hsync_locked || l->missed_hsync >= 2)) return;" in device
     assert "l->hsync_locked && l->missed_hsync < 2 && ldi(&g_stream_synced)" in device

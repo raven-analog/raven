@@ -18,7 +18,7 @@
   ],
   "default": false,
   "capabilities": [
-    "Adds ANALOG to the stock Select Aircraft menu (with armed-aircraft guard)",
+    "Adds Analog to the stock Select Aircraft menu (with armed-aircraft guard)",
     "Presents QuadFusion analog video on VIDEO0 beneath the original DJI OSD and menus",
     "Supports native DJI DVR recording and Album playback pause while analog is active",
     "Runs the bundled daemon with a prepared Sparrow receiver and restores digital on exit"

@@ -102,17 +102,20 @@ uint32_t quad8_weights(struct quad_state *state, const uint32_t *rec,
     unsigned step = interval * stride_words;
     const uint32_t *sample = rec + (interval / 2) * stride_words;
     /* An unclocked chain (stock N3: RXDFE0/1; the N3 loader patch enables all four chains) is
-     * an exact zero half. Mark it dead and give it a zero probe: the bias alone would otherwise
-     * look like a strong constant "signal" and could win the reference. Dead chains then get
-     * zero weights and add no bias. */
+     * an exact zero half, and one whose signal is below a step of the 8 bits stands at 0 or -1.
+     * A constant looks like a perfect signal: it won the reference and the picture went. A chain
+     * that differs from the probe before in fewer than 12 of the 31 steps is dead: zero probes, so
+     * zero weight and no bias. */
     unsigned dead = 0u;
     for (unsigned a = 0; a < 4; ++a) {
-        unsigned any = 0u;
-        for (unsigned k = 0; k < POINTS; ++k) {
+        uint32_t before = sample[a >> 1] >> (16u * (a & 1u));
+        unsigned moved = 0u;
+        for (unsigned k = 1; k < POINTS && moved < 12u; ++k) {
             uint32_t word = sample[k * step + (a >> 1)] >> (16u * (a & 1u));
-            if ((uint8_t)word || (uint8_t)(word >> 8)) { any = 1u; break; }
+            moved += (uint16_t)(word ^ before) != 0u;
+            before = word;
         }
-        if (!any) dead |= 1u << a;
+        if (moved < 12u) dead |= 1u << a;
     }
     if ((stride_words == 2 || stride_words == 4) && !dead && (uint32_t)quad8_bias_q8 <= 255u) {
         uint32_t peak_pair = 0;
@@ -487,8 +490,8 @@ unsigned quad8_stride_from_cycles(uint32_t bytes, uint32_t cycles, uint32_t cpt)
 /* An IQ8X4 record has the same size as a compact dual IQ16 record (two I/Q words), so the
  * rate cannot tell them apart. The bytes can: in IQ16 the odd bytes are the high halves of
  * the samples and stay small at any gain short of clipping, while the low bytes look uniform;
- * in IQ8X4 every byte is a sample. Also reject repeated compact records, a lane that never
- * changes and two chains that are always identical. A 16-byte record (stride 4) is bw=5's
+ * in IQ8X4 every byte is a sample. Also reject repeated compact records, a lane that stands
+ * still away from zero and two chains that are always identical. A 16-byte record (stride 4) is bw=5's
  * 30.72 Msps: two consecutive samples, or a duplicate; both pass. rk_analogd streams at bw=4 (stride 2). */
 /* Why the last call refused (0: it accepted), for the hook's refusal status: 1 stride, 2 repeated
  * records, 3 + b lane b constant, 11 no signal, 12 + a antenna a's I/Q apart, 16 + p two chains
@@ -532,28 +535,27 @@ int quad8_layout_matches(const uint32_t *words, unsigned stride)
      * (mean |byte| ~64) and its high byte small, so within one "antenna" the two lanes differ
      * by far more than 8x; IQ8X4's I and Q of one antenna have the same size. That rule is
      * applied where a pair carries signal (mean |byte| >= 4); a weak pair is too noisy for it.
-     * Every lane must still change (a constant lane is a dead chain or a stale window), and the
-     * strongest lane must carry signal (mean |byte| >= 1). */
+     * The strongest lane must carry signal (mean |byte| >= 1). */
     uint32_t high = 0;
     for (unsigned b = 0; b < 8; ++b)
         if (magnitude[b] > high) high = magnitude[b];
     quad8_layout_high = high;
-    /* Stock N3 0900 / two-chain fallback: stock clocks only RXDFE2/3, so an ant_mask 0x0f
-     * record carries chains 0/1 as an exact zero half (with the N3 loader patch all four
-     * chains are live and low_dead stays 0). Accept that only when the whole low half is zero
-     * (changes and magnitude), not merely constant: an IQ16 word's low bytes are a uniform
-     * ~64, so it can never pass. The kernel skips the dead pair (quad8_weights). */
-    unsigned low_dead = 1u;
-    for (unsigned b = 0; b < 4u; ++b)
-        if (changes[b] >= 8u || magnitude[b] != 0u) low_dead = 0u;
+    /* An antenna that stands still near zero is no reason to refuse: at the low gain of a start its
+     * signal is below one step of the 8 bits (seen on the G3 at 20 MHz, 4 to 12 refusals, a second
+     * each), and on a stock N3 0900 chains 0/1 have no clock and read zero. The others show the
+     * layout, the kernel gives it next to no weight, and it joins in once it moves. Still and further
+     * off is a stuck chain or a stale window. */
+    unsigned still = 0u;
     for (unsigned b = 0; b < 8; ++b) {
         quad8_layout_why = 3u + b;
-        if (low_dead && b < 4u) continue;
-        if (changes[b] < 8)
+        if (changes[b] >= 8u)
+            continue;
+        if (magnitude[b] >= 2u * QUAD_LAYOUT_RECORDS || magnitude[b ^ 1u] >= 2u * QUAD_LAYOUT_RECORDS)
             return 0;
+        still |= 1u << (b / 2u);
     }
     quad8_layout_why = 11u;
-    if (high < QUAD_LAYOUT_RECORDS)
+    if (high < QUAD_LAYOUT_RECORDS || still == 15u)
         return 0;
     for (unsigned a = 0; a < 4; ++a) {
         uint32_t i_mag = magnitude[2 * a], q_mag = magnitude[2 * a + 1];
@@ -562,12 +564,13 @@ int quad8_layout_matches(const uint32_t *words, unsigned stride)
         if (hi >= 4u * QUAD_LAYOUT_RECORDS && lo * 8u < hi)
             return 0;
     }
-    for (unsigned pair = 0; pair < 6; ++pair) {
-        quad8_layout_why = 16u + pair;
-        if (low_dead && pair == 0u) continue;   /* chains 0/1 are both the zero half */
-        if (identical[pair] >= 60)
-            return 0;
-    }
+    unsigned pair = 0;
+    for (unsigned a = 0; a < 4; ++a)
+        for (unsigned c = a + 1; c < 4; ++c, ++pair) {
+            quad8_layout_why = 16u + pair;
+            if (identical[pair] >= 60 && !(still >> a & still >> c & 1u))
+                return 0;
+        }
     quad8_layout_why = 0u;
     return 1;
 }

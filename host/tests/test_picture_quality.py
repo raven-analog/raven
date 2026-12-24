@@ -187,6 +187,8 @@ def test_auto_keeps_the_luma_detail_the_notch_took(bench):
     Auto subtracts the burst-locked colour instead and keeps the luma band on a clean field."""
     sharp, auto = _hresponse(bench, 130, "pq=0"), _hresponse(bench, 130, "pq=1")
     assert sharp < 0.4
-    assert auto > 0.9
+    # the bench starts every line on a whole sample, a camera does not: the decoder draws the lines
+    # where they are due, so the mean of the rows loses a little here (0.92 with v0.1.13)
+    assert auto > 0.85
     # at the subcarrier itself luma is still taken for colour (no dot crawl)
     assert _hresponse(bench, 190, "pq=1") < 0.2
