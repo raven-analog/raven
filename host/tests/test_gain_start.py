@@ -123,26 +123,27 @@ static void sti(int *p, int v) { *p = v; }
 #define RK_FG_REOPENS 3u
 #define GAIN_NONE 0x7fff
 #define GAIN_MAX 30
+#define GAIN_MIN (-40)
 static u32 g_fusion_weights, g_lvl, g_gain_level_cdb, g_fg_session, g_fg_handoffs, g_fg_reopens,
            g_fg_blocks, g_fg_watchdog, g_sample_hz = 15360000u, g_gain_state = 1u;
 static int g_fg_active, g_fg_why, g_gain_reopen, g_gain_mode = 1, g_gain_now = 10, g_gain_want = 10,
            g_fg_db, g_fg_requested = 1, g_gain_ok = 1, slow;
-static void gain_reset_loop(void) {}
 static int gain_initial(void) { return 0; }
 static int gain_frame(u32 lv, u32 n, int now, u32 clip) { (void)lv; (void)n; (void)clip; slow++; return now; }
-''' + _cut(DAEMON, "static void agc_block(const u32 *h)", "static int g_wake_fd[2]") + r'''
+static struct rk_smartagc_window G;
+''' + _cut(DAEMON, "#define GAIN_RARE_LOW ", "/* Main thread, idle (no stream): are these") + _cut(DAEMON, "static void agc_block(const u32 *h)", "static int g_wake_fd[2]") + r'''
 static void ms(u32 fg, u32 t)
 { for (u32 n = 0; n < t * 15360u; n += 15360u) { u32 h[8] = {0}; h[5] = fg << 24; h[6] = 15360u; h[7] = 160u << 16; agc_block(h); } }
 static void served(void) { assert(g_gain_reopen && g_gain_want == 0); g_gain_reopen = 0; g_gain_now = g_gain_want; }
 int main(void)
 {
-    /* never seen active: 250 ms for the hook itself, then a fresh start at the starting gain */
+    /* never seen active: 250 ms for the hook itself, then a new window at the starting gain */
     ms(RK_FG_WHY_AMP, 249); assert(!slow && !g_gain_reopen && g_fg_why == RK_FG_WHY_AMP);
     ms(RK_FG_WHY_AMP, 2); served(); assert(!slow);
     /* it worked: the hook has the gain, and a short loss moves nothing */
     ms(0x80u | 64u, 100); assert(g_fg_active && !g_fg_why);
     ms(RK_FG_WHY_BUS, 200); ms(0x80u | 64u, 10); assert(!slow && !g_gain_reopen);
-    /* it stays away: two more starts, the slow loop in between and after */
+    /* it stays away: two more windows, the slow loop in between and after */
     ms(RK_FG_WHY_AMP, 1990); assert(slow && !g_gain_reopen);
     ms(RK_FG_WHY_AMP, 20); served();
     const int was = slow; ms(RK_FG_WHY_AMP, 200); assert(slow == was);
@@ -157,6 +158,22 @@ int main(void)
     g_fg_session++; g_fg_requested = 0; slow = 0; ms(0, 1); assert(slow && !g_gain_reopen);
     /* a fixed gain is left alone */
     g_fg_requested = 1; g_gain_mode = 2; slow = 0; ms(0, 20000); assert(!slow && !g_gain_reopen);
+    /* another reason than the amplifier: a new window at the gain it has */
+    g_fg_session++; g_gain_mode = 1; g_gain_now = g_gain_want = 8;
+    ms(RK_FG_WHY_STEPS, 260); assert(g_gain_reopen && g_gain_want == 8);
+
+    /* the N3: a level that wanders, a fade or a short burst changes nothing */
+    int now = 10;
+    for (int k = 0; k < 60000; k++) now = gain_frame_rare(125u + (u32)(k / 100 % 43), 15360u, now, 0);
+    for (int k = 0; k < 900; k++) now = gain_frame_rare(60u, 15360u, now, 0);
+    for (int k = 0; k < 15; k++) now = gain_frame_rare(171u, 15360u, now, 3);
+    assert(now == 10);
+    /* a second of too little: to the aim at once. Clipping for 20 ms: 12 dB down */
+    now = gain_frame_rare(160u, 15360u, now, 0);
+    for (int k = 0; k < 1000; k++) now = gain_frame_rare(118u, 15360u, now, 0);
+    assert(now == 25);
+    for (int k = 0; k < 20; k++) now = gain_frame_rare(171u, 15360u, now, 3);
+    assert(now == 13);
     return 0;
 }
 ''')
@@ -164,4 +181,4 @@ int main(void)
 
 def test_a_gain_write_keeps_the_g3_stream():
     assert "req->a1 == RK_W32_KEEP_STREAM && g_cfg.layout == LAYOUT_G3" in HOOK
-    assert "if (g_gain_state && !ldi(&g_gain_reopen)) g_gain_msg.q.a1 = RK_W32_KEEP_STREAM;" in DAEMON
+    assert "if (g_gain_state) g_gain_msg.q.a1 = RK_W32_KEEP_STREAM;" in DAEMON

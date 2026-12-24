@@ -742,14 +742,14 @@ static int g_search_held;
  * by block, without a new receive window. Each block reports the gain it ran at (rk_blk_hdr cvr
  * bits 24-31); while it does, the table loop below (gain_frame) stands still and only opens the
  * window at tune. While the hook says it is off (RK_FG_WHY_*), it gets RK_FG_GRACE_US to come
- * back by itself, then up to RK_FG_REOPENS fresh starts of the stream at the starting gain
+ * back by itself, then up to RK_FG_REOPENS new receive windows under the running stream
  * (agc_block); only in between and after those does that loop take over. `set-fast-gain 0`
  * turns it off. */
 #define RK_FG_GRACE_US 250000u
 #define RK_FG_REOPENS  3u
 static int g_fg_requested;            /* reader: the last stream request asked for it */
 static int g_fg_why;                  /* RK_FG_WHY_* of the last block, 0 while active */
-static int g_gain_reopen;             /* demod -> reader: start the stream over in a fresh window */
+static int g_gain_reopen;             /* demod -> reader: open a new receive window, the stream runs on */
 static u32 g_fg_session;              /* reset_video: the attempts count again */
 static u32 g_fg_reopens;
 static int g_fast_gain_cfg = 1;
@@ -1307,7 +1307,27 @@ static int gain_frame(u32 code, u32 ns, int now, u32 clip_cnt)
     return to;
 }
 
-static void gain_reset_loop(void) { rk_smartagc_window_init(&G); }
+/* The N3's gain, where every change needs a new window and a fresh start of the stream (~0.6 s
+ * without picture). FM keeps its picture over a wide range of levels, so only a signal at the
+ * limit for 20 ms, or a second of one 14 dB under the aim, is worth that; then in one step. */
+#define GAIN_RARE_LOW    120u
+#define GAIN_RARE_HIGH_N (g_sample_hz / 50u)
+#define GAIN_RARE_LOW_N  g_sample_hz
+static u32 g_rare_high, g_rare_low;
+static int gain_frame_rare(u32 code, u32 ns, int now, u32 clip_cnt)
+{
+    const int high = code >= RK_SG_HARD || clip_cnt >= RK_SG_CLIP_HARD;
+    g_rare_high = high ? rk_smartgain_add_sat(g_rare_high, ns) : 0u;
+    g_rare_low = !high && code < GAIN_RARE_LOW ? rk_smartgain_add_sat(g_rare_low, ns) : 0u;
+    int to = now;
+    if (g_rare_high >= GAIN_RARE_HIGH_N) to = now - 12;
+    else if (g_rare_low >= GAIN_RARE_LOW_N) to = now + (int)((RK_SG_AIM - code) * 376u / 1000u);
+    else return now;
+    g_rare_high = g_rare_low = 0u;
+    return to < GAIN_MIN ? GAIN_MIN : to > GAIN_MAX ? GAIN_MAX : to;
+}
+
+static void gain_reset_loop(void) { g_rare_high = g_rare_low = 0u; rk_smartagc_window_init(&G); }
 
 /* Main thread, idle (no stream): are these the tables we know (G3 1600 or N3 0900)? */
 static int gain_check_set(const u32 *addrs)
@@ -1624,8 +1644,8 @@ static void reader_main(void)
                 /* between two windows: the gain, then the next window (no prefetch was sent) */
                 int want = ldi(&g_gain_want);
                 u32 n = gain_msg_fill(&g_gain_msg, want, ldi(&g_search_held));
-                /* the G3's stream runs on over the write, unless a fresh start is the point */
-                if (g_gain_state && !ldi(&g_gain_reopen)) g_gain_msg.q.a1 = RK_W32_KEEP_STREAM;
+                /* the G3's stream runs on over the write, always */
+                if (g_gain_state) g_gain_msg.q.a1 = RK_W32_KEEP_STREAM;
                 sti(&g_gain_reopen, 0);
                 g_cap_out = (struct usbdevfs_urb){ .type = USBDEVFS_URB_TYPE_BULK, .endpoint = EP_OUT,
                                                   .buffer = &g_gain_msg,
@@ -1640,7 +1660,7 @@ static void reader_main(void)
                     break;
                 }
                 sti(&g_gain_now, want);
-                g_gain_changes++;
+                st_rel(&g_gain_changes, g_gain_changes + 1u);
                 /* N3: the write parked the stream, and the start of the next one releases the
                  * search and holds it again in a fresh window, which takes the new table */
                 if (cap_send_stream_request() < 0) { r = -1; break; }
@@ -1737,14 +1757,14 @@ static void agc_block(const u32 *h)
     if (ldi(&g_fg_requested)) {
         /* The hook should own the gain. It looks again at every request, so a block or a few
          * without it are not an ownership transfer: do not let the slow-window controller
-         * contend. Then a fresh start at the starting gain, where the hook picks its window. */
+         * contend. Then another window; with the amplifier off, at the gain a stream starts with. */
         off_us = rk_smartgain_add_sat(off_us, (u32)((u64)h[6] * 1000000u / g_sample_hz));
         if (g_gain_ok && g_gain_state && reopens < RK_FG_REOPENS && off_us >= reopen_us[reopens]) {
             reopens++;
             g_fg_reopens++;
             slow_us = off_us + RK_FG_GRACE_US;
             gain_reset_loop();
-            sti(&g_gain_want, gain_initial());
+            if (fg == RK_FG_WHY_AMP) sti(&g_gain_want, gain_initial());
             sti(&g_gain_reopen, 1);
             return;
         }
@@ -1758,7 +1778,8 @@ static void agc_block(const u32 *h)
     }
     int now = ldi(&g_gain_now);
     if (now != GAIN_NONE && ldi(&g_gain_want) == now) {
-        int to = gain_frame(lv, h[6], now, clip_cnt);
+        int to = g_gain_state ? gain_frame(lv, h[6], now, clip_cnt)
+                              : gain_frame_rare(lv, h[6], now, clip_cnt);
         if (to != now) sti(&g_gain_want, to);
     }
 }
@@ -3846,6 +3867,12 @@ int c_main(int argc, char **argv)
             /* continuous stream: the threads do the work, the main thread draws */
             static u32 seen_seq, rendered_seq, seen_epoch;
             static u64 last_render, last_field_ms;
+            static u32 seen_gain_changes;
+            if (seen_gain_changes != ld_acq(&g_gain_changes)) {
+                /* the gap of our own gain write is not overload: no fallback to Standard for it */
+                seen_gain_changes = ld_acq(&g_gain_changes);
+                g_sampling_guard = (struct rk_sampling_guard){t, sampling_gaps(), sampling_losses(), 0};
+            }
             if (g_sampling_flags && ldi(&g_stream_want) &&
                 rk_sampling_overloaded(&g_sampling_guard, t, sampling_gaps(), sampling_losses()))
                 st_rel(&g_sampling_fallback, 1u);
