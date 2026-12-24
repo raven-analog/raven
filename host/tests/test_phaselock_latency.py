@@ -139,3 +139,26 @@ def test_a_field_pushed_over_the_front_does_not_freeze(sim, height):
             covered += r["covered"]
             assert r["max"] < 3 * FIELD_MS[height], r
     assert covered, "the case was not exercised"
+
+
+@pytest.mark.parametrize("height, ppm", [(240, 240), (240, -240), (288, 225), (288, -225)])
+def test_a_camera_inside_the_trim_is_raced(sim, height, ppm):
+    """The rate estimate stopped at 100 ppm whatever the menu's trim: a slower camera then ate the
+    margin, and at 240 ppm there was no race at all."""
+    for r in sim(height=height, ppm=ppm, trim_ppm=250, margin_us=800, block_kib=16, phase=5000, warm=20,
+                 secs=60, retime=0):
+        assert not r["lost"] and not r["whole"] and not r["jumps"] and not r["repeats"], r
+
+
+@pytest.mark.parametrize("height", [240, 288])
+@pytest.mark.parametrize("ppm", [600, -600, 1905, -1905])
+def test_a_camera_beyond_the_trim_gets_its_own_timing(sim, height, ppm):
+    """Another camera on the next channel; 1905 ppm is one without the half line. One new timing."""
+    for r in sim(height=height, ppm=ppm, trim_ppm=250, margin_us=800, block_kib=16, phase=5000, warm=45, secs=90):
+        assert not r["whole"] and not r["jumps"] and r["repeats"] < 0.002 and not r["retimes"], r   # a late stripe repeats too
+
+
+@pytest.mark.parametrize("height", [240, 288])
+def test_the_timing_stays_for_a_camera_that_fits(sim, height):
+    for r in sim(height=height, ppm=100, trim_ppm=250, margin_us=800, block_kib=16, phase=5000, warm=1, secs=60):
+        assert not r["retimes"], r

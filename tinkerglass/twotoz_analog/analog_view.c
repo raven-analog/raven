@@ -1037,6 +1037,7 @@ static int run_video0_loop(struct menu_start *start, int lock_fd)
     time_t last_push = 0;
     uint32_t last_field = 0;
     uint32_t retried_seq = 0;
+    uint64_t retimed_us = 0;
 
     stock_ui_stop();      /* N3: own VIDEO0 (no-op when the mod runs us inside dji_glasses) */
 
@@ -1284,7 +1285,12 @@ static int run_video0_loop(struct menu_start *start, int lock_fd)
                 /* static has a height and a number too, but it is no camera's */
                 native_frame && rk_canvas_synced(&native_frame->hdr) ? canvas_sequence() : 0u, loop_us);
         }
-        if (requested != fixed_height) {
+        /* A camera out of the trim's reach: the same mode with a timing chosen for it. */
+        const int retime = fixed_height && requested == fixed_height && native_frame &&
+            rk_canvas_synced(&native_frame->hdr) && __atomic_load_n(&beam.retime, __ATOMIC_ACQUIRE) &&
+            loop_us - retimed_us >= V0_BEAM_RETIME_US;
+        if (retime) retimed_us = loop_us;
+        if (requested != fixed_height || retime) {
             if (fixed_height) stop_beam_mode(&beam);
             else stop_jit_mode(&jit);
             fixed_height = requested;

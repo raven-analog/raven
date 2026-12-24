@@ -129,6 +129,7 @@ static struct { const char *name; double value; } par[] = {
     {"worker_jitter", 40}, {"vsync_jitter", 60}, {"vsync_stalls", 0.005}, {"vsync_gap", 0},
     {"margin_us", 1200}, {"block_kib", 8}, {"trim_ppm", 100}, {"stalls", 0}, {"stall_max", 3000}, {"fades", 0}, {"fade_us", 3000}, {"viewer_early", 0},
     {"drops", 0}, {"drop_us", 200000}, {"drift", 0},   /* static: how often a second, how long, us a field it runs late */
+    {"retime", 1},
 };
 static double get(const char *name)
 {
@@ -167,7 +168,7 @@ static int woken;
 static double wake_at, viewer_at = NEVER;
 static unsigned done_slot;
 static double *ages, scan_sum, last_scan = -1.0;
-static unsigned age_n, age_max, scan_n, scans, whole, jumps, repeats;
+static unsigned age_n, age_max, scan_n, scans, whole, jumps, repeats, retimes;
 static double last_mid;
 
 static double shot_at(uint32_t field, unsigned y)
@@ -367,6 +368,24 @@ static int by_value(const void *a, const void *b)
     return x < y ? -1 : x > y;
 }
 
+/* The viewer's start_beam_mode, the clock thread and the PLL replaced by the model's. */
+static int start_worker(void)
+{
+    v0_beam_start_mode(&beam, 0, 2, (int)get("margin_us"), &ring);
+    beam.clock_fd = 10;
+    beam.frames = calloc(RK_BEAM_CANVAS_SLOTS, sizeof *beam.frames);
+    rk_beam_pacer_set_pll(&beam.pacer, 1);
+    rk_beam_pacer_set_phaselock(&beam.pacer, 1);
+    rk_beam_set_margin(&beam.pacer, beam.margin_us);
+    beam.pll.max_ppm = 300.0;
+    beam.most_ppm = (int)get("trim_ppm");
+    if (!v0_beam_fixed_start(&beam, H)) return 0;
+    beam.clock_thread_up = 1;
+    trim = 0.0;
+    vsync = (struct v0_beam_vsync){0};
+    return 1;
+}
+
 int main(int argc, char **argv)
 {
     for (int i = 1; i < argc; i++) {
@@ -393,18 +412,9 @@ int main(int argc, char **argv)
     V0.timing_ready = 1;
     V0H.timing_set = set_timing;
     V0H.timing_get = get_timing;
-    v0_beam_start_mode(&beam, 0, 2, (int)get("margin_us"), &ring);
-    beam.clock_fd = 10;
-    beam.frames = calloc(RK_BEAM_CANVAS_SLOTS, sizeof *beam.frames);
-    rk_beam_pacer_set_pll(&beam.pacer, 1);
-    rk_beam_pacer_set_phaselock(&beam.pacer, 1);
-    rk_beam_set_margin(&beam.pacer, beam.margin_us);
-    beam.pll.max_ppm = 300.0;
-    beam.most_ppm = (int)get("trim_ppm");
     now_us = 1.0;
-    if (!v0_beam_fixed_start(&beam, H)) return 3;
+    if (!start_worker()) return 3;
     ring.field_ns = (uint32_t)(field_us * 1000.0);
-    beam.clock_thread_up = 1;
     next_fade(warm_us);
     next_drop(warm_us);
     period = (double)timing[V0_T_H] * timing[V0_T_V] / 237.6;
@@ -431,6 +441,13 @@ int main(int argc, char **argv)
             viewer_at = NEVER;
             published = 0;
             const unsigned height = rk_canvas_field_height(&canvas);
+            if (get("retime") > 0.0 && beam.retime && rk_canvas_synced(&canvas)) {
+                v0_beam_disarm(&beam, &ring, 0, 0);
+                ring.first_ready_us = (uint32_t)v0_now_us();
+                if (!start_worker()) return 3;
+                retimes += now_us > warm_us;
+                continue;
+            }
             if (beam.front && (!height || height != viewer_height)) v0_beam_disarm(&beam, &ring, 1, 0);
             viewer_height = height;
             if (beam.front || v0_beam_field_shown(&beam, &ring, done_slot) || viewer_buf) continue;
@@ -464,10 +481,10 @@ int main(int argc, char **argv)
     qsort(ages, age_n, sizeof *ages, by_value);
     printf("{\"mean\": %.3f, \"sd\": %.3f, \"p50\": %.3f, \"p99\": %.3f, \"max\": %.3f, \"jumps\": %u, "
            "\"whole\": %.4f, \"lost\": %u, \"covered\": %u, \"late\": %u, \"aim\": %d, "
-           "\"repeats\": %.4f}\n",
+           "\"repeats\": %.4f, \"retimes\": %u}\n",
            mean / 1e3, sqrt(var) / 1e3, ages[age_n / 2u] / 1e3, ages[(unsigned)(age_n * 0.99)] / 1e3,
            ages[age_n - 1u] / 1e3, jumps, (double)whole / scans, rk_beam_lost_total(&ring),
            ring.lost[RK_BEAM_LOST_COVERED], ring.late_stripes, beam.pacer.aim_lead_us,
-           (double)repeats / scans);
+           (double)repeats / scans, retimes);
     return 0;
 }
