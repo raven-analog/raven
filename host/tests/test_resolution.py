@@ -141,12 +141,12 @@ static int direction(const struct pixels *a, const struct pixels *b, int block, 
     return level;
 }
 /* the pixel at t/32 on the line through x whose edge moves 4*slant pixels per row */
-static int along(const struct pixels *a, const struct pixels *b, int x, int slant, int t)
+static int along(const struct pixels *a, const struct pixels *b, int x, int slant, int t, int leave)
 {
     const int at = slant*t + 4096, i = at/8 - 512, f = at%8, w1 = ((32-t)*f + 1)/2, w3 = (t*f + 1)/2;
     const int v = (shrunk(a, x+i, 1)*(4*(32-t)-w1) + shrunk(a, x+i+1, 1)*w1 +
                    shrunk(b, x+i-4*slant, 1)*(4*t-w3) + shrunk(b, x+i-4*slant+1, 1)*w3 + 64) >> 7;
-    const int p = shrunk(a, x, 1), q = shrunk(b, x, 1), lo = (p < q ? p : q) - 16, hi = (p < q ? q : p) + 16;
+    const int p = shrunk(a, x, 1), q = shrunk(b, x, 1), lo = (p < q ? p : q) - leave, hi = (p < q ? q : p) + leave;
     return clip(v, lo < 0 ? 0 : lo, hi > 255 ? 255 : hi);
 }
 static void stretched(const uint8_t *row, int n, int panel, uint8_t *line)
@@ -166,7 +166,7 @@ static void invert(void *ctx, unsigned y, unsigned uv, uint8_t *row)
 static uint8_t field[8][1600*288];              /* as wide as `across` */
 static uint8_t still[2][288][202];
 static unsigned ways[6];
-static struct { int h, p, shift, gen, soft, least, r, group[202], level[202], slant[202]; struct pixels up, down; } now;
+static struct { int h, p, shift, gen, soft, least, leave, r, group[202], level[202], slant[202]; struct pixels up, down; } now;
 
 static int panel_at(int y) { return clip((2*y+1)*now.h*16/1080 + ((2*y+1)*now.h*16%1080 >= 540) - 8*(2+now.shift), 0, (now.h-1)*32); }
 /* Panel row y, before the stretch, from its definition; whether any of it is still. */
@@ -206,8 +206,8 @@ static int source_row(int y, uint8_t *row)
             const int g = (x+4)/8 - 1, f = 2*((x+4)%8) + 1;
             const int g0 = g < 0 ? 0 : g, g1 = g+1 < blocks ? g+1 : g;
             const int u0 = level[g0]*(16-f), u1 = level[g1]*f;
-            v = (v*(64-u0-u1) + along(&now.up, &now.down, x, slant[g0], t)*u0 +
-                 along(&now.up, &now.down, x, slant[g1], t)*u1 + 32) >> 6;
+            v = (v*(64-u0-u1) + along(&now.up, &now.down, x, slant[g0], t, now.leave)*u0 +
+                 along(&now.up, &now.down, x, slant[g1], t, now.leave)*u1 + 32) >> 6;
             ways[2] += u0 || u1;
             ways[4] += u0 && u1 && slant[g0] != slant[g1];
         }
@@ -279,6 +279,7 @@ static void fine_rows(unsigned panel, unsigned h, int slow)
         }
         if (gen < 3 || (!slow && gen < 5)) continue;
         now.h = (int)h; now.p = p; now.shift = shift; now.gen = (int)gen; now.soft = softs[gen]; now.r = -1;
+        now.leave = 2 + noise/12;
         now.least = 8 + (noise > 192 ? (noise-192)/2 : 0);
         for (int y = 0; y < 1080; y += slow ? 1 : 7) {
             uint8_t row[1602], line[2][1920];

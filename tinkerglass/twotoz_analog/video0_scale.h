@@ -1083,6 +1083,9 @@ static inline void v0_fine_find_edges(struct v0_fine_edges *e, const struct v0_w
     v0_fine_search(a->quarter + V0_PAD, b->quarter + V0_PAD, blocks/2u, far, 2, least, level2, slant2);
     /* The far one if it is better, or as good where the near one stopped at its limit: a part of a
      * large shift also matches there. */
+    /* how far a pixel may leave the range of the two it lies between: on a clean picture hardly,
+     * a wrong direction would draw streaks there; in noise that costs averaging */
+    const unsigned leave = 2u + noise/12u;
     unsigned any = 0;
     for (unsigned j = 0; j < blocks; j += 8u) {     /* still has a byte more on each side */
 #ifdef __aarch64__
@@ -1127,8 +1130,8 @@ static inline void v0_fine_find_edges(struct v0_fine_edges *e, const struct v0_w
         at->slant = l ? slant[j] : slant[j+1u];
 #ifdef __aarch64__
         static const uint8_t ramp[8] = {1, 3, 5, 7, 9, 11, 13, 15};
-        const uint8x8_t up = vld1_u8(ramp), s = vld1_u8(p), t = vld1_u8(q), room = vdup_n_u8(16);
-        const uint8x8_t left = vmul_u8(vsub_u8(room, up), vdup_n_u8((uint8_t)l)), right = vmul_u8(up, vdup_n_u8((uint8_t)r));
+        const uint8x8_t up = vld1_u8(ramp), s = vld1_u8(p), t = vld1_u8(q), room = vdup_n_u8((uint8_t)leave);
+        const uint8x8_t left = vmul_u8(vsub_u8(vdup_n_u8(16), up), vdup_n_u8((uint8_t)l)), right = vmul_u8(up, vdup_n_u8((uint8_t)r));
         vst1_u8(at->follow, two ? left : vadd_u8(left, right));
         vst1_u8(at->lo, vqsub_u8(vmin_u8(s, t), room));
         vst1_u8(at->hi, vqadd_u8(vmax_u8(s, t), room));
@@ -1138,7 +1141,7 @@ static inline void v0_fine_find_edges(struct v0_fine_edges *e, const struct v0_w
         }
 #else
         for (unsigned i = 0; i < 8u; ++i) {
-            const int lo = (p[i] < q[i] ? p[i] : q[i]) - 16, hi = (p[i] < q[i] ? q[i] : p[i]) + 16;
+            const int lo = (p[i] < q[i] ? p[i] : q[i]) - (int)leave, hi = (p[i] < q[i] ? q[i] : p[i]) + (int)leave;
             at->lo[i] = (uint8_t)(lo < 0 ? 0 : lo);
             at->hi[i] = (uint8_t)(hi > 255 ? 255 : hi);
         }
