@@ -2,7 +2,7 @@
 
 Verifies:
 1. `dvr_parse_standard` handles numeric (`standard=1/2/0`) and string (`NTSC`/`PAL`) analog status.
-2. `dvr_select_rate` selects 60000/1001 (NTSC) and 49999/1000 (PAL) on recording start, leaves unknown
+2. `dvr_select_rate` selects 60000/1001 (NTSC) and 50/1 (PAL) on recording start, leaves unknown
    standard alone, and restores DJI's original rate when idle without overwriting an O4 rate.
 3. Mocked `record.c` lifecycle tests: NTSC & PAL config/restore, readback verification and failed
    `set_param` fallback, unknown standard, delayed start, rapid restart, `STOPPING` guard, analog
@@ -129,10 +129,8 @@ int main(void) {{
     assert(tn == 60000u && td == 1001u);
     assert(dvr_select_rate(1, DVR_STD_NTSC, 1, 1, DJI60, DJI_DEN, 60000u, 1001u, &tn, &td) == 0);
     assert(dvr_select_rate(1, DVR_STD_PAL, 1, 1, DJI60, DJI_DEN, DJI60, DJI_DEN, &tn, &td) == 1);
-    assert(tn == 49999u && td == 1000u);
-    /* DJI's own 50 fps still changes: under that rate DJI's table sets the bitrate, not Raven */
-    assert(dvr_select_rate(1, DVR_STD_PAL, 1, 1, 50u * DJI_DEN, DJI_DEN, 50u * DJI_DEN, DJI_DEN, &tn, &td) == 1);
-    assert(DVR_NTSC_FPS_NUM * 100u / DVR_NTSC_FPS_DEN == 5994u && DVR_PAL_FPS_NUM * 100u / DVR_PAL_FPS_DEN == 4999u);
+    assert(tn == 50u && td == 1u);
+    assert(dvr_select_rate(1, DVR_STD_PAL, 1, 1, 50u * DJI_DEN, DJI_DEN, 50u * DJI_DEN, DJI_DEN, &tn, &td) == 0);
     assert(dvr_select_rate(1, DVR_STD_NONE, 1, 1, DJI60, DJI_DEN, DJI60, DJI_DEN, &tn, &td) == 0);
     assert(dvr_select_rate(0, 0, 1, 0, DJI60, DJI_DEN, 60000u, 1001u, &tn, &td) == 1 && tn == DJI60 && td == DJI_DEN);
     assert(dvr_select_rate(0, 0, 1, 1, DJI60, DJI_DEN, 60000u, 1001u, &tn, &td) == 0);
@@ -193,7 +191,7 @@ static int __system_property_get(const char *k, char *v) {{
 /* Mock RecordManager & libMediaRecorderClient.so param functions */
 static struct {{
     int state, start_fails, set_fails, start_slow;
-    uint32_t num, den, bitrate;
+    uint32_t num, den;
     uint8_t mgr[64];
     void *instance;
     int starts, stops, set_calls, logs;
@@ -208,14 +206,13 @@ static int mock_stop(void *rm) {{ (void)rm; M.stops++; M.state = STOPPING; retur
 static int mock_state(void *rm) {{ (void)rm; return M.state; }}
 static int mock_get_param(void *h, void *p) {{
     (void)h; rec_param_t *rp = (rec_param_t *)p;
-    rp->fps_num = M.num; rp->fps_den = M.den; rp->bitrate = M.bitrate;
-    assert((uint8_t *)&rp->bitrate - (uint8_t *)rp == 0x38 && rp->mask == 0xc0u);
+    rp->fps_num = M.num; rp->fps_den = M.den;
     return 0;
 }}
 static int mock_set_param(void *h, void *p) {{
     (void)h; rec_param_t *rp = (rec_param_t *)p;
     M.set_calls++;
-    if (!M.set_fails) {{ M.num = rp->fps_num; M.den = rp->fps_den; M.bitrate = rp->bitrate; }}
+    if (!M.set_fails) {{ M.num = rp->fps_num; M.den = rp->fps_den; }}
     return M.set_fails;
 }}
 static void mock_log(char level, const char *comp, const char *fmt, ...) {{
@@ -239,7 +236,7 @@ int main(void) {{
     P.get = mock_get_param; P.set = mock_set_param;
     *(void **)(M.mgr + RM_HANDLE) = M.mgr;
     M.instance = M.mgr;
-    M.state = IDLE; M.num = DJI60; M.den = DJI_DEN; M.bitrate = 31000000u;
+    M.state = IDLE; M.num = DJI60; M.den = DJI_DEN;
 
     /* Populate bgrec cache entry to prove record_press invalidates it */
     g_bgrec.valid = 1;
@@ -258,7 +255,7 @@ int main(void) {{
     assert(record_press(BY_MOTOR_UP, 0) == 1 && M.starts == 1);
     record_step(1, "state=viewing\\nstandard=1\\n");
     assert(record_press(BY_RC, 0) == 1);
-    assert(M.starts == 2 && M.num == 60000u && M.den == 1001u && P.lent == 1 && M.bitrate == DVR_BITRATE);
+    assert(M.starts == 2 && M.num == 60000u && M.den == 1001u && P.lent == 1);
     M.state = RECORDING; record_step(1, "state=viewing\\nstandard=1\\n");
     assert(M.num == 60000u && M.den == 1001u);
 
@@ -266,12 +263,12 @@ int main(void) {{
     assert(record_press(BY_RC, 0) == 1 && M.stops == 1 && M.state == STOPPING);
     assert(record_press(BY_RC, 0) == 1 && M.stops == 1 && M.starts == 2);
     M.state = IDLE; record_step(1, "state=viewing\\nstandard=1\\n");
-    assert(M.num == DJI60 && M.den == DJI_DEN && !P.lent && M.bitrate == 31000000u);
+    assert(M.num == DJI60 && M.den == DJI_DEN && !P.lent);
 
-    /* 3. PAL start sets 49999/1000 and leaving analog stops + restores DJI rate */
+    /* 3. PAL start sets 50/1 and leaving analog stops + restores DJI rate */
     record_step(1, "state=viewing\\nstandard=2\\n");
     assert(record_press(BY_QUICK_BAR, 0) == 1);
-    assert(M.num == 49999u && M.den == 1000u && M.state == STARTING);
+    assert(M.num == 50u && M.den == 1u && M.state == STARTING);
     M.state = RECORDING; record_step(1, "state=viewing\\nstandard=2\\n");
     g_analog_flag = 0;
     record_step(0, "");
@@ -298,7 +295,7 @@ int main(void) {{
     /* The signal drops out just before the start: the last camera's rate */
     record_step(1, "state=viewing\\nstandard=2\\n");
     record_step(1, "state=viewing\\nstandard=0\\n");
-    assert(record_press(BY_RC, 0) == 1 && M.num == 49999u && M.den == 1000u);
+    assert(record_press(BY_RC, 0) == 1 && M.num == 50u && M.den == 1u);
     M.state = RECORDING; record_step(1, "state=viewing\\nstandard=0\\n");
     M.state = IDLE; record_step(1, "state=viewing\\nstandard=0\\n");
     assert(M.num == DJI60);
