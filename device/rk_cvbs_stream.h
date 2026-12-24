@@ -41,6 +41,24 @@ int rk_cvbs_sync_current(void);
 /* Field-granular load shed: behind=1 makes the demod skip whole fields' decode (sync keeps
  * running) so the picture drops to a lower rate instead of tearing when the decode saturates. */
 void rk_cvbs_set_load(int behind);
+/* How much longer (us) to wait before a field is shed or samples are skipped. After a USB hiccup
+ * the input comes in at once, and workers that need well under a line's time for a line clear it
+ * by themselves. Shedding then costs a field and gains nothing (host, 31 us a line, a 20 ms hiccup
+ * every 100 ms: 1..5 fields of 120 shed, now 0, p99 delay ~10.5 ms either way). A slow decoder, or
+ * one whose rate is not known yet, gets nothing: there the delay would only grow. Nor does a block
+ * ring too short to hold the input meanwhile. */
+#define RK_CVBS_SPARE_LINE_NS 40000u
+#define RK_CVBS_SPARE_RING_US 48000u
+#define RK_CVBS_PATIENCE_US   8000u
+/* Once a block. *mean_ns: the caller's, 0 at the start. The measured rate is that of ~16 lines and
+ * swings most in the very burst this is about, so ~0.3 s of blocks decide. */
+static inline unsigned rk_cvbs_patience_us(unsigned *mean_ns, unsigned line_ns, unsigned ring_us)
+{
+    if (!line_ns) return 0u;
+    if (!*mean_ns) *mean_ns = line_ns;
+    *mean_ns = (unsigned)((int)*mean_ns + ((int)line_ns - (int)*mean_ns) / 256);
+    return *mean_ns <= RK_CVBS_SPARE_LINE_NS && ring_us >= RK_CVBS_SPARE_RING_US ? RK_CVBS_PATIENCE_US : 0u;
+}
 /* Colour: ACC, phase colour killer, NTSC setup (1, default) or the old colour path (0). */
 void rk_cvbs_set_acc(int on);
 int rk_cvbs_acc(void);

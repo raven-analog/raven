@@ -793,7 +793,8 @@ static int g_sync_field_end;
  * slow decoder 160 lines are far more than 10 ms, so the delay grew. Host, real time, 2 workers
  * (test_shedding_on_backlog_time): 20 ms hiccups every 100 ms shed 20 fields of 120 by line
  * count, 4 at 12 ms; overloaded (70..90 us a line) p99 delay 34..38 ms by line count, 15..16 ms
- * at 12 ms (8 ms sheds more on hiccups, 16 ms lets the delay grow).
+ * at 12 ms (8 ms sheds more on hiccups, 16 ms lets the delay grow). With time to spare the
+ * workers catch up without that: rk_cvbs_patience_us.
  * <ipc>/shed_us = N (0 = off); <ipc>/shed_lines = N > 0 brings back the line count, for A/B. */
 static u32 g_shed_us = 12000u;
 static u32 g_shed_lines;
@@ -2029,6 +2030,7 @@ static void demod_main(void)
     int pend_begin = 1;
     u32 pend_gap = 0;
     u32 fed = rk_cvbs_feed_count();
+    unsigned line_mean_ns = 0;
     rt_self();
     rk_beam_skew_init(&g_beam_skew, 0);
     while (!g_quit) {
@@ -2055,13 +2057,16 @@ static void demod_main(void)
             continue;
         }
         const u32 block_bytes = rk_fm_block_bytes(ld_acq(&g_stream_modes));
+        const u32 patience = rk_cvbs_patience_us(&line_mean_ns, rk_cvbs_decode_line_ns(),
+            (u32)((u64)SB_N * (block_bytes - SB_HDR) * 1000000u / g_sample_hz));
+        const u32 sb_skip_us = g_sb_skip_us + patience;
         const u32 sb_skip = g_sb_skip_override
             ? g_sb_skip
-            : rk_fm_budget_blocks(g_sb_skip_us, block_bytes, g_sample_hz, 2u, SB_N / 2u);
+            : rk_fm_budget_blocks(sb_skip_us, block_bytes, g_sample_hz, 2u, SB_N / 2u);
         const u32 sb_keep = g_sb_skip_override
             ? g_sb_keep
             : rk_fm_budget_blocks(g_sb_keep_us, block_bytes, g_sample_hz, 2u, sb_skip / 2u ? sb_skip / 2u : 1u);
-        const u32 sb_shed = rk_fm_budget_blocks(g_sb_shed_us, block_bytes, g_sample_hz, 4u, SB_N / 2u);
+        const u32 sb_shed = rk_fm_budget_blocks(g_sb_shed_us + patience, block_bytes, g_sample_hz, 4u, SB_N / 2u);
         g_sb_skip = sb_skip;
         g_sb_keep = sb_keep;
 
@@ -2084,7 +2089,7 @@ static void demod_main(void)
             }
         }
         int overload_skip = 0;
-        if (w - rd > sb_skip || (!g_sb_skip_override && pre_age > g_sb_skip_us * 2u && w - rd > sb_keep)) {
+        if (w - rd > sb_skip || (!g_sb_skip_override && pre_age > sb_skip_us * 2u && w - rd > sb_keep)) {
             /* behind: on to the newest few (a known gap) */
             u64 first_rx = g_sring_rx_us[rd % SB_N], last_rx = g_sring_rx_us[(w - 1u) % SB_N];
             u64 span = first_rx && last_rx >= first_rx ? last_rx - first_rx : 0u;
@@ -2184,7 +2189,7 @@ static void demod_main(void)
             if (backlog > g_backlog_max_us) g_backlog_max_us = backlog;
             __atomic_add_fetch(&g_dec_backlog_hist[rk_stage_hist_bin(backlog)], 1u, __ATOMIC_RELAXED);
             const int lines_behind = g_shed_lines ? rk_cvbs_decode_pending() > g_shed_lines
-                                                  : g_shed_us && backlog > g_shed_us;
+                                                  : g_shed_us && backlog > g_shed_us + patience;
             rk_cvbs_set_load(ld_acq(&g_sw) - rd > sb_shed || lines_behind);
         }
         count_work(&g_prep_blocks, 1u);

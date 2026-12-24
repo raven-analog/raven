@@ -545,6 +545,30 @@ def test_shedding_on_backlog_time(tmp_path):
     assert shed > 20 and p99 < 25.0, (shed, p99)
 
 
+def test_patience_needs_time_to_spare(tmp_path):
+    src = tmp_path / "p.c"
+    src.write_text(r'''
+#include <assert.h>
+#include "fm_cvbs_demod.h"
+#include "rk_cvbs_stream.h"
+int main(void)
+{
+    unsigned mean = 0;
+    assert(!rk_cvbs_patience_us(&mean, 0, 51000));             /* the rate is not known yet */
+    assert(rk_cvbs_patience_us(&mean, 31000, 51000) == RK_CVBS_PATIENCE_US);
+    assert(!rk_cvbs_patience_us(&mean, 31000, 25000));         /* 8 KiB blocks: the ring would fill */
+    for (int i = 0; i < 20; i++) assert(rk_cvbs_patience_us(&mean, 70000, 51000));    /* a burst */
+    for (int i = 0; i < 1000; i++) rk_cvbs_patience_us(&mean, 50000, 51000);
+    assert(!rk_cvbs_patience_us(&mean, 50000, 51000));         /* really slow */
+    return 0;
+}
+''', encoding="utf-8")
+    exe = tmp_path / "p.exe"
+    subprocess.run([sys.executable, "-m", "ziglang", "cc", "-UNDEBUG", f"-I{nr.OPENDJI}",
+                    f"-I{nr.DEVICE}", src, "-o", exe], check=True)
+    subprocess.run([exe], check=True, timeout=5)
+
+
 def test_worker_cannot_claim_unpublished_record(tmp_path):
     """Advance the producer and a peer between the worker's two queue loads."""
     src = tmp_path / "claim.c"
