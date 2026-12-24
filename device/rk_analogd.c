@@ -3186,6 +3186,9 @@ static void write_status(void)
     p = p_str(p, "mode="); p = p_str(p, S.mode == MODE_ANALOG ? "analog" : (S.mode == MODE_SCANNING ? "scanning" : "digital"));
     p = p_str(p, "\ndemod=");
     p = p_str(p, ldi(&g_quad_failed) ? "unavailable" : "quadversity");
+    /* 0 none, 1 NTSC, 2 PAL. Up here: the DVR (native_ui/entry.c) reads the first 255 bytes only
+     * and sets the recorder's frame rate by it. */
+    p = p_str(p, "\nstandard="); p = p_u64(p, S.std);
     /* CP Fusion retries a probe refusal: show the last one's detail and the refused window */
     p = p_str(p, "\nquad_retries="); p = p_u64(p, ld_acq(&g_quad_retries));
     if ((ld_acq(&g_stream_reject) & 0xff0000ffu) == RK_FM_STATUS_LAYOUT) {
@@ -3364,7 +3367,6 @@ static void write_status(void)
     p = p_str(p, "\nst_fmt="); p = p_u64(p, RK_FMT_FM_S8);
     p = p_str(p, "\nst_reject="); p = p_u64(p, ld_acq(&g_stream_reject));
     p = p_str(p, "\nrx_fence="); p = p_u64(p, g_fence_drop);
-    p = p_str(p, "\nstandard="); p = p_u64(p, S.std);                          /* #21: 0 none, 1 NTSC, 2 PAL */
     {   /* Prep and demod stages, each expressed as a percentage of one core. */
         uint64_t pf[RK_CVBS_PROF_COUNT], hz = 0;
         rk_cvbs_prof_take(pf, &hz);
