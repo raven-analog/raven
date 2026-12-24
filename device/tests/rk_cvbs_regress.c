@@ -89,9 +89,20 @@ static uint64_t nv12_hash(void)
     return h;
 }
 
+static FILE *g_dump;   /* dump=FILE: every row as (field, row, CVBS_OUT_W packed YUV words) */
 static void emit_field(void)
 {
     if (!g_rows) return;
+    if (g_dump && g_out_nv12) {     /* the finished rows, each chroma row for both its lines */
+        for (uint32_t row = 0; row < CVBS_OUT_H_MAX; row++) {
+            if (!g_have[row]) continue;
+            uint32_t rec[2 + CVBS_OUT_W] = { g_last_field, row };
+            const uint8_t *uv = g_fuv[row / 2];
+            for (unsigned x = 0; x < CVBS_OUT_W; x++)
+                rec[2 + x] = g_fy[row][x] | (uint32_t)uv[x & ~1u] << 8 | (uint32_t)uv[x | 1u] << 16;
+            fwrite(rec, sizeof rec, 1, g_dump);
+        }
+    }
     printf("field n=%u rows=%u color=%u hash=%016llx nv12=%016llx pq_level=%d pq_snr_cdb=%d pq_clicks=%u vshift=%d\n",
            g_fields++, g_rows, g_field_color,
            (unsigned long long)(g_out_nv12 ? 0 : g_hash), (unsigned long long)nv12_hash(),
@@ -155,7 +166,6 @@ static int cmp_u32(const void *a, const void *b)
 static uint64_t now_ns(void);
 static uint64_t harness_now_us(void) { return now_ns() / 1000u; }
 
-static FILE *g_dump;   /* dump=FILE: every row as (field, row, CVBS_OUT_W packed YUV words) */
 static FILE *g_edges;  /* edges=FILE: "field row edge_valid edge_samp" per decoded line */
 static void line_sink(const struct rk_cvbs_line *l)
 {
@@ -277,7 +287,7 @@ int main(int argc, char **argv)
     unsigned ngaps = 0;
     int acc = 1;
     int pq = 0, pql = -1;   /* picture: 0 sharp (the goldens), 1 auto, 2 rescue; pql pins the level */
-    int setup_mode = -1, clickw = -1, lift = -1, core = -1, colhi = -1, collo = -1, chroma = -1, narrow = 0;
+    int setup_mode = -1, clickw = -1, lift = -1, core = -1, colhi = -1, collo = -1, chroma = -1, narrow = 0, dark = -1;
     uint32_t lead = 0;   /* a known gap of N samples after the first block: a long-running stream */
     for (int i = 1; i < argc; i++) {
         char *a = argv[i];
@@ -314,6 +324,7 @@ int main(int argc, char **argv)
         else if (!strncmp(a, "collo=", 6)) collo = atoi(a + 6);
         else if (!strncmp(a, "chroma=", 7)) chroma = atoi(a + 7);
         else if (!strncmp(a, "narrow=", 7)) narrow = atoi(a + 7);
+        else if (!strncmp(a, "dark=", 5)) dark = atoi(a + 5);   /* less colour grain in the dark */
         else if (!strncmp(a, "edges=", 6)) {
             g_edges = fopen(a + 6, "wb");  /* hash identical LF bytes on Windows and Linux */
             if (!g_edges) { perror(a + 6); return 1; }
@@ -379,6 +390,7 @@ int main(int argc, char **argv)
         if (collo >= 0) rk_cvbs_set_pq_col_lo((float)collo / 10.0f);
         if (chroma >= 0) rk_cvbs_set_chroma_pct((unsigned)chroma);
         rk_cvbs_set_narrow(narrow);
+        if (dark >= 0) rk_cvbs_set_dark_colour(dark);
         if (!strcmp(std, "pal")) g_d.force_std = g_d.detected_std = CVBS_STD_PAL;
         else if (!strcmp(std, "ntsc")) g_d.force_std = g_d.detected_std = CVBS_STD_NTSC;
         if (g_d.detected_std == CVBS_STD_PAL) g_d.nom_line_samples = 983.04f;

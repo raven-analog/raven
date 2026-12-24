@@ -2363,6 +2363,216 @@ static void rk_pq_vertical_y(uint8_t *y, const struct rk_line_rec *r, int level)
     g_pq_y.valid = r->valid;
 }
 
+/* Picture Auto: colour grain in the dark. Chroma noise is as strong in the dark as in the light, but
+ * the dark has little luma to hide it, and a camera in low light adds its own, which the sync tip
+ * does not show. So it is measured where it is seen: the steps between the finished chroma rows on
+ * dark ground, the lower quartile over a field's rows (an edge in the picture is in few of them).
+ * There a finished row then takes up to 3/4 of the same row of the field before, as far as the two
+ * differ by no more than that noise, and what is left fades to grey where it is no stronger than the
+ * noise. Luma is not touched, light areas and a clean signal keep their bytes, nothing waits. */
+#define RK_DARK_FULL  48.0f                 /* Y: in full below, not at all from RK_DARK_NONE */
+#define RK_DARK_NONE  88.0f
+#define RK_DARK_FLOOR 0.36f                 /* noise power (codes^2) up to which nothing happens */
+#define RK_DARK_BLOCKS (RK_FIELD_MAX_WIDTH / 16)
+#define RK_DARK_BINS  512u                  /* a quarter code^2 each */
+#ifdef RK_N3
+static int g_dark_colour;
+#else
+static int g_dark_colour = 1;               /* <ipc>/dark_colour */
+#endif
+static struct {
+    int16_t uv[144][RK_FIELD_MAX_WIDTH];    /* the filtered rows, 1/64 code from grey */
+    struct { uint32_t field; int width; } tag[144];     /* width 0: no row */
+    uint8_t row_uv[RK_FIELD_MAX_WIDTH], row_dark[RK_DARK_BLOCKS];   /* an even chroma row as decoded */
+    int row;
+    uint16_t bins[RK_DARK_BINS];
+    unsigned rows;
+    uint32_t field;
+    float noise;                            /* codes^2, of one of Cb, Cr */
+} g_dark = { .row = -1 };
+
+static void rk_dark_reset(void)
+{
+    __builtin_memset(&g_dark, 0, sizeof g_dark);
+    g_dark.row = -1;
+}
+void rk_cvbs_set_dark_colour(int on)
+{
+    g_dark_colour = on != 0;
+    rk_dark_reset();
+}
+unsigned rk_cvbs_dark_noise(void)           /* hundredths of a code, rms */
+{
+    float n;
+    __atomic_load(&g_dark.noise, &n, __ATOMIC_RELAXED);
+    return (unsigned)(rk_smart_color_sqrt(n) * 100.0f + 0.5f);
+}
+
+/* At a field's first finished chroma row: the noise of the field before. */
+static void rk_dark_field(uint32_t field, int level)
+{
+    if (field == g_dark.field) return;
+    float noise = g_dark.noise;
+    if (g_dark.rows >= 12u) {
+        unsigned b = 0, seen = g_dark.bins[0];
+        while (seen * 4u < g_dark.rows && b + 1u < RK_DARK_BINS) seen += g_dark.bins[++b];
+        /* Two rows of pairs share noise through rk_pq_chroma_vertical (a share k of the line above). */
+        const float k = level < RK_PQ_ONE / 2 ? 0.2f : 0.65f * (float)level / (float)RK_PQ_ONE;
+        const float now = ((float)b + 0.5f) * (0.25f / 4.0f) / (1.0f - 0.5f * k * (1.0f + k));
+        noise = noise > 0.0f ? noise + 0.25f * (now - noise) : now;
+    }
+    __atomic_store(&g_dark.noise, &noise, __ATOMIC_RELAXED);
+    __builtin_memset(g_dark.bins, 0, sizeof g_dark.bins);
+    g_dark.rows = 0;
+    g_dark.field = field;
+    g_dark.row = -1;
+}
+
+static inline float rk_unit(float x) { return x < 0.0f ? 0.0f : x > 1.0f ? 1.0f : x; }
+
+/* Weights (Q15) of a block's eight pairs, linear between the middles of the blocks. */
+static inline void rk_dark_ramp(const int16_t *w, int b, int blocks, int16_t out[8])
+{
+    const int32_t c = w[b], l = w[b ? b - 1 : 0], r = w[b + 1 < blocks ? b + 1 : b];
+    for (int i = 0; i < 4; i++) {
+        out[i] = (int16_t)(l + (((c - l) * (2 * i + 9)) >> 4));
+        out[i + 4] = (int16_t)(c + (((r - c) * (2 * i + 1)) >> 4));
+    }
+}
+
+/* y: the luma of the row's odd line, uv: the finished chroma row (Cb, Cr pairs). */
+static void rk_dark_chroma(const uint8_t *y, uint8_t *uv, const struct rk_line_rec *rec, int level)
+{
+    const int row = (int)(rec->v.row / 2u), width = g_decode_width, blocks = width / 16;
+    const uint32_t field = rec->v.frames_completed;
+    if (row >= 144) return;
+    rk_dark_field(field, level);
+
+    uint8_t light[RK_DARK_BLOCKS];
+    int dark = 0;
+    for (int b = 0; b < blocks; b++) {
+#if RK_NEON
+        const unsigned sum = vaddlvq_u8(vld1q_u8(y + 16 * b));
+#else
+        unsigned sum = 0;
+        for (int i = 0; i < 16; i++) sum += y[16 * b + i];
+#endif
+        light[b] = (uint8_t)(sum >> 4);
+        dark += light[b] < (unsigned)RK_DARK_NONE;
+    }
+    if (!dark) {
+        g_dark.tag[row].width = 0;
+        g_dark.row = -1;
+        return;
+    }
+
+    /* the meter: each odd chroma row against the even one above it */
+    if (!(row & 1)) {
+        __builtin_memcpy(g_dark.row_uv, uv, (unsigned)width);
+        for (int b = 0; b < blocks; b++) g_dark.row_dark[b] = light[b] < 64u;
+        g_dark.row = row;
+    } else {
+        if (g_dark.row == row - 1) {
+            uint32_t sum = 0;
+            unsigned n = 0;
+            for (int b = 0; b < blocks; b++) {
+                if (light[b] >= 64u || !g_dark.row_dark[b]) continue;
+                n++;
+#if RK_NEON
+                const uint8x16_t d = vabdq_u8(vld1q_u8(uv + 16 * b), vld1q_u8(g_dark.row_uv + 16 * b));
+                sum += vaddlvq_u16(vmull_u8(vget_low_u8(d), vget_low_u8(d))) + vaddlvq_u16(vmull_high_u8(d, d));
+#else
+                for (int i = 0; i < 16; i++) {
+                    const int d = (int)uv[16 * b + i] - (int)g_dark.row_uv[16 * b + i];
+                    sum += (uint32_t)(d * d);
+                }
+#endif
+            }
+            if (n >= 4u) {
+                const uint32_t bin = sum / (2u * n);            /* n * 8 pairs, quarter codes^2 */
+                g_dark.bins[bin < RK_DARK_BINS ? bin : RK_DARK_BINS - 1u]++;
+                g_dark.rows++;
+            }
+        }
+        g_dark.row = -1;
+    }
+
+    const float noise = g_dark.noise, on = rk_unit((noise - RK_DARK_FLOOR) * (1.0f / 1.08f));
+    if (!(on > 0.0f)) {
+        g_dark.tag[row].width = 0;
+        return;
+    }
+    int16_t *const past = g_dark.uv[row];
+    const int have = g_dark.tag[row].width == width && field - g_dark.tag[row].field <= 2u;
+    int16_t mix[RK_DARK_BLOCKS], keep[RK_DARK_BLOCKS];
+    const float code2 = 1.0f / (8.0f * 64.0f * 8.0f * 64.0f);    /* (sum of eight, 1/64 code)^2 */
+    for (int b = 0; b < blocks; b++) {
+        const float share = on * rk_unit((RK_DARK_NONE - (float)light[b]) * (1.0f / (RK_DARK_NONE - RK_DARK_FULL)));
+        mix[b] = 0;
+        keep[b] = 32767;
+        if (!(share > 0.0f)) continue;
+        int32_t cu, cv, pu = 0, pv = 0;
+#if RK_NEON
+        const uint8x8x2_t c = vld2_u8(uv + 16 * b);
+        cu = (int32_t)vaddlv_u8(c.val[0]);
+        cv = (int32_t)vaddlv_u8(c.val[1]);
+        if (have) {
+            const int16x8x2_t p = vld2q_s16(past + 16 * b);
+            pu = vaddlvq_s16(p.val[0]);
+            pv = vaddlvq_s16(p.val[1]);
+        }
+#else
+        cu = cv = 0;
+        for (int i = 0; i < 16; i += 2) {
+            cu += uv[16 * b + i];
+            cv += uv[16 * b + i + 1];
+            if (have) { pu += past[16 * b + i]; pv += past[16 * b + i + 1]; }
+        }
+#endif
+        float u = (float)((cu - 1024) * 64), v = (float)((cv - 1024) * 64);
+        if (have) {
+            const float du = (float)pu - u, dv = (float)pv - v;
+            /* in full up to 1.5 x the noise, nothing from 3 x: a real change of colour */
+            const float far = (du * du + dv * dv) * code2 / (2.25f * noise);
+            const float m = 0.75f * share * rk_unit((4.0f - far) * (1.0f / 3.0f));
+            mix[b] = (int16_t)(m * 32767.0f);
+            u += m * du;
+            v += m * dv;
+        }
+        const float power = (u * u + v * v) * code2, grey = 0.35f * noise;
+        keep[b] = (int16_t)((1.0f - share * grey / (power + grey)) * 32767.0f);
+    }
+    for (int b = 0; b < blocks; b++) {
+        int16_t m[8], k[8];
+        rk_dark_ramp(mix, b, blocks, m);
+        rk_dark_ramp(keep, b, blocks, k);
+        uint8_t *const o = uv + 16 * b;
+        int16_t *const p = past + 16 * b;
+#if RK_NEON
+        const int16x8_t mv = vld1q_s16(m), kv = vld1q_s16(k);
+        const uint8x8x2_t c = vld2_u8(o);
+        int16x8x2_t h = vld2q_s16(p);
+        uint8x8x2_t out;
+        for (int i = 0; i < 2; i++) {
+            const int16x8_t now = vshlq_n_s16(vreinterpretq_s16_u16(vsubl_u8(c.val[i], vdup_n_u8(128))), 6);
+            h.val[i] = vaddq_s16(now, vqrdmulhq_s16(vsubq_s16(h.val[i], now), mv));
+            out.val[i] = vqmovun_s16(vaddq_s16(vrshrq_n_s16(vqrdmulhq_s16(h.val[i], kv), 6), vdupq_n_s16(128)));
+        }
+        vst2q_s16(p, h);
+        vst2_u8(o, out);
+#else
+        for (int i = 0; i < 16; i++) {
+            const int32_t now = ((int32_t)o[i] - 128) * 64;
+            const int32_t h = now + (((p[i] - now) * m[i / 2] + 16384) >> 15);
+            p[i] = (int16_t)h;
+            o[i] = (uint8_t)(128 + ((((h * k[i / 2] + 16384) >> 15) + 32) >> 6));
+        }
+#endif
+    }
+    g_dark.tag[row].field = field;
+    g_dark.tag[row].width = width;
+}
+
 /* Picture Auto: luma without the notch. rk_fx_comb's luma is (2 raw + prev + next) / 4 at half a
  * subcarrier cycle, cos^2(pi f / 2 fsc): 0.15 left at 2.7 MHz. Instead take the filtered colour
  * (u, v after the horizontal and vertical filters), modulate it back onto this line's own
@@ -3239,6 +3449,10 @@ static void rk_line_back(fm_cvbs_demod_t *d, const struct rk_line_rec *r, struct
                     o.uv[x + 1] = (uint8_t)(128 + (c < 0 ? -ac : ac));
                 }
             }
+        }
+        if (g_dark_colour && g_pq_mode == 1 && o.top) {
+            if (use_chroma) rk_dark_chroma(o.y, o.uv, r, pq_level);
+            else if (r->v.row < 288u) g_dark.tag[r->v.row / 2u].width = 0;
         }
         rk_pq_vertical_y(o.y, r, pq_level);
         if (g_detail960) rk_detail960_y(o.y, pq_level);
@@ -4645,6 +4859,7 @@ void rk_cvbs_stream_begin(fm_cvbs_demod_t *d)
     rk_cvbs_decode_drain();   /* queued lines belong to the stream that ends here */
     g_pq_y.next_row = 0;
     g_pq_vc.row = -9;
+    rk_dark_reset();
     __builtin_memset(&g_acc, 0, sizeof(g_acc));   /* the colour killer's votes and the ACC mean */
     __builtin_memset(&g_levels, 0, sizeof(g_levels));
     g_st.behind = 0;
