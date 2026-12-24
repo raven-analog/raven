@@ -698,7 +698,7 @@ static int g_stream_ok = 1;
 /* QuadFusion: the four chains as IQ8X4 records in the hook's ring, fused on the Sparrow2 CP,
  * the FM phase on its AP; the hook sends FM_S8 blocks (rk_s2_hook.c run_iq_stream_blk). The hook
  * aligns the antennas' path modes and checks the ring's rate and byte layout before it streams;
- * a refused window (no signal yet, say) is retried once a second. A hook without the CP Fusion
+ * a refused window (a dead chain, say) is retried once a second. A hook without the CP Fusion
  * capability, or a stream the hook rejects otherwise, stops the receiver (demod=unavailable). */
 static int g_quad_failed;         /* written by the reader and the main thread */
 static u32 g_stream_reject;       /* status of the last request the hook refused */
@@ -1667,8 +1667,8 @@ static void reader_main(void)
                     st_rel(&g_sampling_fallback, 1u);
                     sti(&g_stream_want, 0);
                 } else if ((ld_acq(&g_stream_reject) & 0xff0000ffu) == RK_FM_STATUS_LAYOUT) {
-                    /* the probe found no usable IQ8X4 window (silent antennas, no signal yet,
-                     * DMA not running): keep the hook and the session, try again in a second */
+                    /* the probe found no usable IQ8X4 window (receivers or DMA not running,
+                     * a dead chain; a silent ring is no reason): keep the hook and the session, try again in a second */
                     st_rel(&g_quad_retries, ld_acq(&g_quad_retries) + 1u);
                     __atomic_store_n(&g_quad_retry_at, now_ms() + 1000u, __ATOMIC_RELEASE);
                     sti(&g_stream_want, 0);

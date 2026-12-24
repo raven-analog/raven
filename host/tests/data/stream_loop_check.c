@@ -60,6 +60,8 @@ struct odji_rsp { uint32_t magic, cmd, status, len; };
 static struct { uint32_t layout, slot[5]; } g_cfg = { LAYOUT_G3, { 0, 0, SIM_BW, 0, 0 } };
 static struct rk_prof_stats g_prof;
 static struct rk_prof_stats_v2 g_prof_v2;
+#include "stream_loop_look.inc"        /* LOOK_* */
+static uint32_t g_probe_silent, silent_blocks, silent_then, looks;   /* a ring without signal, and what follows */
 static uint32_t g_probe_observed, g_probe_kbpms, g_probe_outside, g_probe_wait_ms, g_probe_dbg[32];
 static uint32_t g_search_held = 1u, g_gate_on;
 uint32_t quad8_layout_why, quad8_layout_high;
@@ -93,11 +95,22 @@ static uint64_t block_end;            /* the position the gain loop is told must
 static uint32_t fg_block(uint32_t a, uint32_t b, uint32_t c, uint32_t rd_byte, uint32_t sb, uint32_t lv,
                          uint32_t n, uint32_t clip, uint32_t peak, uint32_t wide)
 { (void)a; (void)b; (void)lv; (void)n; (void)clip; (void)peak; (void)wide; block_end = rd_byte / sb % (c / sb); return 0; }
+static unsigned sent_blocks;
+static uint32_t look_layout(uint32_t a, uint32_t b, uint32_t c, unsigned stride)
+{
+    (void)a; (void)b; (void)c;
+    if (stride != (ring_bytes_per_1000 == 4096u ? 4u : 2u)) BAD("stride");
+    now += 8000u;
+    looks++;
+    return sent_blocks < silent_blocks ? LOOK_SILENT : silent_then;
+}
 static unsigned probe_quad_stride(uint32_t a, uint32_t b, uint32_t len, uint32_t c, uint32_t *offset)
 {
     (void)a; (void)b; (void)c;
     now += 100000u;
     *offset = (uint32_t)(dma_bytes(now) % len);
+    if (sent_blocks >= silent_blocks && silent_then == LOOK_WRONG && silent_blocks) return 0;    /* refused */
+    g_probe_silent = sent_blocks < silent_blocks;
     return ring_bytes_per_1000 == 4096u ? 4u : 2u;
 }
 
@@ -160,11 +173,12 @@ void quad_iq16_phase(const uint32_t *iq, uint8_t *fm, unsigned n, uint32_t *prev
 
 /* ---- USB ---- */
 static uint64_t next_abs, lost, sent_samples;
-static unsigned sent_blocks, blank_blocks, restarts;
+static unsigned blank_blocks, restarts, refusals;
 static uint32_t block_len;
 static int usb_send_all_profiled(void *dev, const uint8_t *src, uint32_t len, uint64_t *a, uint64_t *b)
 {
     (void)dev; (void)a; (void)b;
+    if (len == sizeof(struct odji_rsp) && ((const struct odji_rsp *)(const void *)src)->status) refusals++;
     if (len != block_len) { now += 3000u; return (int)len; }
     const struct rk_blk_hdr *h = (const void *)src;
     const uint64_t abs = (uint64_t)h->abs_hi << 32 | h->abs_lo;
@@ -196,6 +210,8 @@ int main(int argc, char **argv)
     send_cost = strtoul(argv[5], NULL, 0); jitter = strtoul(argv[7], NULL, 0);
     fg_refuse = argc > 8 ? strtoul(argv[8], NULL, 0) : 0u;
     const uint32_t pause_us = argc > 9 ? strtoul(argv[9], NULL, 0) : 0u;
+    silent_blocks = argc > 10 ? strtoul(argv[10], NULL, 0) : 0u;
+    silent_then = argc > 11 ? strtoul(argv[11], NULL, 0) : LOOK_IQ8X4;
     const unsigned want_blocks = strtoul(argv[6], NULL, 0);
     /* rate 0: Standard at 10 MHz, 3: Standard at 20 MHz, 1: High, 2: Full */
     ring_bytes_per_1000 = rate ? 4096u : 2048u;
@@ -207,7 +223,7 @@ int main(int argc, char **argv)
     g_box.ready = RK_CP_READY;
     g_prof.cpt = TICK;
     now = 1000u;
-    while (sent_blocks < want_blocks && !bad && restarts < 100u) {
+    while (sent_blocks < want_blocks && !bad && restarts < 100u && !refusals) {
         const unsigned was = sent_blocks;
         run_iq_stream_blk(NULL, 3u, RK_FMT_FM_S8, 128u * block_len, modes, 0);
         if (!g_sp.on) { restarts++; next_abs = 0; cp_free = 0; cp_run(); }
@@ -215,8 +231,8 @@ int main(int argc, char **argv)
         now += 6000u + pause_us * 600ull;     /* the command task takes the next request, after a gain write */
         cp_run();
     }
-    printf("blocks=%u lost=%.3f%% cp=%.0f%% overruns=%u blank=%u restarts=%u bad=%u windows=%u\n", sent_blocks,
+    printf("blocks=%u lost=%.3f%% cp=%.0f%% overruns=%u blank=%u restarts=%u bad=%u windows=%u looks=%u refusals=%u\n", sent_blocks,
            100.0 * (double)lost / (double)(lost + sent_samples + !sent_samples),
-           100.0 * (double)cp_busy / (double)now, g_prof.overruns, blank_blocks, restarts, bad, fg_starts);
+           100.0 * (double)cp_busy / (double)now, g_prof.overruns, blank_blocks, restarts, bad, fg_starts, looks, refusals);
     return bad != 0;
 }
