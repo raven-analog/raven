@@ -124,19 +124,21 @@ static ssize_t mock_write(int fd, const void *buf, size_t n) { (void)fd; (void)b
 #define V0_T_VSYNC_END 8
 #define V0_T_V 9
 typedef struct v0_buf { uint8_t *y, *uv; unsigned stride; } v0_buf_t;
-struct v0_bilinear_rows { int valid; };
+struct v0_bilinear_rows { int valid; uint8_t *bars; };
 struct v0_bilinear_map { unsigned width; };
 static struct v0_bilinear_map v0_bilinear_filter_g;
 static unsigned v0_width = 1920;
 static void v0_bilinear_map_init(struct v0_bilinear_map *m, unsigned w) { m->width = w; }
-static void v0_bilinear_rows_reset(struct v0_bilinear_rows *c) { if (c) c->valid = 0; }
+static void v0_bilinear_rows_reset(struct v0_bilinear_rows *c) { if (c) { c->valid = 0; c->bars = NULL; } }
 static int v0_vshift;
 static uint64_t g_now_us = 1000000u;
 static uint32_t g_scale_calls = 0;
+static uint32_t g_bars_drawn, g_flushed;     /* rows whose side bars were drawn, and written to memory */
 static uint32_t g_stage_pushes = 0;
 static int g_allow_stage = 0;
 static int g_mock_front_active = 1;
-static v0_buf_t g_stage_pool[2];
+static uint8_t g_pixels[3];                /* never written: only tells the buffers apart */
+static v0_buf_t g_stage_pool[2] = {{ .y = &g_pixels[0] }, { .y = &g_pixels[1] }};
 static int g_stage_idx = 0;
 static v0_buf_t *v0_borrow_free_buf(void) {
     if (!g_allow_stage) return NULL;
@@ -184,9 +186,14 @@ static void v0_scale_nv12_span_bilinear_cached(const uint8_t *sy, const uint8_t 
                                       unsigned fy, unsigned ry, unsigned fuv, unsigned ruv,
                                       uint8_t *dy, uint8_t *duv, unsigned stride,
                                       struct v0_bilinear_rows *cache, uint32_t field) {
-    (void)first;(void)sy;(void)suv;(void)h;(void)end;(void)fy;(void)ry;(void)fuv;(void)ruv;
-    (void)dy;(void)duv;(void)stride;(void)cache;(void)field;
+    (void)first;(void)sy;(void)suv;(void)h;(void)end;(void)dy;(void)duv;(void)stride;(void)field;
     g_scale_calls++;
+    for (unsigned y = fy; y < ry; ++y) if (!cache[0].bars[y]) { cache[0].bars[y] = 1; g_bars_drawn++; }
+    for (unsigned y = fuv; y < ruv; ++y) if (!cache[1].bars[y]) { cache[1].bars[y] = 1; g_bars_drawn++; }
+}
+static void v0_flush_rows(const uint8_t *plane, unsigned stride, unsigned first, unsigned end, uint8_t *bars) {
+    (void)plane;(void)stride;
+    for (unsigned y = first; y < end; ++y) { g_flushed += bars[y] == 1; if (bars[y]) bars[y] = 2; }
 }
 
 #include "video0_beam.h"
@@ -449,7 +456,7 @@ int main(void) {
 
     /* 3. Missed active write deadline feeds note_late_field (widens aim) WITHOUT aborting the field */
     static struct rk_nv12_frame slots[RK_BEAM_CANVAS_SLOTS];
-    v0_buf_t front = {0};
+    v0_buf_t front = { .y = &g_pixels[2] };
     struct rk_beam_ring ring = {0};
     ring.slot_gen[0] = 1u;
     struct v0_beam_state beam = {0};
@@ -476,6 +483,7 @@ int main(void) {
     assert(ring.shown == 1u);
     assert(ring.late_stripes >= 1u);
     assert(beam.pacer.window_lates == 1u);
+    assert(g_bars_drawn == 1620u && g_flushed == 1620u);
 
     /* Finish window cleanly -> window_lates triggers +RK_BEAM_ADAPT_UP_STEP */
     for (uint32_t f = 2u; f <= RK_BEAM_WINDOW_FIELDS; f++) {
@@ -489,6 +497,15 @@ int main(void) {
         }
     }
     assert(beam.pacer.aim_lead_us == init_aim + RK_BEAM_ADAPT_UP_STEP);
+    /* The same front all along: its side bars stood already. Another width moves them. */
+    assert(g_bars_drawn == 1620u && g_flushed == 1620u);
+    v0_width = 1440;
+    for (unsigned i = 0; i < 2; ++i) {
+        assert(v0_beam_scale_stripe(&beam, &ring, &front, 99, 1, 1, 240, 240, 0, 0, 1080, 0, 540));
+        assert(g_bars_drawn == 3240u && g_flushed == 3240u);
+    }
+    v0_width = 1920;
+    g_bars_drawn = g_flushed = 0;
 
     /* 4. Seamless 3-state handover (Whole -> Arming -> Racing):
      *    - While front is NOT yet confirmed on display, Arming stages full live fields instead of freezing.
@@ -536,6 +553,8 @@ int main(void) {
     assert(hbeam.handover == V0_BEAM_RACING);
     assert(hring.shown == 2u);
     assert(g_stage_pushes == 1u); /* Field 2 went directly to beam front, not stage! */
+    /* It is the buffer field 1 was staged in, by this worker. */
+    assert(hbeam.front == &g_stage_pool[0] && hbeam.bars_dst == hbeam.front->y && g_bars_drawn == 1620u);
 
     /* A real late stripe costs its own rows: the front, the fit and the window stay, and the
      * stripes after it are written in the same field. */
@@ -585,6 +604,8 @@ int main(void) {
             v0_beam_update(&hbeam, &hring, 240);
         }
         assert(!hbeam.seed && g_stage_pushes == f - 3 && hring.shown == f - 1);
+        /* a borrowed buffer holds anything, also when this worker had it two fields ago */
+        assert(g_bars_drawn == 1620u * (f - 3) && g_flushed == g_bars_drawn);
         assert(v0_beam_field_shown(&hbeam, &hring, 1) && !v0_beam_field_shown(&hbeam, &hring, 2));
         assert(!!hbeam.front == (f == 10));
         assert(hbeam.handover == (f == 10 ? V0_BEAM_ARMING : V0_BEAM_WHOLE));
@@ -610,6 +631,7 @@ int main(void) {
         assert(hbeam.handover == V0_BEAM_RACING);
     }
     assert(g_stage_pushes == 7 && hring.shown == 10);
+    assert(g_bars_drawn == 1620u * 7);
     /* A push too close to that VSync to be latched by it still waits. */
     hbeam.handover = V0_BEAM_ARMING;
     race_edge += T;

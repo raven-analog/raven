@@ -1576,6 +1576,7 @@ static int run_video0_loop(struct menu_start *start, int lock_fd)
                     uint64_t pushed_us = v0_now_us();
                     if (beam.front) v0_retire_beam_front(beam.front);   /* the worker armed one meanwhile */
                     beam.front = seeded_front;
+                    beam.bars_dst = NULL;
                     beam.handover = V0_BEAM_ARMING;
                     beam.arming_started_us = pushed_us;
                     beam.arming_push_us = pushed_us;

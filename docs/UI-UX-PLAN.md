@@ -186,17 +186,23 @@ Measured on our goggles (RAM try, Classic R5, quad off, buttons injected with `s
 Since then 960 Detail made the picture itself dearer, and the open menu with it. From v0.1.14 (A53
 issue cycles of the ARM code in an emulator, 960 Detail; not measured on goggles):
 
-| million cycles | before | v0.1.14 |
-|---|---|---|
-| a field, menu closed (4:3) | 4.8 | 4.8 |
-| a field, menu open (4:3) | 6.6 | 5.1 |
-| a field, menu open (16:9; closed 4.9) | 6.9 | 6.0 |
-| drawing menu and bar again | 22 | 14 |
+| million cycles | before | v0.1.14 | v0.1.15 |
+|---|---|---|---|
+| a field, menu closed (4:3) | 5.0 | 5.0 | 4.8 |
+| a field, menu open (4:3) | 6.6 | 5.1 | 5.1 |
+| a field, menu open (16:9; closed 4.9) | 6.9 | 6.0 | 6.0 |
+| drawing menu and bar again | 22 | 14 | 14 |
+| one step up or down, main menu | 18 | 11 | 2.3 |
+| one step up or down, Experimental | | 14 | 5.1-5.7 |
 
 - Picture that lies behind the opaque card up to its right edge (4:3) is not scaled any more
   (`raven_ovl_shown`), and colour rows under the menu share their work as the others do.
 - A new signal strength or frame rate, up to twice a second, drew the whole menu again although only
   the bar shows them. Now it draws the bar.
+- A step up or down draws the two rows that change, and the hint below them when that changes
+  (`raven_draw_moved`, v0.1.15). A changed value still draws the whole page.
+- PhaseLock painted the black bars beside a 4:3 picture again with every field. They now stay, and
+  neither PhaseLock nor JIT writes them back to memory again.
 
 Channel and band steps retuned live (5806 -> 5843 -> 5547 -> 5473, 5806 -> 5658 -> 5806), 60
 fields/s throughout; Exit to digital stopped the receiver and restored the O4 cards; the
