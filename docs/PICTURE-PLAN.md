@@ -137,6 +137,9 @@ Simulated (a photo at 12 % light, chroma error in codes on dark grey, and the co
 | 18 dB CNR, still | 3.0 | 1.3 | 0.81 | 0.78 |
 | 18 dB CNR, 16 pixels a field | 3.0 | 1.6 | 0.83 | 0.72 |
 
+Cost at 960 pixels, emulated Cortex-A53 cycles a field: 0.57 M on an all dark noisy field, 0.02 M on a
+light one, 0.06 M on a clean dark one.
+
 A fast pan on a noisy signal costs some dark colour. `<ipc>/dark_colour` 0 turns it off (N3: off).
 Not tried on goggles yet.
 

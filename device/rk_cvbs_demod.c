@@ -2381,9 +2381,9 @@ static int g_dark_colour;
 static int g_dark_colour = 1;               /* <ipc>/dark_colour */
 #endif
 static struct {
-    int16_t uv[144][RK_FIELD_MAX_WIDTH];    /* the filtered rows, 1/64 code from grey */
+    int16_t uv[144][RK_FIELD_MAX_WIDTH];    /* the filtered rows, 1/32 code from grey */
     struct { uint32_t field; int width; } tag[144];     /* width 0: no row */
-    uint8_t row_uv[RK_FIELD_MAX_WIDTH], row_dark[RK_DARK_BLOCKS];   /* an even chroma row as decoded */
+    uint8_t row_uv[RK_FIELD_MAX_WIDTH], row_light[RK_DARK_BLOCKS];  /* a chroma row as decoded */
     int row;
     uint16_t bins[RK_DARK_BINS];
     unsigned rows;
@@ -2413,7 +2413,7 @@ static void rk_dark_field(uint32_t field, int level)
 {
     if (field == g_dark.field) return;
     float noise = g_dark.noise;
-    if (g_dark.rows >= 12u) {
+    if (g_dark.rows >= 8u) {
         unsigned b = 0, seen = g_dark.bins[0];
         while (seen * 4u < g_dark.rows && b + 1u < RK_DARK_BINS) seen += g_dark.bins[++b];
         /* Two rows of pairs share noise through rk_pq_chroma_vertical (a share k of the line above). */
@@ -2430,13 +2430,132 @@ static void rk_dark_field(uint32_t field, int level)
 
 static inline float rk_unit(float x) { return x < 0.0f ? 0.0f : x > 1.0f ? 1.0f : x; }
 
-/* Weights (Q15) of a block's eight pairs, linear between the middles of the blocks. */
-static inline void rk_dark_ramp(const int16_t *w, int b, int blocks, int16_t out[8])
+/* The mean luma of each block of 16; returns whether any is dark. */
+static int rk_dark_light(const uint8_t *y, uint8_t *light, int blocks)
 {
-    const int32_t c = w[b], l = w[b ? b - 1 : 0], r = w[b + 1 < blocks ? b + 1 : b];
-    for (int i = 0; i < 4; i++) {
-        out[i] = (int16_t)(l + (((c - l) * (2 * i + 9)) >> 4));
-        out[i + 4] = (int16_t)(c + (((r - c) * (2 * i + 1)) >> 4));
+    int b;
+#if RK_NEON
+    uint8x8_t least = vdup_n_u8(255);
+    for (int next = 0; next < blocks; next += 8) {
+        b = next + 8 <= blocks ? next : blocks - 8;     /* the last eight may overlap the ones before */
+        uint16x8_t h[8];
+        RK_UNROLL_ALL
+        for (int i = 0; i < 8; i++) h[i] = vpaddlq_u8(vld1q_u8(y + 16 * (b + i)));
+        const uint16x8_t q0 = vpaddq_u16(vpaddq_u16(h[0], h[1]), vpaddq_u16(h[2], h[3]));
+        const uint16x8_t q1 = vpaddq_u16(vpaddq_u16(h[4], h[5]), vpaddq_u16(h[6], h[7]));
+        const uint8x8_t mean = vshrn_n_u16(vpaddq_u16(q0, q1), 4);
+        least = vmin_u8(least, mean);
+        vst1_u8(light + b, mean);
+    }
+    return vminv_u8(least) < (unsigned)RK_DARK_NONE;
+#else
+    int dark = 0;
+    for (b = 0; b < blocks; b++) {
+        unsigned sum = 0;
+        for (int i = 0; i < 16; i++) sum += y[16 * b + i];
+        light[b] = (uint8_t)(sum >> 4);
+        dark |= light[b] < (unsigned)RK_DARK_NONE;
+    }
+    return dark;
+#endif
+}
+
+/* The row as 1/32 code from grey, and per block the sums of its eight Cb and Cr (and of `past`). */
+static void rk_dark_sums(const uint8_t *uv, const int16_t *past, int16_t *now, int16_t (*cs)[2], int16_t (*ps)[2], int blocks)
+{
+#if RK_NEON
+    /* four blocks of [u v] x 8 in a[8] -> [u v] x 4: at most 8 x 3584 */
+#define RK_DARK_SUM4(A, OUT) do { \
+        const int64x2_t s0 = vreinterpretq_s64_s16(vaddq_s16((A)[0], (A)[1])), s1 = vreinterpretq_s64_s16(vaddq_s16((A)[2], (A)[3])); \
+        const int64x2_t s2 = vreinterpretq_s64_s16(vaddq_s16((A)[4], (A)[5])), s3 = vreinterpretq_s64_s16(vaddq_s16((A)[6], (A)[7])); \
+        const int32x4_t t0 = vreinterpretq_s32_s16(vaddq_s16(vreinterpretq_s16_s64(vzip1q_s64(s0, s1)), vreinterpretq_s16_s64(vzip2q_s64(s0, s1)))); \
+        const int32x4_t t1 = vreinterpretq_s32_s16(vaddq_s16(vreinterpretq_s16_s64(vzip1q_s64(s2, s3)), vreinterpretq_s16_s64(vzip2q_s64(s2, s3)))); \
+        vst1q_s16(OUT, vaddq_s16(vreinterpretq_s16_s32(vuzp1q_s32(t0, t1)), vreinterpretq_s16_s32(vuzp2q_s32(t0, t1)))); \
+    } while (0)
+    const int8x16_t grey = vdupq_n_s8(-128);
+    for (int b = 0; b + 4 <= blocks; b += 4) {
+        int16x8_t a[8];
+        RK_UNROLL_ALL
+        for (int i = 0; i < 4; i++) {
+            const int8x16_t c = veorq_s8(vreinterpretq_s8_u8(vld1q_u8(uv + 16 * (b + i))), grey);
+            a[2 * i] = vshll_n_s8(vget_low_s8(c), 5);
+            a[2 * i + 1] = vshll_high_n_s8(c, 5);
+            vst1q_s16(now + 16 * (b + i), a[2 * i]);
+            vst1q_s16(now + 16 * (b + i) + 8, a[2 * i + 1]);
+        }
+        RK_DARK_SUM4(a, cs[b]);
+        if (!past) continue;
+        RK_UNROLL_ALL
+        for (int i = 0; i < 8; i++) a[i] = vld1q_s16(past + 16 * b + 8 * i);
+        RK_DARK_SUM4(a, ps[b]);
+    }
+#undef RK_DARK_SUM4
+    for (int b = blocks & ~3; b < blocks; b++)
+#else
+    for (int b = 0; b < blocks; b++)
+#endif
+    {
+        int c[2] = { 0, 0 }, q[2] = { 0, 0 };
+        for (int i = 0; i < 16; i++) {
+            now[16 * b + i] = (int16_t)(((int)uv[16 * b + i] - 128) * 32);
+            c[i & 1] += now[16 * b + i];
+            if (past) q[i & 1] += past[16 * b + i];
+        }
+        for (int i = 0; i < 2; i++) { cs[b][i] = (int16_t)c[i]; ps[b][i] = (int16_t)q[i]; }
+    }
+}
+
+/* Per block (Q15): the share taken from the field before, and the colour kept. */
+static void rk_dark_weights(const uint8_t *light, int16_t (*restrict cs)[2], int16_t (*restrict ps)[2],
+                            int16_t *restrict mix, int16_t *restrict keep, int blocks, float noise, float on, float most)
+{
+#pragma clang fp contract(off)                      /* the same bits with and without vectors */
+    const float code2 = 1.0f / (8.0f * 32.0f * 8.0f * 32.0f);      /* (sum of eight, 1/32 code)^2 */
+    /* in full up to 1.5 x the noise, nothing from 3 x: a real change of colour */
+    const float per = code2 / (3.0f * 2.25f * noise), grey = 0.35f * noise / code2;
+    const float slope = on / (RK_DARK_NONE - RK_DARK_FULL);
+    for (int b = 0; b < ((blocks + 3) & ~3); b++) {
+        float share = (RK_DARK_NONE - (float)light[b]) * slope;
+        share = share < 0.0f ? 0.0f : share;
+        share = share > on ? on : share;
+        float u = (float)cs[b][0], v = (float)cs[b][1];
+        const float du = (float)ps[b][0] - u, dv = (float)ps[b][1] - v;
+        const float d2 = du * du + dv * dv;
+        float m = 4.0f / 3.0f - d2 * per;
+        m = m < 0.0f ? 0.0f : m;
+        m = m > 1.0f ? 1.0f : m;
+        m = m * share * most;
+        u = u + m * du;
+        v = v + m * dv;
+        const float power = u * u + v * v;
+        const float gone = share * grey / (power + grey);
+        mix[b] = (int16_t)(int32_t)(m * 32767.0f);
+        keep[b] = (int16_t)(int32_t)((1.0f - gone) * 32767.0f);
+    }
+}
+
+/* The weights change slowly and only act on what is as small as the noise: one for each half of a
+ * block, on the straight line between the middles of the blocks. w: mix left, right, keep left, right. */
+static void rk_dark_halves(const int16_t *mix, const int16_t *keep, int16_t (*w)[4], int blocks)
+{
+    int b = 0;
+#if RK_NEON
+    for (; b + 8 <= blocks; b += 8) {
+        /* c + (side - c) / 4, rounded: never leaves 0 .. 32767 */
+        const int16x8_t m = vld1q_s16(mix + b), k = vld1q_s16(keep + b);
+        int16x8x4_t o;
+        o.val[0] = vrsraq_n_s16(m, vsubq_s16(vld1q_s16(mix + b - 1), m), 2);
+        o.val[1] = vrsraq_n_s16(m, vsubq_s16(vld1q_s16(mix + b + 1), m), 2);
+        o.val[2] = vrsraq_n_s16(k, vsubq_s16(vld1q_s16(keep + b - 1), k), 2);
+        o.val[3] = vrsraq_n_s16(k, vsubq_s16(vld1q_s16(keep + b + 1), k), 2);
+        vst4q_s16(w[b], o);
+    }
+#endif
+    for (; b < blocks; b++) {
+        w[b][0] = (int16_t)(mix[b] + ((mix[b - 1] - mix[b] + 2) >> 2));
+        w[b][1] = (int16_t)(mix[b] + ((mix[b + 1] - mix[b] + 2) >> 2));
+        w[b][2] = (int16_t)(keep[b] + ((keep[b - 1] - keep[b] + 2) >> 2));
+        w[b][3] = (int16_t)(keep[b] + ((keep[b + 1] - keep[b] + 2) >> 2));
     }
 }
 
@@ -2447,36 +2566,27 @@ static void rk_dark_chroma(const uint8_t *y, uint8_t *uv, const struct rk_line_r
     const uint32_t field = rec->v.frames_completed;
     if (row >= 144) return;
     rk_dark_field(field, level);
+    const float noise = g_dark.noise, on = rk_unit((noise - RK_DARK_FLOOR) * (1.0f / 1.08f));
+    const int meter = (row & 3) < 2;                /* two rows of every four: enough for a quartile */
+    if (!meter && !(on > 0.0f)) return;
 
-    uint8_t light[RK_DARK_BLOCKS];
-    int dark = 0;
-    for (int b = 0; b < blocks; b++) {
-#if RK_NEON
-        const unsigned sum = vaddlvq_u8(vld1q_u8(y + 16 * b));
-#else
-        unsigned sum = 0;
-        for (int i = 0; i < 16; i++) sum += y[16 * b + i];
-#endif
-        light[b] = (uint8_t)(sum >> 4);
-        dark += light[b] < (unsigned)RK_DARK_NONE;
-    }
-    if (!dark) {
+    uint8_t light[RK_DARK_BLOCKS + 8];
+    if (!rk_dark_light(y, light, blocks)) {
         g_dark.tag[row].width = 0;
         g_dark.row = -1;
         return;
     }
 
-    /* the meter: each odd chroma row against the even one above it */
-    if (!(row & 1)) {
+    if (meter && !(row & 1)) {
         __builtin_memcpy(g_dark.row_uv, uv, (unsigned)width);
-        for (int b = 0; b < blocks; b++) g_dark.row_dark[b] = light[b] < 64u;
+        __builtin_memcpy(g_dark.row_light, light, (unsigned)blocks);
         g_dark.row = row;
-    } else {
+    } else if (meter) {
         if (g_dark.row == row - 1) {
             uint32_t sum = 0;
             unsigned n = 0;
             for (int b = 0; b < blocks; b++) {
-                if (light[b] >= 64u || !g_dark.row_dark[b]) continue;
+                if (light[b] >= 64u || g_dark.row_light[b] >= 64u) continue;
                 n++;
 #if RK_NEON
                 const uint8x16_t d = vabdq_u8(vld1q_u8(uv + 16 * b), vld1q_u8(g_dark.row_uv + 16 * b));
@@ -2496,76 +2606,45 @@ static void rk_dark_chroma(const uint8_t *y, uint8_t *uv, const struct rk_line_r
         }
         g_dark.row = -1;
     }
+    if (!(on > 0.0f)) return;
 
-    const float noise = g_dark.noise, on = rk_unit((noise - RK_DARK_FLOOR) * (1.0f / 1.08f));
-    if (!(on > 0.0f)) {
-        g_dark.tag[row].width = 0;
-        return;
-    }
     int16_t *const past = g_dark.uv[row];
     const int have = g_dark.tag[row].width == width && field - g_dark.tag[row].field <= 2u;
-    int16_t mix[RK_DARK_BLOCKS], keep[RK_DARK_BLOCKS];
-    const float code2 = 1.0f / (8.0f * 64.0f * 8.0f * 64.0f);    /* (sum of eight, 1/64 code)^2 */
-    for (int b = 0; b < blocks; b++) {
-        const float share = on * rk_unit((RK_DARK_NONE - (float)light[b]) * (1.0f / (RK_DARK_NONE - RK_DARK_FULL)));
-        mix[b] = 0;
-        keep[b] = 32767;
-        if (!(share > 0.0f)) continue;
-        int32_t cu, cv, pu = 0, pv = 0;
-#if RK_NEON
-        const uint8x8x2_t c = vld2_u8(uv + 16 * b);
-        cu = (int32_t)vaddlv_u8(c.val[0]);
-        cv = (int32_t)vaddlv_u8(c.val[1]);
-        if (have) {
-            const int16x8x2_t p = vld2q_s16(past + 16 * b);
-            pu = vaddlvq_s16(p.val[0]);
-            pv = vaddlvq_s16(p.val[1]);
-        }
-#else
-        cu = cv = 0;
-        for (int i = 0; i < 16; i += 2) {
-            cu += uv[16 * b + i];
-            cv += uv[16 * b + i + 1];
-            if (have) { pu += past[16 * b + i]; pv += past[16 * b + i + 1]; }
-        }
-#endif
-        float u = (float)((cu - 1024) * 64), v = (float)((cv - 1024) * 64);
-        if (have) {
-            const float du = (float)pu - u, dv = (float)pv - v;
-            /* in full up to 1.5 x the noise, nothing from 3 x: a real change of colour */
-            const float far = (du * du + dv * dv) * code2 / (2.25f * noise);
-            const float m = 0.75f * share * rk_unit((4.0f - far) * (1.0f / 3.0f));
-            mix[b] = (int16_t)(m * 32767.0f);
-            u += m * du;
-            v += m * dv;
-        }
-        const float power = (u * u + v * v) * code2, grey = 0.35f * noise;
-        keep[b] = (int16_t)((1.0f - share * grey / (power + grey)) * 32767.0f);
+    int16_t now[RK_FIELD_MAX_WIDTH], cs[RK_DARK_BLOCKS + 4][2], ps[RK_DARK_BLOCKS + 4][2];
+    int16_t mixes[RK_DARK_BLOCKS + 6], keeps[RK_DARK_BLOCKS + 6], *const mix = mixes + 1, *const keep = keeps + 1;
+    for (int b = blocks; b < ((blocks + 3) & ~3); b++) {
+        light[b] = 255;
+        cs[b][0] = cs[b][1] = ps[b][0] = ps[b][1] = 0;
     }
+    rk_dark_sums(uv, have ? past : 0, now, cs, ps, blocks);
+    rk_dark_weights(light, cs, have ? ps : cs, mix, keep, blocks, noise, on, have ? 0.75f : 0.0f);
+    mix[-1] = mix[0]; keep[-1] = keep[0];
+    mix[blocks] = mix[blocks - 1]; keep[blocks] = keep[blocks - 1];
+    int16_t w[RK_DARK_BLOCKS][4];
+    rk_dark_halves(mix, keep, w, blocks);
+
     for (int b = 0; b < blocks; b++) {
-        int16_t m[8], k[8];
-        rk_dark_ramp(mix, b, blocks, m);
-        rk_dark_ramp(keep, b, blocks, k);
-        uint8_t *const o = uv + 16 * b;
+        const int16_t *const n = now + 16 * b;
         int16_t *const p = past + 16 * b;
-#if RK_NEON
-        const int16x8_t mv = vld1q_s16(m), kv = vld1q_s16(k);
-        const uint8x8x2_t c = vld2_u8(o);
-        int16x8x2_t h = vld2q_s16(p);
-        uint8x8x2_t out;
-        for (int i = 0; i < 2; i++) {
-            const int16x8_t now = vshlq_n_s16(vreinterpretq_s16_u16(vsubl_u8(c.val[i], vdup_n_u8(128))), 6);
-            h.val[i] = vaddq_s16(now, vqrdmulhq_s16(vsubq_s16(h.val[i], now), mv));
-            out.val[i] = vqmovun_s16(vaddq_s16(vrshrq_n_s16(vqrdmulhq_s16(h.val[i], kv), 6), vdupq_n_s16(128)));
+        uint8_t *const o = uv + 16 * b;
+        if (light[b] >= (unsigned)RK_DARK_NONE && keep[b - 1] == 32767 && keep[b + 1] == 32767) {
+            __builtin_memcpy(p, n, 16 * sizeof *p);         /* light all around: only remembered */
+            continue;
         }
-        vst2q_s16(p, h);
-        vst2_u8(o, out);
+#if RK_NEON
+        const int16x4_t t = vld1_s16(w[b]);
+        const int16x8_t n0 = vld1q_s16(n), n1 = vld1q_s16(n + 8);
+        const int16x8_t h0 = vaddq_s16(n0, vqrdmulhq_lane_s16(vsubq_s16(vld1q_s16(p), n0), t, 0));
+        const int16x8_t h1 = vaddq_s16(n1, vqrdmulhq_lane_s16(vsubq_s16(vld1q_s16(p + 8), n1), t, 1));
+        vst1q_s16(p, h0);
+        vst1q_s16(p + 8, h1);
+        const int8x16_t c = vrshrn_high_n_s16(vrshrn_n_s16(vqrdmulhq_lane_s16(h0, t, 2), 5), vqrdmulhq_lane_s16(h1, t, 3), 5);
+        vst1q_u8(o, veorq_u8(vreinterpretq_u8_s8(c), vdupq_n_u8(128)));
 #else
         for (int i = 0; i < 16; i++) {
-            const int32_t now = ((int32_t)o[i] - 128) * 64;
-            const int32_t h = now + (((p[i] - now) * m[i / 2] + 16384) >> 15);
+            const int32_t h = n[i] + (((p[i] - n[i]) * w[b][i >> 3] + 16384) >> 15);
             p[i] = (int16_t)h;
-            o[i] = (uint8_t)(128 + ((((h * k[i / 2] + 16384) >> 15) + 32) >> 6));
+            o[i] = (uint8_t)(128 + ((((h * w[b][2 + (i >> 3)] + 16384) >> 15) + 16) >> 5));
         }
 #endif
     }
