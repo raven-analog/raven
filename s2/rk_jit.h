@@ -263,7 +263,6 @@ struct rk_jit_opportunity {
     enum rk_jit_quality quality;
     uint64_t edge_us;        /* target panel VSync edge */
     uint64_t deadline_us;    /* write must finish before this scanout+prefetch deadline */
-    uint64_t earliest_us;    /* earliest time previous scan finishes on [write_top, write_bot) */
     uint32_t wait_us;        /* 0 if safe_now, else us until earliest safe start */
     int32_t  slack_us;       /* deadline_us - (start_us + selected_cost_us) */
 };
@@ -319,7 +318,6 @@ static inline int rk_jit_safe_opportunity_tiers(const struct rk_beam_clock *cloc
             out->use_bilinear = quality == RK_JIT_BILINEAR;
             out->edge_us = edge;
             out->deadline_us = deadline;
-            out->earliest_us = prev_done;
             out->wait_us = (now_us >= prev_done) ? 0u : (uint32_t)(prev_done - now_us);
             out->slack_us = (int32_t)(deadline - (start + cost));
         }

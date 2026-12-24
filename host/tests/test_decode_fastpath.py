@@ -304,13 +304,13 @@ static void test_narrow(void)
         static int32_t wu[RK_FIELD_MAX_WIDTH], wv[RK_FIELD_MAX_WIDTH];
         memcpy(su, g_pq_vc16.u, sizeof su); memcpy(sv, g_pq_vc16.v, sizeof sv);
         memcpy(wu, g_pq_vc.u, sizeof wu); memcpy(wv, g_pq_vc.v, sizeof wv);
-        assert(!rk_pq_chroma_vertical_any(cp, cq, bc2, bs2, vneg, &r, level, inv, 0));
+        assert(!rk_pq_chroma_vertical(cp, cq, bc2, bs2, vneg, &r, level, inv, 0));
         memcpy(hu, g_pq_vc.u, sizeof hu); memcpy(hv, g_pq_vc.v, sizeof hv);
         g_pq_vc16.on = was;
         memcpy(g_pq_vc16.u, su, sizeof su); memcpy(g_pq_vc16.v, sv, sizeof sv);
         memcpy(g_pq_vc.u, wu, sizeof wu); memcpy(g_pq_vc.v, wv, sizeof wv);
         g_pq_vc.row = t - 1;
-        const int narrow = rk_pq_chroma_vertical_any(cp, cq, bc2, bs2, vneg, &r, level, inv, ok);
+        const int narrow = rk_pq_chroma_vertical(cp, cq, bc2, bs2, vneg, &r, level, inv, ok);
         for (int x = 0; x < cols; ++x) {
             assert((narrow ? g_pq_vc16.u[x] : g_pq_vc.u[x]) == hu[x]);
             assert((narrow ? g_pq_vc16.v[x] : g_pq_vc.v[x]) == hv[x]);

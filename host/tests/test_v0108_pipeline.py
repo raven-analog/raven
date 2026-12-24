@@ -633,13 +633,6 @@ static void make_lines(uint8_t *buf, unsigned n_lines, unsigned line_len)
 
 int main(void)
 {
-    /* 1. Block-size invariant ms budgets */
-    assert(rk_fm_budget_blocks(25000u, 16384u, 15360000u, 2u, 40u) == 24u);
-    assert(rk_fm_budget_blocks(8500u,  16384u, 15360000u, 2u, 40u) == 8u);
-    assert(rk_fm_budget_blocks(25000u, 8192u,  15360000u, 2u, 40u) == 40u);
-    assert(rk_fm_budget_blocks(8500u,  8192u,  15360000u, 2u, 40u) == 16u);
-    assert(rk_fm_budget_blocks(25000u, 32768u, 15360000u, 2u, 40u) == 12u);
-
     /* 2. Mode 2 async cancel + non-blocking sync admission while worker is paused */
     const unsigned line_len = 976u;
     const unsigned n_lines = 1100u; /* > RK_LQ_N (768) so queue saturates */

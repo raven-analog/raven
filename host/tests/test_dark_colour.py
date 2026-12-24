@@ -1,5 +1,4 @@
 """Picture Auto: colour grain in dark areas (rk_dark_chroma). Host-tested: synthetic channel."""
-import subprocess
 import sys
 from pathlib import Path
 

@@ -76,6 +76,20 @@ static void rk_pq_luma_ref(int16_t *ycol, int level)
     }
 }
 
+/* One NV12 row: luma as is, each horizontal chroma pair as its rounded mean; an odd row with
+ * its even partner in hist writes the rounded mean of both rows' pairs. */
+static void rk_nv12_row(struct rk_nv12_out *o, const uint8_t *y8, const uint8_t *cb8, const uint8_t *cr8)
+{
+    memcpy(o->y, y8, g_decode_width);
+    for (int k = 0; k < g_decode_width / 2; k++) {
+        const uint32_t c[2] = { (cb8[2 * k] + cb8[2 * k + 1] + 1u) >> 1, (cr8[2 * k] + cr8[2 * k + 1] + 1u) >> 1 };
+        for (int i = 0; i < 2; i++) {
+            o->uv[2 * k + i] = (uint8_t)(o->top ? (o->hist[2 * k + i] + c[i] + 1u) >> 1 : c[i]);
+            if (!o->top && o->hist) o->hist[2 * k + i] = (uint8_t)c[i];
+        }
+    }
+}
+
 int main(void)
 {
     /* 1. Fused rk_fx_yuv_nv12 vs rk_fx_yuv + rk_nv12_row */
@@ -763,7 +777,7 @@ int main(void)
         memset(&r, 0, sizeof r);
         r.v.row = 11; r.v.frames_completed = 5; r.valid = 1;
         ref_pq_chroma_vertical(u_ref, v_ref, pu_ref, pv_ref, levels[li & 1], 1.25f);
-        rk_pq_chroma_vertical(p_new, q_new, bc2, bs2, vneg, &r, levels[li & 1], 1.25f);
+        (void)rk_pq_chroma_vertical(p_new, q_new, bc2, bs2, vneg, &r, levels[li & 1], 1.25f, 0);
         /* the kept row is the output */
         assert(memcmp(pu_ref, g_pq_vc.u, sizeof pu_ref) == 0);
         assert(memcmp(pv_ref, g_pq_vc.v, sizeof pv_ref) == 0);

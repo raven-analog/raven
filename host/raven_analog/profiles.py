@@ -402,17 +402,6 @@ def save(profile: Profile) -> None:
     profile.path.write_text(json.dumps(profile.data, indent=2) + "\n")
 
 
-def pick_for_device(product: str, incremental: str | None) -> Profile | None:
-    """Profile whose product and build match the connected goggles (exact build only)."""
-    for p in all_profiles():
-        if p.product != product:
-            continue
-        want = p.data.get("fingerprint", {}).get("ro_build_incremental")
-        if want and incremental and str(want) == str(incremental):
-            return p
-    return None
-
-
 def _main(argv: list[str]) -> int:
     if len(argv) < 1:
         print(__doc__)

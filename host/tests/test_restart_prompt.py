@@ -205,7 +205,7 @@ int main(int argc, char **argv) {
 
 def test_viewer_restart_path():
     view = (MOD / "analog_view.c").read_text(encoding="utf-8")
-    end = view.index("    stop_jit_mode(&jit);\n    stop_beam_mode(&beam);\n#ifndef RK_NO_RAVEN_MENU\n    vm_close_all")
+    end = view.index("    stop_jit_mode(&jit);\n    stop_beam_mode(&beam);\n    vm_close_all")
     tail = view[end:]
     # the radio and the display are back to stock before the restart; a stop request wins
     order = ["v0_close_plane();", "stop_menu_receiver(start)", "int stop = stop_requested();",

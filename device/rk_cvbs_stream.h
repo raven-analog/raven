@@ -32,8 +32,6 @@ void rk_cvbs_set_chroma_quarter(int on);
 
 /* Start (or restart after a gap of unknown length). rk_cvbs_feed calls it for begin. */
 void rk_cvbs_stream_begin(fm_cvbs_demod_t *d);
-/* Declick threshold: a phase step beyond click_rad is an FM click (default 2.4 rad). */
-void rk_cvbs_stream_tune(float click_rad);
 /* 1 once a V-sync was accepted since the last stream_begin. */
 int rk_cvbs_stream_synced(void);
 /* Current receiver lock, allowing two missing field boundaries for recovery. */
@@ -167,12 +165,6 @@ void rk_cvbs_set_clock(uint64_t (*now_us)(void));
 unsigned rk_cvbs_decode_backlog_us(void);
 unsigned rk_cvbs_decode_line_ns(void);   /* the measured time per line (0: not yet) */
 void rk_cvbs_decode_worker(volatile int *quit);
-/* Monotonic stream sample index of the H-sync falling edge that terminated the most recently
- * decoded scanline (returns 1 when driven by a real H-sync pulse, 0 on flywheel free-run). */
-int rk_cvbs_last_line_edge(uint64_t *out_sample);
-/* Declick (default on): a click (phase step beyond click_rad) holds the previous discriminator
- * value instead of a full-height spike in the video. */
-void rk_cvbs_stream_declick(int on);
 
 /* The stream API (Phase C3): the caller's receive blocks are the decoder's history. rk_cvbs_feed runs the sync stage on one block of n FM_S8 samples where
  * it lies, after a restart (begin) or a known gap of gap samples, and returns fields completed.

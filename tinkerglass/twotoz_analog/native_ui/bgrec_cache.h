@@ -41,7 +41,6 @@ struct bgrec_cache {
     int valid;
     void *handle;                /* recorder handle identity for cached entry */
     uint32_t gen;                /* bumped on every invalidation to prevent stale fill races */
-    int64_t cached_at_ms;
     int64_t last_hit_ms;
     uint32_t hits;
     uint32_t misses;
@@ -160,7 +159,6 @@ static inline int bgrec_cache_get_param(struct bgrec_cache *c, bgrec_real_fn rea
     if (ret == 0 && c->gen == observed_gen) {
         memcpy(c->data, param, BGREC_PARAM_SIZE);
         c->handle = handle;
-        c->cached_at_ms = now_ms;
         c->last_hit_ms = now_ms;
         c->valid = 1;
     } else if (ret != 0) {

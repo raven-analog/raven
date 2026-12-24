@@ -72,7 +72,6 @@ struct view_menu {
     int visible;            /* something to show (under mu) */
     uint64_t last_req_ms;
     int osd_seen;           /* the daemon's OSD state feeds the model (else analog.status) */
-    uint64_t nolock_since;
     int open, sel;
     raven_model m;
     rk_conf_t conf;
@@ -90,7 +89,6 @@ struct view_menu {
     int auto_poor;                   /* Auto mode: hysteresis latch for poor signal quality */
     int fusion_smooth_init;          /* Rapid mode: IIR smoothing state initialized */
     int fusion_w_q8[4];              /* Rapid mode: Q8 smoothed QuadFusion weights */
-    uint64_t last_status_ms;
     char busy_path[256];
 };
 
@@ -154,16 +152,15 @@ static void vm_load_scan(struct view_menu *vm)
     (void)vm_load_scan_file(vm, "scan-results.txt", NULL, NULL);
 }
 
-static __attribute__((unused)) void vm_lock_changed(struct view_menu *vm, uint64_t now)
+static void vm_lock_changed(struct view_menu *vm, uint64_t now)
 {
     vm->show_until = now + VM_AUTO_SHOW_MS;
     if (!vm->m.locked) {
-        vm->nolock_since = now;
         vm->auto_poor = 0;
     }
 }
 
-static __attribute__((unused)) void vm_auto_update(struct view_menu *vm, uint64_t now)
+static void vm_auto_update(struct view_menu *vm, uint64_t now)
 {
     if (!vm->m.locked) {
         vm->auto_poor = 0;
@@ -779,7 +776,6 @@ static void vm_brain_init(struct view_menu *vm, unsigned disabled)
     vm_sync_conf(vm);
     vm->m.dbm = -115;
     uint64_t now = vm_ms();
-    vm->nolock_since = now;
     vm->show_until = now + VM_AUTO_SHOW_MS;   /* Auto mode: show briefly on entering analog */
 #ifdef RK_N3
     vm->m.fusion_lanes = 2;

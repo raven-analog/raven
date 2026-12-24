@@ -16,11 +16,7 @@
 #include "video0_beam.h"
 #include "video0_jit.h"
 #include "ui/raven_ui.h"
-#ifndef RK_NO_RAVEN_MENU
 #include "view_menu.h"
-#else
-#define VM_KEY_FD(i) (-1)
-#endif
 
 #include <errno.h>
 #include <fcntl.h>
@@ -803,12 +799,6 @@ static void make_colour_bars(void)
 }
 
 /* VIDEO0: the RAVEN bar carries the frame rate (vm_fps); the pixel counter only without it. */
-#ifndef RK_NO_RAVEN_MENU
-#define VIEW_FPS_OVERLAY NULL
-#else
-#define VIEW_FPS_OVERLAY draw_fps
-#endif
-
 #ifndef RAVEN_TG_MOD
 static int present_video(tg_ui *ui, const struct fps_counter *fps)
 {
@@ -1002,7 +992,7 @@ static void start_jit_mode(struct v0_jit_state *jit)
         beam_wake_fd = jit->wake_out_fd;
 }
 
-#if !defined(RK_N3) && !defined(RK_NO_RAVEN_MENU)
+#if !defined(RK_N3)
 /* Restart from the menu: run this program again, as if Analog was left and opened once more. The view
  * lock goes along, so DJI's UI stays in analog and no second viewer can come in between. Only
  * returns on an error. */
@@ -1105,7 +1095,6 @@ static int run_video0_loop(struct menu_start *start, int lock_fd)
     }
 #endif
     write_view_status("starting", "Starting Raven Analog...");
-#ifndef RK_NO_RAVEN_MENU
     static struct view_menu vm;
     {
         char logo[300] = "";   /* <mod>/bin/analog_view -> <mod>/assets/raven_logo.rgba */
@@ -1132,7 +1121,6 @@ static int run_video0_loop(struct menu_start *start, int lock_fd)
         vm.m.phaselock_hz = fixed_height == 288u ? 50 : fixed_height ? 60 : 0;
         vm_lease_ready(&vm);   /* the lease, once taken, claims the 5D press */
     }
-#endif
     /* Prioritize only the stripe-consumer thread over background UI/system work without
      * starving the RT USB/demod threads in rk_analogd or the menu rendering thread. */
     (void)setpriority(PRIO_PROCESS, 0, -16);
@@ -1156,7 +1144,6 @@ static int run_video0_loop(struct menu_start *start, int lock_fd)
             publish_panel_locked(mhz > 45000u && mhz < 65000u);
         }
         vstats.loops++;
-#ifndef RK_NO_RAVEN_MENU
         vstats.menu_allowed = v0_menu_allowed();
         vstats.menu_ready = vm.ready;
         vstats.buttons_ready = vm.key_fd[0] >= 0 && vm.key_fd[1] >= 0;
@@ -1165,9 +1152,7 @@ static int run_video0_loop(struct menu_start *start, int lock_fd)
             key_mask = 0u;
         }
         vstats.menu_open = vm.open;
-#endif
         if (housekeep_due) view_stats_tick(&vstats);
-#ifndef RK_NO_RAVEN_MENU
         if (vm.want_exit) {
             fprintf(stderr, "menu: exit to digital\n");
             break;
@@ -1251,7 +1236,6 @@ static int run_video0_loop(struct menu_start *start, int lock_fd)
             vm_render(&vm);
             }
         }
-#endif
         if (start->demod_ready && cached_paused) {
             if (V0.active) {
                 stop_jit_mode(&jit);
@@ -1261,9 +1245,7 @@ static int run_video0_loop(struct menu_start *start, int lock_fd)
                 write_view_status("paused", "");
                 viewing_reported = 0;
             }
-#ifndef RK_NO_RAVEN_MENU
             if (vm.open) vm_close(&vm);
-#endif
             usleep(50000);
             continue;
         }
@@ -1276,18 +1258,13 @@ static int run_video0_loop(struct menu_start *start, int lock_fd)
         int status = start->demod_ready ? read_canvas(&shown) : -1;
         if (!last_osd_us || (loop_us - last_osd_us >= 100000u)) {
             last_osd_us = loop_us;
-            #ifndef RK_NO_RAVEN_MENU
             int need_raster = !vm.ready && vm_topbar_visible(&vm);
             update_osd(need_raster);
             vm_osd(&vm, osd_ready ? &osd_state : NULL);
             if (vm.ready || !vm_topbar_visible(&vm)) v0_osd = NULL;   /* the RAVEN bar replaces the old OSD */
-            #else
-            update_osd(1);
-            #endif
         }
         /* Settle menu edits before switching workers. Never restart on loss of lock. */
         unsigned requested = fixed_height;
-#ifndef RK_NO_RAVEN_MENU
         if (vm.ready) {
             session.lock_ppm = vm.m.lock_ppm;
             session.margin_us = vm.m.margin_us;
@@ -1298,7 +1275,6 @@ static int run_video0_loop(struct menu_start *start, int lock_fd)
                 (vm.conf.std == 2 || (!vm.conf.std && native_frame && native_frame->hdr.h == 288u)
                     ? 288u : 240u) : 0u;
         }
-#endif
         if (fixed_height && requested && shared_canvas && V0.active && status > 0) {
             unsigned h = native_frame && native_frame->hdr.mode == MODE_ANALOG ? native_frame->hdr.h : 0u;
             requested = v0_confirm_standard(&standard, fixed_height, h,
@@ -1315,10 +1291,8 @@ static int run_video0_loop(struct menu_start *start, int lock_fd)
             if (fixed_height) stop_beam_mode(&beam);
             else stop_jit_mode(&jit);
             fixed_height = requested;
-#ifndef RK_NO_RAVEN_MENU
             vm.m.phaselock_hz = fixed_height == 288u ? 50 : fixed_height ? 60 : 0;
             vm.dirty = 1;
-#endif
             standard = (struct v0_standard_watch){0};
             beam_height = 0;
             use_beam = fixed_height ? RK_LAT_BEAM : RK_LAT_JIT;
@@ -1331,9 +1305,7 @@ static int run_video0_loop(struct menu_start *start, int lock_fd)
         __atomic_store_n(&beam.most_ppm, session.lock_ppm, __ATOMIC_RELAXED);
         if (native_frame) {
             unsigned mode = 2;
-#ifndef RK_NO_RAVEN_MENU
             mode = vm.m.aspect;
-#endif
             unsigned h = rk_canvas_field_height(&native_frame->hdr);
             unsigned was_cropped = aspect.crop;
             /* Automatic zoom needs a whole-field read. Keep the uncropped
@@ -1418,9 +1390,7 @@ static int run_video0_loop(struct menu_start *start, int lock_fd)
             clock_gettime(CLOCK_MONOTONIC, &now);
             uint32_t field = canvas_sequence();
             fps_frame(&fps, field, (uint64_t)now.tv_sec * 1000 + now.tv_nsec / 1000000);
-#ifndef RK_NO_RAVEN_MENU
             vm_fps(&vm, fps.feed_fps, fps.output_fps);   /* shown in the RAVEN bar */
-#endif
             /* Static keeps its height: a fade must not end PhaseLock's front (the worker ends it
              * itself when the camera's rate has expired). */
             unsigned height = native_frame ? rk_canvas_field_height(&native_frame->hdr) : 0u;
@@ -1518,7 +1488,7 @@ static int run_video0_loop(struct menu_start *start, int lock_fd)
             uint64_t present_t0 = v0_now_us();
             int present = v0_present_frame(file_frame.argb,
                                            native_frame ? &native_frame->pixels : NULL,
-                                           native_frame ? native_frame->hdr.h : HEIGHT, aspect.crop, VIEW_FPS_OVERLAY, &fps,
+                                           native_frame ? native_frame->hdr.h : HEIGHT, aspect.crop, NULL, &fps,
                                            rx_us && field != last_field, beam_target,
                                            V0_BILINEAR_ALWAYS || (native_frame && rk_canvas_bw20(native_frame->hdr.reserved[RK_CANVAS_PQ])));
             if (present == 0 && native_frame && shared_canvas) {
@@ -1694,14 +1664,12 @@ static int run_video0_loop(struct menu_start *start, int lock_fd)
     publish_panel_locked(0);
     stop_jit_mode(&jit);
     stop_beam_mode(&beam);
-#ifndef RK_NO_RAVEN_MENU
     vm_close_all(&vm);
-#endif
     v0_observe_returns(-1, NULL);
     if (return_fd >= 0) close(return_fd);
     if (frame_watch >= 0) close(frame_watch);
     int restart = 0;
-#if !defined(RK_N3) && !defined(RK_NO_RAVEN_MENU)
+#if !defined(RK_N3)
     restart = vm.want_restart;
 #endif
     write_view_status(restart ? "starting" : "stopping",
@@ -1714,7 +1682,7 @@ static int run_video0_loop(struct menu_start *start, int lock_fd)
     stock_ui_restore();
     int stop = stop_requested(); /* consume any trailing stop.req before freeing view.lock */
     close_shared_canvas();
-#if !defined(RK_N3) && !defined(RK_NO_RAVEN_MENU)
+#if !defined(RK_N3)
     if (restart && !stop && !*failure) {
         /* the tuned channel, also when it is not the saved one */
         int freq = vm.m.freq >= 5470 && vm.m.freq <= 5969 && vm.m.freq != vm.conf.freq ? vm.m.freq : 0;

@@ -153,7 +153,6 @@ def test_dvr_record_lifecycle_and_rate_handoff(tmp_path):
 
     src = tmp_path / "test_record_lifecycle.c"
     exe = tmp_path / ("test_record_lifecycle.exe" if sys.platform == "win32" else "test_record_lifecycle")
-    record_c = (NATIVE_UI / "record.c").as_posix()
 
     src.write_text(
         f"""
