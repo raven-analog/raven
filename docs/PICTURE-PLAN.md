@@ -117,6 +117,32 @@ optimum (which would filter even at 40 dB).
 - Menu: Receiver → **Picture: Auto / Sharp / Rescue**, saved as `picture=` in `analog.conf`,
   sent at start (`analog_view.c`).
 
+## Colour grain in the dark (v0.1.15)
+
+Chroma noise is as strong in the dark as in the light, but dark areas have little luma to hide it: it
+shows as rainbow grain. The SNR meter reads the sync tip, so it does not see what a camera adds in low
+light either. `rk_dark_chroma` works on the finished NV12 chroma rows, in Auto only:
+
+- the noise is measured on dark ground itself (steps between chroma rows, lower quartile of a field;
+  `dark_noise` in `analog.status`, hundredths of a code);
+- a dark row takes up to 3/4 of the same row of the field before, only where the two differ by no more
+  than that noise, and colour no stronger than the noise fades to grey;
+- in full below Y 48, nothing from Y 88. Luma keeps every byte. Nothing waits.
+
+Simulated (a photo at 12 % light, chroma error in codes on dark grey, and the colour that is left):
+
+| | before | after | colour before | colour after |
+|---|---|---|---|---|
+| 26 dB CNR, still | 1.8 | 1.0 | 0.88 | 0.88 |
+| 18 dB CNR, still | 3.0 | 1.3 | 0.81 | 0.78 |
+| 18 dB CNR, 16 pixels a field | 3.0 | 1.6 | 0.83 | 0.72 |
+
+Cost at 960 pixels, emulated Cortex-A53 cycles a field: 0.57 M on an all dark noisy field, 0.02 M on a
+light one, 0.06 M on a clean dark one.
+
+A fast pan on a noisy signal costs some dark colour. `<ipc>/dark_colour` 0 turns it off (N3: off).
+Not tried on goggles yet.
+
 ## Scaler: cubic and field parity (v0.1.05)
 
 Every field (240 / 288 lines) was scaled to the panel's 1080 rows on its own, linear, and both

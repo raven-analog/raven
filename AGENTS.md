@@ -13,7 +13,8 @@ replacement architecture.
   enabling `RXDFE0..3`; stock firmware clocks only `RXDFE2/3`, so an all-zero low pair is still
   accepted as the stock/two-chain fallback and gets zero weight), combined coherently on the Sparrow2 CP M7 (`s2/rk_cp_fusion.c`, `quad8_iq`/`quad8_iq_avg`
   in `s2/demods/fm_quad/quad_fm.S`, weights from `quad8_weights` in `quad.c`), the FM phase of
-  the combined sample on the AP M7 (`quad_iq16_phase`, `quad_phase.S`), FM_S8 blocks over USB.
+  the combined sample on the AP M7 (`quad_iq16_phase`, `quad_phase.S`; at
+  Standard on a steady signal `quad_phase_carry`, which carries the rounding on), FM_S8 blocks over USB.
   The AP and CP run as a pipeline (`s2/rk_cp_pipe.h`). Never substitute antenna switching,
   post-demod blending or duplicated single-lane streams.
 - **FM_S8 wire format**: signed phase difference (`RK_FMT_FM_S8 = 5`, 127 codes per pi rad),

@@ -188,6 +188,14 @@ static int __system_property_get(const char *k, char *v) {{
 
 #include "record.c"
 
+/* Mock capture.c: 1 while DJI's capture takes every refresh */
+static int g_every = 1, g_gives;
+int capture_full(int on) {{
+    int was = g_every;
+    g_every = on; g_gives += !on;
+    return was == on ? CAPTURE_OK : CAPTURE_CHANGED;
+}}
+
 /* Mock RecordManager & libMediaRecorderClient.so param functions */
 static struct {{
     int state, start_fails, set_fails, start_slow;
@@ -309,6 +317,34 @@ int main(void) {{
     M.num = dji50; M.den = DJI_DEN;
     record_step(1, "state=viewing\\nstandard=1\\n");
     assert(M.num == dji50 && M.den == DJI_DEN);
+
+    /* 6. Never every refresh so far: the panel was not at the camera's rate. What an earlier session
+     * left on was given back once, and nothing is asked again while idle. */
+    assert(!g_every && g_gives == 1);
+    record_panel_locked(1);
+    record_step(1, "state=viewing\\nstandard=1\\n");
+    assert(!g_every && record_press(BY_RC, 0) == 1 && g_every);     /* on before DJI starts */
+    record_step(1, "state=viewing\\nstandard=1\\n");
+    M.state = RECORDING; record_step(1, "state=viewing\\nstandard=1\\n");
+    assert(g_every && record_press(BY_RC, 0) == 1 && M.state == STOPPING);
+    record_step(1, "state=viewing\\nstandard=1\\n");
+    assert(g_every);
+    M.state = IDLE; record_step(1, "state=viewing\\nstandard=1\\n");
+    assert(!g_every && g_gives == 2);
+    /* the panel leaves the camera's rate while recording: back at once */
+    assert(record_press(BY_RC, 0) == 1 && g_every);
+    M.state = RECORDING; record_panel_locked(0); record_step(1, "state=viewing\\nstandard=1\\n");
+    assert(!g_every);
+    M.state = IDLE; record_step(1, "state=viewing\\nstandard=1\\n");
+    /* analog off, also while DJI still records */
+    record_panel_locked(1);
+    assert(record_press(BY_RC, 0) == 1 && g_every);
+    M.state = RECORDING; record_step(0, "");
+    assert(!g_every);
+    /* the recorder refuses the camera's rate: DJI's capture stays as it is */
+    M.state = IDLE; record_step(0, ""); record_step(1, "state=viewing\\nstandard=1\\n");
+    M.set_fails = -1;
+    assert(record_press(BY_RC, 0) == 1 && !g_every);
     return 0;
 }}
 """,

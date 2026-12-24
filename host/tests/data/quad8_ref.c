@@ -89,6 +89,23 @@ uint8_t quad8_phase_ref(uint32_t cur, uint32_t prev)
     return phase(cur, prev);
 }
 
+/* quad_phase_carry (quad_phase_carry.S) */
+void quad_phase_carry_ref(const uint32_t *iq, uint8_t *fm, unsigned n, uint32_t state[2], unsigned shift)
+{
+    uint32_t prev = state[0], rest = state[1], mask = (1u << shift) - 1u;
+    for (unsigned k = 0; k < n; ++k) {
+        uint32_t cur = iq[k], im = smusdx(prev, cur) + rest;
+        int32_t y = (int32_t)im >> shift, x = (int32_t)smuad(prev, cur) >> shift;
+        rest = (im & mask) - (1u << (shift - 1u));
+        y = y > 31 ? 31 : y < -32 ? -32 : y;
+        x = x > 31 ? 31 : x < -32 ? -32 : x;
+        fm[k] = quad_angle[(y + 32) * 64 + x + 32];
+        prev = cur;
+    }
+    state[0] = prev;
+    state[1] = rest;
+}
+
 #ifndef QUAD8_REF_ONLY
 void quad8_iq(const uint32_t *rec, uint32_t *out, unsigned n, const uint32_t l[5], uint32_t *p)
 {

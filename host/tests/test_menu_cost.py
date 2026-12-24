@@ -161,11 +161,13 @@ THREAD = r"""
 #include "ui_internal.h"
 #include "video0_plane.h"
 #include "ui/raven_ui.c"
-static int menus, bars_drawn;
+static int menus, bars_drawn, moves;
 #define raven_draw_menu(...) (menus++, raven_draw_menu(__VA_ARGS__))
 #define raven_draw_receiver(...) (menus++, raven_draw_receiver(__VA_ARGS__))
+#define raven_draw_experimental(...) (menus++, raven_draw_experimental(__VA_ARGS__))
 #define raven_draw_topbar(...) (bars_drawn++, raven_draw_topbar(__VA_ARGS__))
 #define raven_draw_rapid_osd(...) (bars_drawn++, raven_draw_rapid_osd(__VA_ARGS__))
+#define raven_draw_moved(...) (moves++, raven_draw_moved(__VA_ARGS__))
 #include "view_menu.h"
 
 void ui_log(tg_ui *ui, char l, const char *f, ...) { (void)ui; (void)l; (void)f; }
@@ -178,7 +180,7 @@ static tg_ui ref;
 /* Ask, wait, and compare what is shown with the same scene drawn from nothing. */
 static void show(const char *what, int menu_draws, int bar_draws)
 {
-    menus = bars_drawn = 0;
+    menus = bars_drawn = moves = 0;
     vm.last_req_ms = 0;
     vm_render(&vm);
     for (;;) {
@@ -200,6 +202,7 @@ static void show(const char *what, int menu_draws, int bar_draws)
     }
     int t, e;
     if (vm.open) vm_draw_screen(&ref, &vm.m, vm.screen, vm.sel, vm_cur(&vm), &vm.diag, &t, &e);
+    if (memcmp(ref.px, vm.ui->px, (size_t)TG_UI_W * TG_UI_H * 4u)) { fprintf(stderr, "%s: canvas differs\n", what); exit(1); }
     raven_ovl_build(want, ref.px, 0, TG_UI_H);
     static uint8_t p[1920], q[1920];
     for (unsigned y = 0; y < 1080; ++y) {
@@ -246,7 +249,8 @@ int main(int argc, char **argv)
     vm.m.dbm--;
     show("a diagnostic that is not on the screen", 0, 1);
     vm.sel = RAVEN_ROW_RECEIVER;
-    show("next row", 1, 0);
+    show("next row", 0, 0);
+    assert(moves == 1);
     vm.m.nscan = 1;
     vm.m.scan[0] = (raven_scan_ent){4, 4, 5806, -50, 1};
     vm.dirty = 1;
@@ -275,6 +279,27 @@ int main(int argc, char **argv)
     vm.open = 1;
     vm.dirty = 1;
     show("open again", 0, 0);
+    /* every step on every list page, also from the last row to the first */
+    static const struct { int screen, n, *sel; } pages[] = {
+        {VM_SCR_MENU, RAVEN_ROW_COUNT, &vm.sel}, {VM_SCR_RX, RAVEN_RX_COUNT, &vm.rx_sel}, {VM_SCR_EXP, RAVEN_EXP_COUNT, &vm.exp_sel}};
+    for (int set = 0; set < 4; ++set) {
+        vm.m.decode_width = set & 1 ? 1280 : 960;
+        vm.m.rf_bw = set >> 1;
+        vm.m.nscan = set & 1;
+        vm.m.disabled = set == 3 ? 1u << RAVEN_ROW_SCAN : 0;
+        for (int p = 0; p < 3; ++p) {
+            vm.screen = pages[p].screen;
+            *pages[p].sel = 0;
+            vm.dirty = 1;
+            show("page", 1, 0);
+            for (int i = 1; i <= 2*pages[p].n; ++i) {
+                *pages[p].sel = i <= pages[p].n ? i % pages[p].n : (i * 5 + 3) % pages[p].n;
+                const int same = vm_scene_now(&vm).cur == vm.want.cur && vm_scene_now(&vm).sel == vm.want.sel;
+                show("move", 0, 0);
+                assert(moves == !same);
+            }
+        }
+    }
     puts("ok");
     return 0;
 }

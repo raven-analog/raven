@@ -45,6 +45,14 @@ void quad_iq16_phase(const uint32_t *iq, uint8_t *fm, unsigned n, uint32_t *prev
     *previous = p;
 }
 
+void quad_phase_carry_ref(const uint32_t *, uint8_t *, unsigned, uint32_t *, unsigned);
+static unsigned g_carried;
+void quad_phase_carry(const uint32_t *iq, uint8_t *fm, unsigned n, uint32_t state[2], unsigned shift)
+{
+    ++g_carried;
+    quad_phase_carry_ref(iq, fm, n, state, shift);
+}
+
 static volatile int g_quit;
 static struct quad_state g_fusion;
 
@@ -111,7 +119,8 @@ int main(void)
         static uint32_t iq[1024];
         uint64_t pw[BLOCKS] = {0}, ref_pw[BLOCKS] = {0};
         struct quad_state one = {0};
-        uint32_t ref_prev = 0;
+        uint32_t ref_last[2] = {0};
+        g_carried = 0;
         unsigned chunks = 0, kept = 0, age = 0;
         unsigned pos = 1000u, ref_pos = 1000u;
         rk_cp_begin();
@@ -126,7 +135,11 @@ int main(void)
                 }
                 const struct quad_state was = one;
                 ref_pw[b] += quad8_iq_ring(&one, ring, RING_N, &ref_pos, iq, want, stride) >> 8;
-                quad_iq16_phase(iq, ref[b] + done, want, &ref_prev);
+                {   /* one scale and the remainder at Standard, each sample's own elsewhere */
+                    unsigned shift = mode == 2 || mode == 4 ? rk_cp_scale(iq, want) : 0u;
+                    if (shift) quad_phase_carry_ref(iq, ref[b] + done, want, ref_last, shift);
+                    else { quad_iq16_phase(iq, ref[b] + done, want, ref_last); ref_last[1] = 0; }
+                }
                 {   /* weights never serve more than two blocks, and only Full keeps them at all */
                     const int same = !memcmp(was.weights, one.weights, sizeof was.weights) &&
                                      !memcmp(was.noise, one.noise, sizeof was.noise);
@@ -146,6 +159,7 @@ int main(void)
             }
         }
         if (mode == 5 ? kept < chunks / 3u : kept) { printf("mode %u: %u of %u chunks kept\n", mode, kept, chunks); bad++; }
+        if ((g_carried > 0) != (mode == 2 || mode == 4)) { printf("mode %u: %u chunks carried\n", mode, g_carried); bad++; }
         {   /* the scene must give a real FM signal, not a constant */
             unsigned seen[256] = {0}, kinds = 0;
             for (unsigned k = 0; k < BLOCK; ++k) kinds += !seen[fm[3][k]]++;
