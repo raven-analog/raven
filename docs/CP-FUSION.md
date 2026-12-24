@@ -11,7 +11,7 @@ unless it says otherwise.
 DMA ring (IQ8X4, 0x732f0000..0x733a3fff)
   -> CP: quad8_weights + quad8_iq, 1024 samples a job      (mailbox 0x611ff000)
   -> output slots 0..7 (0x611f0000, 8 x 4 KiB, int16 I/Q words; two until 2026-12-23)
-  -> AP: quad_iq16_phase -> FM_S8 block -> USB
+  -> AP: quad_iq16_phase (Standard, steady signal: quad_phase_carry) -> FM_S8 block -> USB
   -> goggles: rk_analogd demod_main -> CVBS decoder
 ```
 

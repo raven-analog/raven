@@ -56,6 +56,9 @@ void quad8_iq_avg(const uint32_t *rec, uint32_t *out, unsigned n, const uint32_t
 /* Demodulate packed I/Q into FM_S8. fm may start at iq for in-place conversion.
  * Carry previous across calls and reset it to zero after a discontinuity. */
 void quad_iq16_phase(const uint32_t *iq, uint8_t *fm, unsigned n, uint32_t *previous);
+/* The same at one scale for all n (a multiple of 4) samples: what the shift drops of a sample's
+ * cross product goes into the next one's. state: the previous word and that remainder. */
+void quad_phase_carry(const uint32_t *iq, uint8_t *fm, unsigned n, uint32_t state[2], unsigned shift);
 unsigned quad8_stride_from_rate(uint32_t bytes, unsigned ms);
 unsigned quad8_stride_from_cycles(uint32_t bytes, uint32_t cycles, uint32_t cpt);
 enum { QUAD_LAYOUT_RECORDS = 64 };

@@ -109,7 +109,7 @@ def build(profile: str | None = None, verbose: bool = True, out: Path | None = N
                *[f"-D{d}" for d in flags],
                f"-I{t}", f"-I{S2}", f"-I{QUAD}", "-T", str(S2 / "rk_s2_hook.ld"), "-Wl,-e,rk_omc_hook",
                "-o", str(elf_path), str(S2 / "rk_s2_hook.c"), str(QUAD / "quad.c"), str(angle),
-               str(QUAD / "quad_phase.S")]
+               str(QUAD / "quad_phase.S"), str(QUAD / "quad_phase_carry.S")]
         if verbose:
             print(" ".join(cmd))
         subprocess.run(cmd, check=True)

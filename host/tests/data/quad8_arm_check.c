@@ -4,7 +4,9 @@
  *   2. quad_iq16_phase (quad_phase.S) == the model's phase, in one call, split in three, and in
  *      place (the AP writes the FM over the CP's combined words);
  *   3. quad8_iq_ring + quad_iq16_phase == the same chunks through the model;
- *   4. quad8_iq at every short length and with the largest weights and samples, and the phase of
+ *   4. quad_phase_carry == the model's, for short lengths, split, in place, and samples far over
+ *      the scale;
+ *   5. quad8_iq at every short length and with the largest weights and samples, and the phase of
  *      samples too small to normalise. */
 #include <stdio.h>
 #include <stdlib.h>
@@ -40,6 +42,29 @@ static int split_phase_matches(const uint32_t *iq, unsigned count, uint32_t init
   previous = initial;
   quad_iq16_phase(in_place, (uint8_t *)in_place, count, &previous);
   return previous == reference_previous && !memcmp(in_place, expected, count);
+}
+
+void quad_phase_carry_ref(const uint32_t *, uint8_t *, unsigned, uint32_t *, unsigned);
+static int carry_matches(void)
+{
+  static uint32_t iq[1025], in_place[1025];
+  static uint8_t want[1025], got[1025];
+  for (unsigned trial = 0; trial < 400; ++trial) {
+    unsigned n = trial < 64 ? 4u * (trial % 16u) : 1024u - 4u * (trial % 8u), shift = 1u + trial % 30u;
+    unsigned cut = n / 3u & ~3u;
+    int big = trial % 5 == 0 ? 32767 : 1 << (trial % 15);
+    for (unsigned k = 0; k <= n; ++k) iq[k] = (uint32_t)(uint16_t)rnd(big) | (uint32_t)rnd(big) << 16;
+    uint32_t a[2] = {iq[n], (uint32_t)rnd(1 << 14) & ((1u << shift) - 1u)}, b[2] = {a[0], a[1]}, c[2] = {a[0], a[1]};
+    want[n] = got[n] = 0x5a;
+    quad_phase_carry_ref(iq, want, n, a, shift);
+    quad_phase_carry(iq, got, cut, b, shift);
+    quad_phase_carry(iq + cut, got + cut, n - cut, b, shift);
+    if (memcmp(want, got, n + 1u) || a[0] != b[0] || a[1] != b[1]) return 0;
+    memcpy(in_place, iq, n * 4u);
+    quad_phase_carry(in_place, (uint8_t *)in_place, n, c, shift);
+    if (memcmp(want, in_place, n) || a[0] != c[0] || a[1] != c[1]) return 0;
+  }
+  return 1;
 }
 
 /* 1 when everything matches: quad8_iq over n = 1..40, guard word included, for weights at their
@@ -145,5 +170,6 @@ int main(void){
     }
   }
   if (!corners_match()) { bad++; printf("corner mismatch\n"); }
+  if (!carry_matches()) { bad++; printf("carry mismatch\n"); }
   printf("bad=%d\n",bad); return bad!=0;
 }

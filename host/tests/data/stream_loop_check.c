@@ -170,6 +170,12 @@ void quad_iq16_phase(const uint32_t *iq, uint8_t *fm, unsigned n, uint32_t *prev
     now += (uint64_t)phase_cost * n / QUAD_BLOCK;
     cp_run();
 }
+void quad_phase_carry(const uint32_t *iq, uint8_t *fm, unsigned n, uint32_t state[2], unsigned shift)
+{
+    (void)shift;
+    quad_iq16_phase(iq, fm, n, state);
+    now += (uint64_t)phase_cost * n / QUAD_BLOCK / 7u;    /* its loop: 8.1 cycles a sample, not 7.3 */
+}
 
 /* ---- USB ---- */
 static uint64_t next_abs, lost, sent_samples;

@@ -321,7 +321,7 @@ def test_quad8_ring_wraps_and_carries_state_across_calls(quad_lib):
 
 
 def test_quad8_kernel_matches_on_arm(tmp_path):
-    """Thumb-2 quad8_iq(_avg) and quad_iq16_phase under qemu-arm == the scalar model."""
+    """Thumb-2 quad8_iq(_avg) and the two phase steps under qemu-arm == the scalar model."""
     import shutil
     qemu = shutil.which("qemu-arm-static") or shutil.which("qemu-arm")
     if not qemu:
@@ -334,7 +334,7 @@ def test_quad8_kernel_matches_on_arm(tmp_path):
     with angle.open("w") as f:
         subprocess.run([sys.executable, str(S2_QUAD / "gen_angle.py")], stdout=f, check=True)
     # The kernel is plain ARMv7E-M Thumb-2 (DSP); retarget the directive so a Linux binary links.
-    assembly = [tmp_path / name for name in ("quad_fm.S", "quad_phase.S")]
+    assembly = [tmp_path / name for name in ("quad_fm.S", "quad_phase.S", "quad_phase_carry.S")]
     for asm in assembly:
         asm.write_text((S2_QUAD / asm.name).read_text().replace(".cpu cortex-m7", ".cpu cortex-a7"))
     exe = tmp_path / "quad8_check"
