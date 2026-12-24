@@ -44,7 +44,8 @@ static volatile uint32_t *sim_reg(uint32_t a)
 #include "quad.h"
 
 #define TICK 600000u
-static uint32_t XTASK_GET_TICK(void) { now += 10u; return (uint32_t)(now / TICK); }
+static uint64_t armed_at;             /* `now` counts from the DMA's start, the tick runs on */
+static uint32_t XTASK_GET_TICK(void) { now += 10u; return (uint32_t)((armed_at + now) / TICK); }
 static void VTASK_DELAY(uint32_t n) { now = (now / TICK + n) * TICK + 2000u; cp_run(); }
 #ifndef RK_STREAM_YIELD_MS
 #define RK_STREAM_YIELD_MS 20
@@ -60,9 +61,9 @@ static struct { uint32_t layout, slot[5]; } g_cfg = { LAYOUT_G3, { 0, 0, SIM_BW,
 static struct rk_prof_stats g_prof;
 static struct rk_prof_stats_v2 g_prof_v2;
 static uint32_t g_probe_observed, g_probe_kbpms, g_probe_outside, g_probe_wait_ms, g_probe_dbg[32];
-static uint32_t g_search_held, g_gate_on;
+static uint32_t g_search_held = 1u, g_gate_on;
 uint32_t quad8_layout_why, quad8_layout_high;
-static struct { uint32_t on, failed; } g_fg;
+static struct { uint32_t on, known, why; } g_fg;
 static _Alignas(32) uint8_t g_scratch[65536];
 static uint8_t *rk_stream_scratch(void) { return g_scratch; }
 static const uint8_t g_rk_cache_on = 0;
@@ -74,15 +75,18 @@ static int cfg_ok(void) { return 1; }
 static uint32_t get_live_dump_base(void) { return SIM_BASE; }
 static uint32_t rk_agc_code(void) { return 0; }
 static void search_release(void) {}
-static uint32_t search_hold(uint32_t s) { return s; }
+static uint32_t search_hold(uint32_t s) { now += 100u * TICK; return s; }   /* two windows */
 static void gate_reassert(void) {}
 static void wait_active_rx_phase(uint32_t ms) { (void)ms; }
 static void dump_arm_dst(uint32_t a, uint32_t b, uint32_t c, uint32_t d, uint32_t e, uint32_t f, uint32_t g)
-{ (void)a; (void)b; (void)c; (void)d; (void)e; (void)f; (void)g; now = 1000u; }
+{ (void)a; (void)b; (void)c; (void)d; (void)e; (void)f; (void)g; armed_at += now; now = 1000u; }
 static void dump_stop(uint32_t b) { (void)b; }
 static void rk_cal_align(void) {}
 static void rk_stamp(uint32_t *s) { now += 60u; s[0] = s[1] = s[2] = s[3] = 0; }
 static void fg_look(uint32_t n) { (void)n; }
+#define RK_GAIN_CHAINS 4u
+static unsigned fg_starts, fg_refuse; /* fresh windows looked at; how many to refuse first */
+static int fg_start(void) { now += 2u * TICK; return ++fg_starts > fg_refuse; }
 static uint32_t fg_ring_behind(uint32_t a, uint32_t b, uint32_t c, uint32_t d, uint32_t e)
 { (void)a; (void)b; (void)c; (void)d; (void)e; return 0; }
 static uint64_t block_end;            /* the position the gain loop is told must be the block's end */
@@ -190,6 +194,8 @@ int main(int argc, char **argv)
     const unsigned rate = atoi(argv[1]), block = atoi(argv[2]);
     cp_cost = strtoul(argv[3], NULL, 0); phase_cost = strtoul(argv[4], NULL, 0);
     send_cost = strtoul(argv[5], NULL, 0); jitter = strtoul(argv[7], NULL, 0);
+    fg_refuse = argc > 8 ? strtoul(argv[8], NULL, 0) : 0u;
+    const uint32_t pause_us = argc > 9 ? strtoul(argv[9], NULL, 0) : 0u;
     const unsigned want_blocks = strtoul(argv[6], NULL, 0);
     /* rate 0: Standard at 10 MHz, 3: Standard at 20 MHz, 1: High, 2: Full */
     ring_bytes_per_1000 = rate ? 4096u : 2048u;
@@ -206,11 +212,11 @@ int main(int argc, char **argv)
         run_iq_stream_blk(NULL, 3u, RK_FMT_FM_S8, 128u * block_len, modes, 0);
         if (!g_sp.on) { restarts++; next_abs = 0; cp_free = 0; cp_run(); }
         if (sent_blocks == was) restarts++;
-        now += 6000u;     /* the command task takes the next request */
+        now += 6000u + pause_us * 600ull;     /* the command task takes the next request, after a gain write */
         cp_run();
     }
-    printf("blocks=%u lost=%.3f%% cp=%.0f%% overruns=%u blank=%u restarts=%u bad=%u\n", sent_blocks,
+    printf("blocks=%u lost=%.3f%% cp=%.0f%% overruns=%u blank=%u restarts=%u bad=%u windows=%u\n", sent_blocks,
            100.0 * (double)lost / (double)(lost + sent_samples + !sent_samples),
-           100.0 * (double)cp_busy / (double)now, g_prof.overruns, blank_blocks, restarts, bad);
+           100.0 * (double)cp_busy / (double)now, g_prof.overruns, blank_blocks, restarts, bad, fg_starts);
     return bad != 0;
 }

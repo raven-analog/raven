@@ -8,9 +8,8 @@
 loader, core.display, the launch-only core.menu, the UI toolkit; derived from tinkerglass, see
 ``standalone/README.md``) and the mod ``tinkerglass/twotoz_analog`` with this checkout's receiver
 and Sparrow2 images for the chosen profile, and writes (``--profile`` is ``g3_1600`` or ``n3_0900``;
-only a profile whose firmware is ``supported`` in ``contract/firmware.json`` is packaged — N3 0900
-is ``bringup`` until its on-goggles loader is ported, so ``check-profile`` builds its receiver for a
-diagnostic instead):
+only a profile whose firmware is ``supported`` or ``bringup`` in ``contract/firmware.json`` is
+packaged — N3 0900 is ``paused``, so only ``check-profile`` builds its receiver):
 
     raven-<version>-<git>-<profile>-standalone.zip  index + files/<path>: an extracted version, ready
                                            for ``tgd commit`` (what the web flasher uploads)
@@ -49,8 +48,8 @@ TARGETS = {
 }
 STANDALONE_PROFILE = "g3_1600"
 # A profile is packaged when its firmware is a confirmed port ("supported") or a bring-up the
-# owner has chosen to ship with caveats ("bringup", e.g. N3 0900: installable, boot-start off,
-# the web flasher shows a bring-up banner). "unported"/"upstream" are never packaged.
+# owner has chosen to ship with caveats ("bringup": installable, boot-start off, the web flasher
+# shows a bring-up banner). "paused" (N3 0900 for now), "unported" and "upstream" are not packaged.
 PACKAGED_STATUS = {"supported", "bringup"}
 
 API = 28

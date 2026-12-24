@@ -3,8 +3,8 @@
 
 Builds the receiver for both release profiles (G3 01.00.1600 and N3 01.00.0900) and checks their
 images are distinct, then packages every profile whose firmware is packaged (`supported` or
-`bringup`) in contract/firmware.json into an installable standalone zip. Both the G3 (ported) and
-the N3 (bring-up, boot-start off) package build here."""
+`bringup`) in contract/firmware.json into an installable standalone zip: the G3. The N3 is paused:
+only its receiver is built."""
 import hashlib
 import json
 import sys
@@ -66,7 +66,7 @@ def main(out: Path) -> None:
     # isolated checks so the shipped bytes are compared to a separate, independent build
     fw = sa.firmware()["firmware"]
     packaged = [p for p in PROFILES if fw.get(sa.target(p)["firmware"][0], {}).get("status") in sa.PACKAGED_STATUS]
-    assert "g3_1600" in packaged and "n3_0900" in packaged
+    assert packaged == ["g3_1600"]      # n3_0900 is paused
     for profile in packaged:
         verify_package(out, profile, images[profile])
 
