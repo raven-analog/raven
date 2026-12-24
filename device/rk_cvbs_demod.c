@@ -1705,8 +1705,15 @@ static struct {
     uint32_t rate, field;
     int pal, invert, ready;
     unsigned count;
-    unsigned low_rows, rows_seen, low_fields;
 } g_levels;
+
+/* NTSC black above blanking, of the span: see rk_ntsc_black. Decode thread only. */
+static struct {
+    uint16_t bins[64];
+    unsigned patches;
+    uint32_t field;
+    float black;
+} g_black = { .black = RK_ACC_SETUP };
 
 static void rk_insert_level(float *values, unsigned n, float x)
 {
@@ -1744,7 +1751,11 @@ static void rk_track_levels(const struct rk_line_rec *r, float *blank, float *in
         r->start - g_levels.last > r->sample_rate_hz / 50u) {
         g_levels.ready = 0;
         g_levels.count = 0;
-        if (restart) g_levels.low_rows = g_levels.rows_seen = g_levels.low_fields = 0;
+        if (restart) {
+            g_black.patches = 0;
+            g_black.black = RK_ACC_SETUP;
+            __builtin_memset(g_black.bins, 0, sizeof g_black.bins);
+        }
     }
     if (r->v.frames_completed != g_levels.field) {
         unsigned groups = g_levels.count / 5;
@@ -1771,35 +1782,41 @@ static void rk_track_levels(const struct rk_line_rec *r, float *blank, float *in
     g_levels.invert = r->invert;
 }
 
-static int rk_ntsc_setup(const int16_t *y, int32_t blank, unsigned row)
+/* The camera's black, from blanking (0) up to broadcast NTSC's 7.5 % setup. Many FPV cameras have
+ * no setup, or less of it: taking 7.5 % off anyway turns their shadows solid black. The picture shows
+ * it: nothing is darker than black. A level is the mean of 32 pixels, so noise does not pass for
+ * black, and a field's black is the one 1/64 of its patches lie under. It is the camera's and not the
+ * scene's: down over about a quarter of a second, up only over a minute, so the brightness does not
+ * follow what is in view. */
+static float rk_ntsc_black(const int16_t *y, int32_t blank, float inv, unsigned row, uint32_t field)
 {
-    if (g_setup_mode == 0) return 0;
-    if (g_setup_mode == 1) return 1;
-    if (g_setup_mode < 0 && g_pq_mode != 1) return 1;
-    if (g_levels.low_fields == 2) return 0;
-    /* Ignore blanking at the edges. Average 32-sample patches so the FM noise on N3
-     * does not turn a black level at 7.5 IRE into a false zero-setup hit. */
-    if (g_levels.ready && row >= 16 && row < 224) {
-        const int pn = 32;
-        const int limit = rk_fx_round(g_levels.span.held * (4096.0f * (float)pn * 0.035f));
-        int hits = 0;
-        for (int x = 32; x + pn <= g_decode_width - 32; x += 32) {
-            int sum = -pn * blank;
-            for (int i = 0; i < pn; i++) sum += y[x+i];
-            if (sum <= limit && ++hits == 2) {
-                g_levels.low_rows++;
-                break;
-            }
+    if (g_setup_mode == 0) return 0.0f;
+    if (g_setup_mode == 1 || (g_setup_mode < 0 && g_pq_mode != 1)) return RK_ACC_SETUP;
+    if (field != g_black.field) {
+        if (g_black.patches >= 256u) {
+            unsigned b = 0, under = g_black.bins[0];
+            while (under * 64u < g_black.patches && b < 63u) under += g_black.bins[++b];
+            float at = ((float)b - 0.5f) * (1.0f / 512.0f);      /* the bin's lower edge */
+            at = at < 0.0f ? 0.0f : at > RK_ACC_SETUP ? RK_ACC_SETUP : at;
+            const float step = at - g_black.black;
+            g_black.black += step * (step < 0.0f ? 1.0f / 8.0f : 1.0f / 4096.0f);
         }
-        if (++g_levels.rows_seen >= 416) {
-            if (g_levels.low_fields < 2)
-                g_levels.low_fields = g_levels.low_rows >= 40 ? g_levels.low_fields + 1 : 0;
-            g_levels.low_rows = 0;
-            g_levels.rows_seen = 0;
-            if (g_levels.low_fields >= 2) return 0;
+        __builtin_memset(g_black.bins, 0, sizeof g_black.bins);
+        g_black.patches = 0;
+        g_black.field = field;
+    }
+    /* no blanking at the edges; every fourth row is plenty */
+    if (g_levels.ready && row >= 16u && row < 224u && !(row & 3u)) {
+        const float k = inv * (512.0f / (32.0f * 4096.0f));
+        for (int x = 32; x + 32 <= g_decode_width - 32; x += 32) {
+            int32_t sum = -32 * blank;
+            for (int i = 0; i < 32; i++) sum += y[x + i];
+            const int b = (int)((float)sum * k + 0.5f);
+            g_black.bins[b < 0 ? 0 : b > 63 ? 63 : b]++;
+            g_black.patches++;
         }
     }
-    return 1;
+    return g_black.black;
 }
 
 /* Picture: FM clicks filled by a straight line from the good sample before to the good one after
@@ -3347,7 +3364,7 @@ static void rk_line_front(const struct rk_line_rec *r, struct rk_front *f, struc
 static void rk_line_back(fm_cvbs_demod_t *d, const struct rk_line_rec *r, struct rk_front *f, int nv12,
                          uint8_t *ny, uint8_t *nuv)
 {
-    int16_t *const ycol = f->ya;   /* reuse f->ya in-place after rk_ntsc_setup() */
+    int16_t *const ycol = f->ya;   /* reuse f->ya in-place after rk_ntsc_black() */
     static uint8_t y8[RK_FIELD_MAX_WIDTH], cb8[RK_FIELD_MAX_WIDTH], cr8[RK_FIELD_MAX_WIDTH];
     static int32_t urot[RK_FIELD_MAX_WIDTH], vrot[RK_FIELD_MAX_WIDTH];
     const int32_t *ucol = urot, *vcol = vrot;
@@ -3413,12 +3430,13 @@ static void rk_line_back(fm_cvbs_demod_t *d, const struct rk_line_rec *r, struct
     if (blank < -32768) blank = -32768;
 
     /* 4. the comb's luma off black, the colour, the matrix, the row */
-    const int setup = g_acc_on && !is_pal && rk_ntsc_setup(f->ya, blank, r->v.row);
-    if (setup) {
-        /* NTSC setup: black is 7.5 % of the span above blanking (the burst read blanking itself) */
-        int32_t b2 = blank + rk_fx_round(RK_ACC_SETUP / inv * 4096.0f);
+    const float black = g_acc_on && !is_pal ?
+        rk_ntsc_black(f->ya, blank, inv, r->v.row, r->v.frames_completed) : 0.0f;
+    if (black > 0.0f) {
+        /* NTSC: black above blanking (the burst read blanking itself) */
+        int32_t b2 = blank + rk_fx_round(black / inv * 4096.0f);
         blank = b2 > 32767 ? 32767 : b2;
-        inv *= 1.0f / (1.0f - RK_ACC_SETUP);
+        inv *= 1.0f / (1.0f - black);
     }
     /* Noise-adaptive black pedestal (Auto/Rescue): on a noisy signal lift the black point by
      * a fraction of the span and rescale the video span, so white stays put and near-black
@@ -3443,7 +3461,7 @@ static void rk_line_back(fm_cvbs_demod_t *d, const struct rk_line_rec *r, struct
     int32_t bc2_saved = 0, bs2_saved = 0;
     if (use_chroma) {
         /* 2.45 x the burst reference in Q12 (x the ACC gain) */
-        const float cg = 2.45f * (setup ? 1.0f - RK_ACC_SETUP : 1.0f);
+        const float cg = 2.45f * (1.0f - black);
         /* Match the burst axes to the active FIR. Its response relative
          * to TX.taps has phase -0.49826 (NTSC), -0.48802 (PAL) radians.
          * The burst projection uses the conjugate response. */

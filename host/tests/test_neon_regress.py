@@ -616,15 +616,16 @@ def test_auto_shadow_steps(tmp_path, monkeypatch, pal, setup):
     exe = nr.build_host(tmp_path)
     src, dump = tmp_path / "grey.fm8", tmp_path / "grey.bin"
     levels = []
+    fields = 7 if pal or setup else 27      # black sinks to a camera without setup over ~20 fields
     for peak in (30, 95):
         bars = [(setup + y, 0, 0) for y in (0, 3, 6, 9, 12, 16)] + [(peak, 0, 0)]
         monkeypatch.setattr(nr, "BARS", bars)
-        bb = nr.composite(pal, 7, box=False)
+        bb = nr.composite(pal, fields, box=False)
         nr.through_channel(bb, 24, seed=7).tofile(src)
         subprocess.run([exe, f"in={src}", f"dump={dump}", "pq=1", "color=1",
                         "std=pal" if pal else "std=ntsc"], check=True, capture_output=True)
         a = np.fromfile(dump, dtype="<u4").reshape(-1, 642)
-        y = a[(a[:, 0] >= 4) & (a[:, 1] > 15) & (a[:, 1] < 220), 2:] & 255
+        y = a[(a[:, 0] >= fields - 3) & (a[:, 1] > 15) & (a[:, 1] < 220), 2:] & 255
         assert len(y) >= 600
         steps = np.array([y[:, x-20:x+20].mean() for x in range(45, 540, 91)])
         assert 16 <= steps[0] < 20
