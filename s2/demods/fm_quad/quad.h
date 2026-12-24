@@ -60,6 +60,7 @@ unsigned quad8_stride_from_rate(uint32_t bytes, unsigned ms);
 unsigned quad8_stride_from_cycles(uint32_t bytes, uint32_t cycles, uint32_t cpt);
 enum { QUAD_LAYOUT_RECORDS = 64 };
 int quad8_layout_matches(const uint32_t *buffer, unsigned stride_words);
+int quad8_layout_quiet(const uint32_t *buffer, unsigned stride_words);
 extern unsigned quad8_layout_why, quad8_layout_high;
 
 /* atan2(y, x) as FM_S8, [(y + 32) << 6 | (x + 32)] with y and x six bits signed (gen_angle.py) */

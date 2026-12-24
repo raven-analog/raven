@@ -36,12 +36,21 @@ int main(void) {
     }
     assert(!rk_fm_stride(4, RK_FM_RATE_MASK, 1));
     struct rk_sampling_guard g = {0};
-    assert(!rk_sampling_overloaded(&g, 100, 100, 0));
-    assert(!rk_sampling_overloaded(&g, 200, 100, 0));
-    assert(!rk_sampling_overloaded(&g, 300, 200, 0));
-    assert(!rk_sampling_overloaded(&g, 400, 200, 1));
-    assert(!rk_sampling_overloaded(&g, 401, 200, 2));
-    assert(rk_sampling_overloaded(&g, 500, 200, 2));
+    /* Losses in every tenth of a second: Standard after 0.8 s, by gaps or by blocks. */
+    unsigned gaps = 0, lost = 0, t = 100, n;
+    for (n = 1; n < 8; ++n) {
+        *(n & 1 ? &gaps : &lost) += 1;
+        assert(!rk_sampling_overloaded(&g, t += 100, gaps, lost));
+        assert(!rk_sampling_overloaded(&g, t + 1, gaps + 9, lost));   /* too soon to count */
+    }
+    assert(rk_sampling_overloaded(&g, t += 100, gaps, lost + 1));
+    /* Half a second of trouble every two seconds is a burst each time, not overload. */
+    g = (struct rk_sampling_guard){0};
+    for (n = 0; n < 600; ++n) assert(!rk_sampling_overloaded(&g, t += 100, 0, lost += n % 20 < 5));
+    /* Every other tenth is: a few seconds. */
+    g = (struct rk_sampling_guard){0};
+    for (n = 0; !rk_sampling_overloaded(&g, t += 100, 0, lost += n & 1); ++n) assert(n < 40);
+    assert(n > 16);
 
     /* 20 MHz only when the user chose it and the profile qualifies. */
     assert(rk_bw_code(RK_BW_MODE_10M, 0) == RK_BW_CODE_10M);
