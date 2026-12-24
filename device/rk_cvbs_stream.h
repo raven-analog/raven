@@ -59,6 +59,16 @@ static inline unsigned rk_cvbs_patience_us(unsigned *mean_ns, unsigned line_ns, 
     *mean_ns = (unsigned)((int)*mean_ns + ((int)line_ns - (int)*mean_ns) / 256);
     return *mean_ns <= RK_CVBS_SPARE_LINE_NS && ring_us >= RK_CVBS_SPARE_RING_US ? RK_CVBS_PATIENCE_US : 0u;
 }
+/* 1: too far behind, draw no picture of the next field. backlog_us: the queued lines
+ * (rk_cvbs_decode_backlog_us); `waiting` blocks of block_lines lines each follow them. What counts
+ * is the time they take to clear, not how long ago they came in: the burst after a hiccup is gone in
+ * a few ms. Three quarters of the ring full is too far in any case. */
+static inline int rk_cvbs_behind(unsigned backlog_us, unsigned waiting, unsigned ring,
+                                 unsigned block_lines, unsigned line_ns, unsigned limit_us)
+{
+    return waiting > ring * 3u / 4u ||
+           backlog_us + (uint64_t)waiting * block_lines * (line_ns ? line_ns : 63600u) / 1000u > limit_us;
+}
 /* Colour: ACC, phase colour killer, NTSC setup (1, default) or the old colour path (0). */
 void rk_cvbs_set_acc(int on);
 int rk_cvbs_acc(void);

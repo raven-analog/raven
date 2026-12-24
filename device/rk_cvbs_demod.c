@@ -843,7 +843,7 @@ static struct {
     uint32_t line_ns;
     uint32_t cancel_to;            /* lines < cancel_to (signed diff) are skipped when cancel_on */
     int cancel_on;
-    int nonblocking;               /* live mode: omit pixel jobs instead of blocking sync */
+    int nonblocking;               /* omit pixel jobs instead of blocking sync (not used by the daemon) */
     uint32_t cancelled_lines;      /* total obsolete pixel lines skipped by rk_cvbs_decode_cancel */
     uint32_t omitted_lines;        /* pixel lines omitted by non-blocking sync admission */
     void (*wait)(uint32_t *word, uint32_t seen);

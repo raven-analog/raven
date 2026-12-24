@@ -129,7 +129,7 @@ static struct { const char *name; double value; } par[] = {
     {"worker_jitter", 40}, {"vsync_jitter", 60}, {"vsync_stalls", 0.005}, {"vsync_gap", 0},
     {"margin_us", 1200}, {"block_kib", 8}, {"trim_ppm", 100}, {"stalls", 0}, {"stall_max", 3000}, {"fades", 0}, {"fade_us", 3000}, {"viewer_early", 0},
     {"drops", 0}, {"drop_us", 200000}, {"drift", 0},   /* static: how often a second, how long, us a field it runs late */
-    {"retime", 1},
+    {"retime", 1}, {"gaps", 0}, {"gap_rows", 17},
 };
 static double get(const char *name)
 {
@@ -156,11 +156,16 @@ static struct rk_beam_ring ring;
 static struct v0_beam_vsync vsync;
 static double edge_at, scan_at = NEVER, seen_at = NEVER, clock_at = NEVER, trim, period;
 static unsigned scan_seg;
-static uint32_t cam_field, beam_field, shot_of[4096], unlocked;
+static uint32_t cam_field, source_field = ~0u, beam_field, shot_of[4096], unlocked;
 static double coast, coast_of[4096], drop_from = NEVER, drop_to;   /* the flywheel's error in static */
 static unsigned vs_miss;
 static struct rk_canvas_header canvas;   /* the last field as the daemon published it */
 static unsigned cam_row, beam_row;
+static int beam_filled, follows;
+static uint8_t lost_row[8][288];
+static double gap_from = NEVER, gap_to;   /* signal that never reached the decoder */
+static double seg_shot[36];               /* per piece of the panel: which moment it last showed */
+static unsigned segs, stale;
 static int growing, rate_wait, published;
 static double row_at, last_row_at, block_at, block_rows, fade_from = NEVER, fade_to;
 static uint64_t block_no;
@@ -171,8 +176,10 @@ static double *ages, scan_sum, last_scan = -1.0;
 static unsigned age_n, age_max, scan_n, scans, whole, jumps, repeats, retimes;
 static double last_mid;
 
+/* A lost row shows what the field before had there. */
 static double shot_at(uint32_t field, unsigned y)
 {
+    for (unsigned i = 0; i < 7u && field && lost_row[field & 7u][y * H / V0_PANEL_H]; i++) field--;
     return field * field_us + coast_of[field & 4095u] + (TOP_LINES + (double)y * H / V0_PANEL_H) * line_us;
 }
 
@@ -206,6 +213,42 @@ static void next_drop(double from)
     drop_to = drop_from + get("drop_us") * (0.5 + uniform());
 }
 
+static void next_gap(double from)
+{
+    gap_from = NEVER;
+    if (get("gaps") <= 0.0) return;
+    gap_from = from + tail(1e6 / get("gaps"));
+    gap_to = gap_from + get("gap_rows") * line_us;
+}
+
+/* rk_analogd: beam_offer_rows. The rows before `filled` were lost: those of the field before. */
+static void offer_rows(unsigned to, unsigned filled, int locked)
+{
+    unsigned end;
+    int old;
+    while ((end = rk_beam_next_stripe(&beam_row, to, filled, &beam_filled, &old)) != 0u) {
+        struct rk_beam_stripe *s = rk_beam_reserve(&ring);
+        if (!s) {
+            ring.invalid_field = beam_field;
+            growing = 0;
+            return;
+        }
+        const unsigned slot = cam_field % 5u;
+        *s = (struct rk_beam_stripe){ .field = beam_field, .slot = (uint16_t)(slot + 1u),
+            .slot_gen = ring.slot_gen[slot], .row = (uint16_t)(end - RK_BEAM_ROWS),
+            .end = (uint16_t)end, .height = (uint16_t)H, .loose = !locked || old,
+            .ready_us = v0_now_us() };
+        const uint32_t before = ring.write;
+        rk_beam_submit(&ring);
+        if (end == H) growing = 0;
+        if ((before == ring.read || end == H) && !woken) {
+            woken = 1;
+            wake_at = now_us + 25.0 + tail(get("worker_jitter"));
+            if (uniform() < get("stalls")) wake_at += 300.0 + uniform() * (get("stall_max") - 300.0);
+        }
+    }
+}
+
 /* rk_analogd: beam_offer_row for one decoded row */
 static void decoder_row(void)
 {
@@ -218,37 +261,25 @@ static void decoder_row(void)
         if (rk_beam_rate_expired(&unlocked, locked)) { ring.field_ns = 0u; rate_wait = 11; }
         else if (locked && rate_wait && !--rate_wait) ring.field_ns = (uint32_t)(field_us * 1000.0);
     }
+    const int lost = end > gap_from && end <= gap_to;
+    if (end > gap_to && gap_from < NEVER) next_gap(end);
+    lost_row[cam_field & 7u][cam_row] = (uint8_t)lost;
     if (ring.enabled && (locked || growing || beam_field)) {
-        if (!cam_row) {
+        if (!lost && (!cam_row || (cam_field != source_field && follows))) {
+            follows = 1;
             if (growing) ring.invalid_field = beam_field;
             beam_field++;
             beam_row = 0u;
+            beam_filled = 0;
             growing = 1;
+            source_field = cam_field;
             shot_of[beam_field & 4095u] = cam_field;
         }
-        if (growing && cam_row == beam_row && ++beam_row % RK_BEAM_ROWS == 0u) {
-            struct rk_beam_stripe *s = rk_beam_reserve(&ring);
-            if (!s) {
-                ring.invalid_field = beam_field;
-                growing = 0;
-            } else {
-                const unsigned slot = cam_field % 5u;
-                *s = (struct rk_beam_stripe){ .field = beam_field, .slot = (uint16_t)(slot + 1u),
-                    .slot_gen = ring.slot_gen[slot], .row = (uint16_t)(beam_row - RK_BEAM_ROWS),
-                    .end = (uint16_t)beam_row, .height = (uint16_t)H, .loose = !locked,
-                    .ready_us = v0_now_us() };
-                const uint32_t before = ring.write;
-                rk_beam_submit(&ring);
-                if (beam_row == H) growing = 0;
-                if ((before == ring.read || beam_row == H) && !woken) {
-                    woken = 1;
-                    wake_at = now_us + 25.0 + tail(get("worker_jitter"));
-                    if (uniform() < get("stalls")) wake_at += 300.0 + uniform() * (get("stall_max") - 300.0);
-                }
-            }
-        }
+        if (!lost && growing) offer_rows(cam_row + 1u, cam_row, locked);
+        /* rk_analogd: beam_offer_missing, at the end of the field */
+        if (lost && growing && cam_row == H - 1u) offer_rows(H, H, 0);
     } else {
-        growing = 0;
+        growing = follows = 0;
     }
     if (cam_row == H - 1u) {
         published = 1;
@@ -301,6 +332,11 @@ static void panel_vsync(void)
 static void panel_scan(void)              /* the middle of a 30-row segment */
 {
     const double shot = on_screen ? on_screen->shot[scan_seg * 30u + 15u] : 0.0;
+    if (now_us > warm_us) {
+        segs++;
+        stale += shot == seg_shot[scan_seg];
+    }
+    seg_shot[scan_seg] = shot;
     if (scan_seg == 18u) {
         repeats += now_us > warm_us && shot == last_mid;
         last_mid = shot;
@@ -417,6 +453,7 @@ int main(int argc, char **argv)
     ring.field_ns = (uint32_t)(field_us * 1000.0);
     next_fade(warm_us);
     next_drop(warm_us);
+    next_gap(warm_us);
     period = (double)timing[V0_T_H] * timing[V0_T_V] / 237.6;
     edge_at = 10.0 + (get("phase") < 0.0 ? uniform() * period : get("phase"));
     row_at = row_decoded(0u, 0u);
@@ -481,10 +518,10 @@ int main(int argc, char **argv)
     qsort(ages, age_n, sizeof *ages, by_value);
     printf("{\"mean\": %.3f, \"sd\": %.3f, \"p50\": %.3f, \"p99\": %.3f, \"max\": %.3f, \"jumps\": %u, "
            "\"whole\": %.4f, \"lost\": %u, \"covered\": %u, \"late\": %u, \"aim\": %d, "
-           "\"repeats\": %.4f, \"retimes\": %u}\n",
+           "\"stale\": %.4f, \"repeats\": %.4f, \"retimes\": %u}\n",
            mean / 1e3, sqrt(var) / 1e3, ages[age_n / 2u] / 1e3, ages[(unsigned)(age_n * 0.99)] / 1e3,
            ages[age_n - 1u] / 1e3, jumps, (double)whole / scans, rk_beam_lost_total(&ring),
            ring.lost[RK_BEAM_LOST_COVERED], ring.late_stripes, beam.pacer.aim_lead_us,
-           (double)repeats / scans, retimes);
+           (double)stale / segs, (double)repeats / scans, retimes);
     return 0;
 }

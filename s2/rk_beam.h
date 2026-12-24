@@ -70,7 +70,8 @@ struct rk_beam_stripe {
     uint32_t slot_gen;              /* slot generation when published (guards against reuse) */
     uint16_t row, end, height, slot;/* 1-based NV12 slot in rk_canvas_shared->frames[] */
     int16_t vshift;                 /* field parity, quarter field lines (rk_cvbs_line.vshift) */
-    uint16_t loose;                 /* drawn on the flywheel: its time says nothing of the camera's */
+    uint16_t loose;                 /* drawn on the flywheel, or rows of the field before in it: its
+                                     * time says nothing of the camera's */
     uint64_t ready_us;
 };
 
@@ -144,6 +145,22 @@ static inline struct rk_beam_stripe *rk_beam_reserve(struct rk_beam_ring *ring)
 static inline void rk_beam_submit(struct rk_beam_ring *ring)
 {
     __atomic_store_n(&ring->write, ring->write + 1u, __ATOMIC_RELEASE);
+}
+
+/* Producer: the field is ready up to row `to`, *row is where the last call left off. The end of the
+ * next full stripe, 0 when there is none yet. Rows before `filled` are not this field's but the one
+ * before's, for a gap; *old says that the stripe has some. */
+static inline unsigned rk_beam_next_stripe(unsigned *row, unsigned to, unsigned filled,
+                                           int *has_filled, int *old)
+{
+    if (*row >= to) return 0u;
+    const unsigned full = (*row / RK_BEAM_ROWS + 1u) * RK_BEAM_ROWS;
+    if (filled > *row) *has_filled = 1;
+    *row = full < to ? full : to;
+    if (*row != full) return 0u;
+    *old = *has_filled;
+    *has_filled = 0;
+    return full;
 }
 
 static inline const struct rk_beam_stripe *rk_beam_peek(struct rk_beam_ring *ring)

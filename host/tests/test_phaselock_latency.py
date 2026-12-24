@@ -102,6 +102,17 @@ def test_a_late_stripe_costs_its_own_rows(sim, height):
 
 
 @pytest.mark.parametrize("height", [240, 288])
+def test_lost_samples_cost_their_own_rows(sim, height):
+    """A block that never came (17 lines, five times a second) used to end the race for its field:
+    half a field stood still for it, 4-5 % of the picture. The missing rows themselves are 0.6 %."""
+    for rows, most in ((17, 0.012), (60, 0.035)):
+        for r in sim(height=height, phase=5000, trim_ppm=250, margin_us=800, block_kib=16, warm=20, secs=60,
+                     gaps=5, gap_rows=rows):
+            assert 0.0 < r["stale"] < most, (rows, r)
+            assert not r["lost"] and not r["whole"] and r["aim"] == 800, (rows, r)
+
+
+@pytest.mark.parametrize("height", [240, 288])
 def test_missing_vsyncs_do_not_freeze_the_picture(sim, height):
     for r in sim(height=height, phase=5000, warm=20, secs=60, vsync_gap=150):
         assert r["lost"] > 0, r   # whole fields until the clock is back
