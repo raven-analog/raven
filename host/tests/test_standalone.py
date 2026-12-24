@@ -162,12 +162,13 @@ def test_release_profiles_are_distinct(tmp_path):
     n3 = sa.target("n3_0900")
     assert (g3["model"], g3["firmware"], g3["lanes"]) == ("G3", ["01.00.1600"], 4)
     assert (n3["model"], n3["firmware"], n3["lanes"]) == ("N3", ["01.00.0900"], 4)
-    # Both ship an installable package: G3 ported, N3 bring-up (boot-start off). The receiver and
-    # the on-goggles loader are both profile-driven, so both firmwares are packaged.
+    # The G3 ships an installable package. The N3 is paused: it builds, but is not packaged.
     fw = sa.firmware()["firmware"]
     assert fw["01.00.1600"]["status"] == "supported" and fw["01.00.1600"]["boot_start"] is True
-    assert fw["01.00.0900"]["status"] == "bringup" and fw["01.00.0900"]["boot_start"] is False
-    assert {fw["01.00.1600"]["status"], fw["01.00.0900"]["status"]} <= sa.PACKAGED_STATUS
+    assert fw["01.00.0900"]["status"] == "paused" and fw["01.00.0900"]["boot_start"] is False
+    assert "supported" in sa.PACKAGED_STATUS and "paused" not in sa.PACKAGED_STATUS
+    with pytest.raises(sa.BuildError, match="'paused' is not packaged"):
+        sa.build(tmp_path, profile="n3_0900")
     # an unported/unknown profile is still refused before the toolchain is needed
     with pytest.raises(sa.BuildError, match="unknown profile"):
         sa.build(tmp_path, profile="../g3_1600")
