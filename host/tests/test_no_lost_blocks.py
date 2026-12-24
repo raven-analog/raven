@@ -52,7 +52,7 @@ def test_the_reader_waits_for_a_slow_decoder(tmp_path):
     out = run(tmp_path, COMMON + r'''
 #include <pthread.h>
 #define CAP_URBS 32u
-#define SB_N 48u
+#define SB_N 96u
 static u8 g_free_stack[CAP_URBS + SB_N], g_sring_idx[SB_N];
 static u32 g_free_n, g_reclaimed, g_sw, g_sr, st_ring_waits, g_seq[SB_N];
 static volatile int g_quit;
@@ -101,11 +101,77 @@ int main(void)
 
 
 def test_the_decoder_takes_the_blocks_one_by_one():
-    """The only way on through the ring is the next block, and no queued line is thrown away."""
+    """The only way on through the ring is the next block. The sync waits only at a restart: with
+    drawing behind, queued lines go, after the block went through the sync."""
     loop = function("demod_main")
     assert re.findall(r"\brd\s*(?:=|\+=|\+\+)[^=]", loop.split("while (!g_quit)")[1]) == ["rd++;"]
-    assert "rk_cvbs_decode_cancel()" not in DAEMON and "rk_cvbs_set_nonblocking" not in DAEMON
+    assert DAEMON.count("rk_cvbs_set_nonblocking(1)") == 1
+    assert DAEMON.count("rk_cvbs_decode_cancel()") == 1
+    assert loop.index("rk_cvbs_feed(&g_demod") < loop.index("rk_cvbs_decode_cancel()")
+    assert re.findall(r"if \((\w+)\) \{\n\s*rk_cvbs_decode_drain\(\)", loop) == ["begin"]
+    assert loop.count("rk_cvbs_decode_drain()") == 1
+    # nor for an empty block or two; only a run that would fill the ring ends the line in progress
+    assert re.findall(r"if \((.*)\) \{\n\s*rk_cvbs_feed_flush\(", loop)[-1] == \
+        "++empties >= SB_N / 4u && rk_cvbs_feed_released() != fed"
+    assert loop.count("empties = 0") == 2
+    # the decoder's block map and the daemon's list hold every slot of the ring
+    ring, fifo = (int(re.search(rf"#define {n}\s+(\d+)u", DAEMON)[1]) for n in ("SB_N", "FEED_FIFO"))
+    demod = (ROOT / "device" / "rk_cvbs_demod.c").read_text(encoding="utf-8")
+    fmap = int(re.search(r"#define RK_FEED_MAP (\d+)u", demod)[1])
+    assert fifo > ring and fmap > ring and not fifo & (fifo - 1) and not fmap & (fmap - 1)
     assert "rk_cvbs_behind(" in loop
+
+
+SHED = r'''
+#include <assert.h>
+#include <pthread.h>
+#include <stdio.h>
+#include <time.h>
+#include "rk_cvbs_demod.c"
+static volatile int quit_, stuck = 1;
+static unsigned ends, whole, rows, broken;
+static void nap(long us) { struct timespec t = { 0, us * 1000l }; nanosleep(&t, 0); }
+static void w_wait(uint32_t *w, uint32_t seen) { (void)w; (void)seen; nap(50); }
+static void w_wake(uint32_t *w) { (void)w; }
+static void line(const struct rk_cvbs_line *l) { (void)l; while (stuck) nap(100); rows++; }
+static void end(const struct rk_cvbs_field_end *f) { ends++; if (f->rendered) { whole++; broken += rows < 150u; } rows = 0; }
+static void *work(void *a) { (void)a; rk_cvbs_decode_worker(&quit_); return 0; }
+enum { LEN = 976, LINES = 263 * 12 };
+static uint8_t fm[LEN * LINES];
+int main(void)
+{
+    for (unsigned i = 0; i < sizeof fm; i++) fm[i] = (uint8_t)(i % LEN < 72u ? -80 : i % LEN < 145u ? -30 : 40);
+    static fm_cvbs_demod_t d;
+    fm_cvbs_init(&d, 15360000u, 0);
+    rk_cvbs_set_line_sink(line);
+    rk_cvbs_set_field_end(end);
+    assert(!rk_cvbs_decode_async(2, w_wait, w_wake));
+    rk_cvbs_set_nonblocking(1);
+    pthread_t t;
+    pthread_create(&t, 0, work, 0);
+    /* drawing hangs on its first line; the sync gets through ten fields all the same */
+    const unsigned blk = 8160u;
+    unsigned n = 0, total = sizeof fm / blk;
+    for (; n < total; n++) {
+        rk_cvbs_set_load(n > 60u ? 2 : 0);
+        rk_cvbs_feed(&d, fm + n * blk, blk, !n, 0);
+        if (n + 1u - rk_cvbs_feed_released() > 88u) rk_cvbs_decode_cancel();
+        if (n == 110u) { assert(!ends && d.frames_completed >= 2); stuck = 0; }
+    }
+    rk_cvbs_decode_drain();
+    assert(d.frames_completed >= 9 && ends == (unsigned)d.frames_completed);     /* every field counted */
+    assert(!broken);                          /* a field shown is whole */
+    assert(rk_cvbs_fields_skipped() + 3u >= (unsigned)d.frames_completed);   /* load 2: none drawn after two in a row either */
+    quit_ = 1;
+    pthread_join(t, 0);
+    puts("OK");
+}
+'''
+
+
+def test_the_sync_goes_on_when_drawing_stands_still(tmp_path):
+    out = run(tmp_path, SHED)
+    assert "OK" in out
 
 
 def test_a_burst_that_clears_quickly_sheds_nothing(tmp_path):
@@ -119,7 +185,9 @@ int main(void)
     assert(rk_cvbs_behind(5000u, 19u, 48u, 17u, 25000u, 12000u));
     assert(rk_cvbs_behind(0u, 19u, 48u, 17u, 50000u, 12000u));     /* a slow decoder */
     assert(rk_cvbs_behind(0u, 19u, 48u, 17u, 0u, 12000u));         /* its rate not known yet */
-    assert(rk_cvbs_behind(12001u, 0u, 48u, 17u, 25000u, 12000u));
+    assert(rk_cvbs_behind(12001u, 0u, 48u, 17u, 25000u, 12000u) == 1);
+    assert(rk_cvbs_behind(24001u, 0u, 48u, 17u, 25000u, 12000u) == 2);  /* drawing piles up */
+    assert(rk_cvbs_behind(0u, 48u, 48u, 17u, 60000u, 12000u) == 1);     /* the sync does: the floor holds */
     assert(rk_cvbs_behind(0u, 37u, 48u, 17u, 1000u, 12000u));      /* the ring nearly full */
     puts("OK");
 }

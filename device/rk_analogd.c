@@ -561,8 +561,10 @@ static u32 g_gateb_cfg;        /* <ipc>/gateb: 1 = arm gate B after a tune (stop
  * same 2.5 MB RAM as separate buffers, zero-copy when a full block lands in one URB). */
 #define CAP_URBS   32u
 #define SB_BYTES   RK_FM_BLOCK_MAX
-#define SB_N       48u                    /* ~26 ms at 8 KiB, ~51 ms at 16 KiB */
-#define SB_POOL    (CAP_URBS + SB_N)      /* 80 shared slots: 32 in USB + up to 48 in FM ring */
+#define SB_N       96u                    /* ~51 ms at 8 KiB, ~102 ms at 16 KiB: a line keeps its
+                                           * block until it is drawn, and nothing waits for that */
+#define SB_HELD_MAX (SB_N - 8u)           /* of them under lines still to be drawn */
+#define SB_POOL    (CAP_URBS + SB_N)      /* 128 shared slots: 32 in USB + up to 96 in FM ring */
 static u32 g_stream_modes;
 static inline u32 ld_acq(const u32 *p) { return __atomic_load_n(p, __ATOMIC_ACQUIRE); }
 static int g_usb_kib = 16;       /* set-usb-blocks 4|8|16 (G3 menu): each halving doubles the block rate */
@@ -1468,10 +1470,10 @@ static int cap_read_exact(struct cap_reader *reader, void *buffer, u32 left, u64
     return 0;
 }
 
-/* Every USB block reaches the decoder. With the ring full the reader waits for it: the blocks stay
- * in the URBs meanwhile (another CAP_URBS of them), and the decoder catches up by drawing fewer
- * fields (rk_cvbs_behind), never by leaving samples out. The waiting time moves the response's
- * deadline. 0: no room within a second, the decoder is stuck or stopping. */
+/* Every USB block reaches the decoder. The sync stage never waits for the drawing (SB_HELD_MAX), so
+ * the ring is full only when its thread does not get to run at all. The blocks then stay in the
+ * URBs (another CAP_URBS of them) instead of being dropped. The time moves the response's deadline.
+ * 0: no room within a second, the decoder is stuck or stopping. */
 #define RING_WAIT_MS 1000u
 static int ring_room(u64 *deadline)
 {
@@ -1999,7 +2001,7 @@ static void usb_late_add(u64 first_sample, u64 rx_us, int restart)
  * the decoder has released it: g_sr trails this thread's cursor by the line in progress and the
  * queued lines. When the stream stops and everything is consumed, the line in progress is ended
  * (rk_cvbs_feed_flush) so every slot returns. */
-#define FEED_FIFO 64u                      /* > SB_N: one entry per fed, unreleased block */
+#define FEED_FIFO 128u                     /* > SB_N: one entry per fed, unreleased block */
 static u32 g_feed_slot[FEED_FIFO];         /* ring index of fed block k (k % FEED_FIFO) */
 
 static void direct_release(u32 fed, u32 rd)
@@ -2069,7 +2071,7 @@ static void demod_main(void)
     u32 cur_req = 0, rd = g_sr, epoch = 0;
     int pend_begin = 1;
     u32 pend_gap = 0;
-    u32 fed = rk_cvbs_feed_count();
+    u32 fed = rk_cvbs_feed_count(), empties = 0u;
     unsigned line_mean_ns = 0;
     rt_self();
     rk_beam_skew_init(&g_beam_skew, 0);
@@ -2128,16 +2130,18 @@ static void demod_main(void)
         if (h[0] == SB_MAGIC && ns && ns <= SB_BYTES - SB_HDR) agc_block(h);
         if (h[0] != SB_MAGIC || (h[7] & 0xffu) != RK_FMT_FM_S8 || !ns || ns > SB_BYTES - SB_HDR ||
             ((h[7] >> 8) & 0xffu) != 1u) {
-            /* not ours (an empty block: the hook lost its window, a gap anyway): the line in
-             * progress ends here, or it keeps its slot and every block after it in the ring;
-             * with a run of empties (CP Fusion overruns) the ring filled and the reader dropped
-             * every block after (st_drops == st_usb_blocks, on actual Raven hardware) */
-            if (rk_cvbs_feed_released() != fed) {
+            /* not ours (an empty block: the hook lost its window). The next good block shows the
+             * gap, and the sync goes on behind it. In a long run of them (CP Fusion overruns) the
+             * line in progress must end, or it keeps its slot and every block after it in the ring:
+             * that filled and every block after was dropped (st_drops == st_usb_blocks, on actual
+             * Raven hardware) */
+            if (++empties >= SB_N / 4u && rk_cvbs_feed_released() != fed) {
                 rk_cvbs_feed_flush(&g_demod);
                 pend_begin = 1;
             }
             continue;
         }
+        empties = 0;
         /* A new rate can restart at any absolute index, even next_abs. */
         u32 generation = ld_acq(&g_sampling_epoch);
         if (generation != epoch) {
@@ -2190,9 +2194,9 @@ static void demod_main(void)
         }
         int begin = pend_begin;
         u32 gap = begin ? 0u : pend_gap;
-        if (begin || gap) rk_cvbs_decode_drain();   /* the sink's beam state is ours again */
         /* after a gap the field goes on: beam_offer_row fills in the missing rows */
         if (begin) {
+            rk_cvbs_decode_drain();   /* the sink's beam state is ours again */
             rk_beam_rate_reset(&g_beam_rate);
             beam_break_field();
         }
@@ -2217,6 +2221,9 @@ static void demod_main(void)
             rk_preview_feed(&g_preview, b + SB_HDR, ns, ld_acq(&g_disp_epoch), t0, begin);
         int f = rk_cvbs_feed(&g_demod, b + SB_HDR, ns, begin, gap);
         fed++;
+        /* Queued lines keep their blocks. With drawing this far behind their turn is over: they are
+         * dropped, not the blocks, which the sync has already read. So nothing waits for drawing. */
+        if (fed - rk_cvbs_feed_released() > SB_HELD_MAX) rk_cvbs_decode_cancel();
         pend_begin = 0;
         pend_gap = 0;
         demod_publish(f, 1u, rx_us);
@@ -2263,6 +2270,7 @@ static void stream_threads_start(void)
     rk_cvbs_set_clock(decoder_clock_us);
     rk_cvbs_set_release_wake(lq_rel_wake);
     if (g_decode_thread && rk_cvbs_decode_async(2, lq_wait, lq_wake) == 0) {
+        rk_cvbs_set_nonblocking(1);
         for (int k = 0; k < g_decode_thread; k++)
             thread_spawn(decode_main, g_decode_stack[k] + sizeof(g_decode_stack[k]));
     } else {
