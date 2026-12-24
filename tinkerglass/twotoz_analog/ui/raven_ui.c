@@ -421,7 +421,7 @@ void raven_draw_experimental(tg_ui *ui, const raven_model *m, int sel)
     const int detail960 = m->decode_width == 960 && !m->sampling;
     char resolution[32];
     snprintf(resolution, sizeof resolution, "%d px%s", m->decode_width,
-             detail960 ? " (Detail)" : m->decode_width == 640 ? " (Standard)" :
+             detail960 ? " (Detail)" :
              m->decode_width > 1280 && (m->hires_saver & 1) ? " (runs 1280)" : "");
     row(ui, MENU_X, y, MENU_W, ROW_H, "Resolution", resolution,
         ROW_CHOICE, sel == RAVEN_EXP_RESOLUTION, RV_TEXT); y += ROW_H;

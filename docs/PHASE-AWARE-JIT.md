@@ -71,7 +71,7 @@ lead from an overlapping twelve-field window. Subtract the estimated phase
 travel while returning from the applied trim to the filtered camera rate.
 Use a ±75 µs deadband on the predicted residual. On G3, **Receiver > Experimental >
 Scanout margin** sets the PhaseLock target floor from 0.4 to 1.2 ms in 0.2 ms
-steps (default 1.2 ms, `scanout_us` in `analog.conf`). Changes apply live.
+steps (default 0.8 ms, `scanout_us` in `analog.conf`). Changes apply live.
 At 0.4 and 0.6 ms the pre-write guard is 350 and 450 µs respectively.
 Other settings keep 600 µs. The post-flush threshold stays at 250 µs.
 Smaller margins can leave some rows a refresh behind. Three late fields in twelve add margin
@@ -114,7 +114,7 @@ VSync for three periods the front is given up too: stripes need an edge from
 the last two, so the picture would stand still.
 
 **Receiver > Experimental > Sync trim** (`phaselock_ppm` in `analog.conf`)
-is the largest panel clock trim: 100 to 300 ppm in steps of 25 (default 200 ppm). More
+is the largest panel clock trim: 100 to 300 ppm in steps of 25 (default 250 ppm). More
 trim settles the phase sooner. The PLL fraction can limit it further. The slew
 stays 1 ppm a refresh.
 

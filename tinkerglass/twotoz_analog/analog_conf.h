@@ -145,8 +145,8 @@ typedef struct {
     int sampling;     /* 0 Standard, 1 High, 2 Full. Saved even at 10 MHz. */
     int decode_width; /* G3, applied when opening Analog */
     int hires_saver;  /* RK_HIRES_*: less decoder work from 1280 pixels up, applied when opening Analog */
-    int margin_us;  /* PhaseLock scanout target, 400..1200 us */
-    int lock_ppm;   /* experimental: PhaseLock's largest panel clock trim, 100..300 ppm (default 200) */
+    int margin_us;  /* PhaseLock scanout target, 400..1200 us (default 800) */
+    int lock_ppm;   /* experimental: PhaseLock's largest panel clock trim, 100..300 ppm (default 250) */
 } rk_conf_t;
 
 enum { RK_LAT_DOUBLE = 0, RK_LAT_GENLOCK = 1, RK_LAT_BEAM = 2, RK_LAT_JIT = 3,
@@ -236,9 +236,11 @@ static inline int rk_usb_kib_next(int kib, int dir)
     return kib == 16 ? 8 : kib == 8 ? 4 : 16;
 }
 
+#define RK_MARGIN_DEFAULT_US 800
+
 static inline int rk_margin_normalize(int us)
 {
-    return us >= 400 && us <= 1200 && us % 200 == 0 ? us : 1200;
+    return us >= 400 && us <= 1200 && us % 200 == 0 ? us : RK_MARGIN_DEFAULT_US;
 }
 
 static inline int rk_margin_next(int us, int dir)
@@ -247,12 +249,12 @@ static inline int rk_margin_next(int us, int dir)
     return us < 400 ? 1200 : us > 1200 ? 400 : us;
 }
 
-#define RK_LOCK_PPM_DEFAULT 200
+#define RK_LOCK_PPM_DEFAULT 250
 #define RK_LOCK_PPM_MIN  100
 #define RK_LOCK_PPM_MAX  300
 #define RK_LOCK_PPM_STEP 25
 
-/* On the 25 ppm grid; anything out of range is the default. */
+/* On the 25 ppm grid; anything out of range is the minimum. */
 static inline int rk_lock_ppm_normalize(int ppm)
 {
     if (ppm < RK_LOCK_PPM_MIN || ppm > RK_LOCK_PPM_MAX) return RK_LOCK_PPM_MIN;
@@ -264,6 +266,18 @@ static inline int rk_lock_ppm_next(int ppm, int dir)
     ppm = rk_lock_ppm_normalize(ppm) + (dir < 0 ? -RK_LOCK_PPM_STEP : RK_LOCK_PPM_STEP);
     return ppm < RK_LOCK_PPM_MIN ? RK_LOCK_PPM_MAX : ppm > RK_LOCK_PPM_MAX ? RK_LOCK_PPM_MIN : ppm;
 }
+
+#ifdef RK_N3
+#define RK_WIDTH_DEFAULT 640
+#else
+#define RK_WIDTH_DEFAULT 960    /* with Standard sampling: the Detail preset */
+#endif
+
+/* Raise this when the defaults of sync trim, USB blocks, scanout margin, sampling or resolution
+ * change. A file saved under an older number gets the new defaults for those five after the update;
+ * every other setting is kept, and so is what the user picks afterwards.
+ * 1: v0.1.12, 250 ppm, 16 KiB, 0.8 ms, Standard sampling, 960 px Detail. */
+#define RK_CONF_DEFAULTS 1
 
 static inline const char *rk_rf_bw_name(int rf_bw)
 {
@@ -461,10 +475,11 @@ static inline void rk_conf_parse(rk_conf_t *c, const char *text)
     c->smooth_scaling = 0;
     c->deinterlace = 0;
     c->sampling = 0;
-    c->decode_width = 640;
+    c->decode_width = RK_WIDTH_DEFAULT;
     c->hires_saver = RK_HIRES_OFF;
-    c->margin_us = 1200;
+    c->margin_us = RK_MARGIN_DEFAULT_US;
     if (!text) return;
+    const char *tuned = rk_kv_int(text, "defaults", 0) >= RK_CONF_DEFAULTS ? text : "";
 
     const char *b = rk_kv_find(text, "band");
     if (b) {
@@ -506,16 +521,16 @@ static inline void rk_conf_parse(rk_conf_t *c, const char *text)
     if (rbw && !strncmp(rbw, "10", 2)) c->rf_bw = 0;
     int ll = rk_kv_int(text, "low_latency", RK_LAT_PHASELOCK);
     c->low_latency = rk_latency_normalize(ll);
-    c->lock_ppm = rk_lock_ppm_normalize(rk_kv_int(text, "phaselock_ppm", RK_LOCK_PPM_DEFAULT));
-    c->usb_kib = rk_usb_kib_normalize(rk_kv_int(text, "usb_kib", 16));
+    c->lock_ppm = rk_lock_ppm_normalize(rk_kv_int(tuned, "phaselock_ppm", RK_LOCK_PPM_DEFAULT));
+    c->usb_kib = rk_usb_kib_normalize(rk_kv_int(tuned, "usb_kib", 16));
 #ifndef RK_N3
     c->smooth_scaling = rk_kv_int(text, "smooth_scaling", 0) == 1;
     c->deinterlace = rk_kv_int(text, "deinterlace", 0) == 1;
-    c->sampling = rk_sampling_normalize(rk_kv_int(text, "sampling", 0));
-    c->decode_width = rk_sampling_width(c->sampling, rk_kv_int(text, "decode_width", 640), 0);
+    c->sampling = rk_sampling_normalize(rk_kv_int(tuned, "sampling", 0));
+    c->decode_width = rk_sampling_width(c->sampling, rk_kv_int(tuned, "decode_width", RK_WIDTH_DEFAULT), 0);
     c->hires_saver = rk_hires_normalize(rk_kv_int(text, "hires_saver", 0));
 #endif
-    c->margin_us = rk_margin_normalize(rk_kv_int(text, "scanout_us", 1200));
+    c->margin_us = rk_margin_normalize(rk_kv_int(tuned, "scanout_us", RK_MARGIN_DEFAULT_US));
 }
 
 static inline int rk_conf_load(rk_conf_t *c)
@@ -543,7 +558,7 @@ static inline int rk_conf_save(const rk_conf_t *c)
     const char *std_str = c->std == 2 ? "pal" : (c->std == 1 ? "ntsc" : "auto");
     int len = snprintf(buf, sizeof buf,
         "mode=1\nband=%c\nchannel=%d\nfreq_mhz=%d\nlocked=%d\nrf_assist=%d\nstd=%s\nscan_all=%d\ntopbar=%s\nosd_mode=%s\naspect=%s\n"
-        "picture=%s\nrf_bw=%s\nlow_latency=%d\nphaselock_ppm=%d\nusb_kib=%d\nscanout_us=%d\ndecode_width=%d\nsampling=%d\ndeinterlace=%d\nhires_saver=%d\nsmooth_scaling=%d\n",
+        "picture=%s\nrf_bw=%s\nlow_latency=%d\nphaselock_ppm=%d\nusb_kib=%d\nscanout_us=%d\ndecode_width=%d\nsampling=%d\ndeinterlace=%d\nhires_saver=%d\nsmooth_scaling=%d\ndefaults=%d\n",
         RK_BAND_LETTERS[b], ch, freq, c->locked ? 1 : 0,
         c->rf_assist ? 1 : 0, std_str, c->scan_all ? 1 : 0,
         c->topbar == 0 ? "off" : c->topbar == 1 ? "auto" : c->topbar == 3 ? "rapid" : "on",
@@ -553,7 +568,7 @@ static inline int rk_conf_save(const rk_conf_t *c)
         rk_latency_normalize(c->low_latency), rk_lock_ppm_normalize(c->lock_ppm),
         rk_usb_kib_normalize(c->usb_kib), rk_margin_normalize(c->margin_us),
         rk_sampling_width(c->sampling, c->decode_width, 0), rk_sampling_normalize(c->sampling), !!c->deinterlace,
-        rk_hires_normalize(c->hires_saver), !!c->smooth_scaling);
+        rk_hires_normalize(c->hires_saver), !!c->smooth_scaling, RK_CONF_DEFAULTS);
     int rc = (len > 0 && (size_t)len < sizeof buf) ? rk_write_atomic(path, buf, (size_t)len) : -1;
 #ifndef _WIN32
     if (lfd >= 0) close(lfd);

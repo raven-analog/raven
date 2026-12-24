@@ -33,7 +33,7 @@ def test_session_comparison(tmp_path):
 #include "analog_conf.h"
 int main(void) {
     rk_conf_t a, b;
-    rk_conf_parse(&a, "rf_bw=20\n"); a.rf_bw = 1; b = a;
+    rk_conf_parse(&a, "rf_bw=20\n"); a.rf_bw = 1; a.decode_width = 640; b = a;
     assert(rk_session_same(&a, &b));
     assert(!a.smooth_scaling);
     b.smooth_scaling = 1; b.decode_width = 960;
@@ -97,7 +97,8 @@ static void vm_close(struct view_menu *vm) { vm->open = 0; vm->screen = VM_SCR_M
 """ + exp + leave + r"""
 static struct view_menu fresh(void) {
     struct view_menu vm; memset(&vm, 0, sizeof vm);
-    rk_conf_parse(&vm.conf, ""); vm.running = vm.conf; vm.can_restart = 1;
+    rk_conf_parse(&vm.conf, ""); vm.conf.decode_width = 640;   /* not the Detail preset */
+    vm.running = vm.conf; vm.can_restart = 1;
     vm.m.decode_width = vm.conf.decode_width; vm.open = 1; vm.screen = VM_SCR_EXP;
     return vm;
 }
