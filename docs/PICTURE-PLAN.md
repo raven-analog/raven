@@ -131,8 +131,8 @@ lines instead of 480.
   in every line-mode stripe. Measured on the series start, not on the decoder's own row count,
   so it also corrects how the line counter assigns rows after a V-sync (the second field comes
   in through the 263-line wrap, ~0.78 rows off instead of 0.5).
-- **Scaler (viewer).** The scaler draws each field a quarter line down or up (luma; chroma rows
-  stay) and interpolates with Catmull-Rom cubic, vertical on quarter phases (1/128) and
+- **Scaler (viewer).** The scaler draws each field a quarter line down or up (chroma: one of
+  the two fields by a quarter chroma row, since v0.1.14) and interpolates with Catmull-Rom cubic, vertical on quarter phases (1/128) and
   horizontal (1/64, the 3x path at weights 5, 50, 21, 2), in NEON with a matching C path
   (host/tests/picture.c, also under qemu-aarch64 in CI). Line mode clamps the taps to its
   8-row stripe, as before.

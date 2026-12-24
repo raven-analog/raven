@@ -156,7 +156,8 @@ preference survives the fallback.
 
 Adaptive deinterlacing is off by default. It reuses opposite-field luma
 only in live bilinear stripes after both parities repeat with stable
-16-pixel groups. The older lines are about 16.7 ms (NTSC) or 20 ms (PAL)
+16-pixel groups. 960 Detail always uses it, with groups of 8 pixels that differ
+by 8 (clean) to 12 (noisy) levels on average. The older lines are about 16.7 ms (NTSC) or 20 ms (PAL)
 old. Check fine stationary lines, fast pans, alternating patterns, broken
 sync, progressive sources and retunes for combing and ghosts. Chroma,
 whole-field presentation and urgent causal stripes stay single-field.

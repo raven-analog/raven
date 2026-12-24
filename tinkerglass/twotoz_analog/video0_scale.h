@@ -291,8 +291,14 @@ static inline void v0_detail_k(const uint8_t *in, uint8_t *out, unsigned floor_v
 
 /* Field parity (docs/PICTURE-PLAN.md): where the field being scaled sits, in quarter field lines
  * (+ lower), from the decoder. Interlaced fields are drawn a quarter line down and up, so the
- * two land half a field line apart, as they were filmed. Chroma rows are left in place. */
+ * two land half a field line apart, as they were filmed. That is a quarter of a chroma row: one of
+ * the two fields moves by it, the other stays (left in place, the colour hopped 2 panel rows). */
 static int v0_vshift;
+static inline int v0_field_shift(unsigned uv)
+{
+    const int shift = v0_vshift < -3 ? -3 : v0_vshift > 3 ? 3 : v0_vshift;
+    return uv ? (shift + 5) / 2 - 2 : shift;         /* half of it, rounded up */
+}
 
 /* Field-scoped 4-row horizontal cubic cache: preserves horizontally-filtered rows across
  * streaming stripe calls of the same field (keyed by plane, source generation, geometry,
@@ -329,7 +335,7 @@ static inline void v0_resample_cached(const struct v0_filter *f, const uint8_t *
     /* sharpening: full on a clean field, none from half the picture level up */
     const unsigned pq = v0_pq_level < 128u ? v0_pq_level : 128u;
     const unsigned d_floor = 3u + pq / 32u, d_cap = 12u * (128u - pq) / 128u;
-    const int shift = uv ? 0 : v0_vshift < -3 ? -3 : v0_vshift > 3 ? 3 : v0_vshift;
+    const int shift = v0_field_shift(uv);
     uint8_t (*cache)[1920] = local_cache;
     unsigned *tag = local_tag;
     if (rc) {
@@ -1340,32 +1346,37 @@ static inline const uint8_t *v0_fine_source(const struct v0_bilinear_map *map, s
     return rows->narrow[r & 3u];
 }
 
-/* v0_history_put for a source row. still: per 8 pixels. */
-static inline void v0_fine_history(struct v0_history_line *l, uint32_t gen, const uint8_t *src, unsigned width)
+/* v0_history_put for a source row. still: per 8 pixels, where they differ by no more than limit
+ * together. The largest step of the eight took noise and dot crawl for motion in a third of a picture
+ * that stood still: sharp edges there hopped 1 to 2 panel rows with every field. */
+static inline unsigned v0_fine_limit(unsigned level) { return 64u + (level < 256u ? level : 256u) / 8u; }
+static inline void v0_fine_history(struct v0_history_line *l, uint32_t gen, const uint8_t *src, unsigned width,
+                                   unsigned limit)
 {
     if (l->valid && l->field == gen) return;
     if (l->valid && gen - l->field == 2u) {
         unsigned x = 0;
 #ifdef __aarch64__
-        const uint8x8_t limit = vdup_n_u8(10);
+        const uint16x8_t most = vdupq_n_u16((uint16_t)limit);
         for (; x + 64u <= width; x += 64u) {
             uint8x16_t y[4], d[4];
             for (unsigned i = 0; i < 4u; ++i) y[i] = vld1q_u8(src+x+16u*i);
             for (unsigned i = 0; i < 4u; ++i) d[i] = vabdq_u8(y[i], vld1q_u8(l->y+x+16u*i));
-            const uint8x16_t m = vpmaxq_u8(vpmaxq_u8(d[0], d[1]), vpmaxq_u8(d[2], d[3]));
-            vst1_u8(l->still+x/8u, vcle_u8(vpmax_u8(vget_low_u8(m), vget_high_u8(m)), limit));
+            const uint16x8_t m = vpaddq_u16(vpaddq_u16(vpaddlq_u8(d[0]), vpaddlq_u8(d[1])),
+                                            vpaddq_u16(vpaddlq_u8(d[2]), vpaddlq_u8(d[3])));
+            vst1_u8(l->still+x/8u, vmovn_u16(vcleq_u16(m, most)));
             for (unsigned i = 0; i < 4u; ++i) vst1q_u8(l->y+x+16u*i, y[i]);
         }
         for (; x < width; x += 8u) {
             const uint8x8_t y = vld1_u8(src+x);
-            l->still[x/8u] = vmaxv_u8(vabd_u8(y, vld1_u8(l->y+x))) <= 10u ? 255 : 0;
+            l->still[x/8u] = vaddlv_u8(vabd_u8(y, vld1_u8(l->y+x))) <= limit ? 255 : 0;
             vst1_u8(l->y+x, y);
         }
 #else
         for (; x < width; x += 8u) {
-            int same = 1;
-            for (unsigned i = x; i < x+8u; ++i) same &= v0_step(src[i], l->y[i]) <= 10u;
-            l->still[x/8u] = same ? 255 : 0;
+            unsigned sum = 0;
+            for (unsigned i = x; i < x+8u; ++i) sum += v0_step(src[i], l->y[i]);
+            l->still[x/8u] = sum <= limit ? 255 : 0;
         }
         memcpy(l->y, src, width);
 #endif
@@ -1458,8 +1469,8 @@ static void v0_fine_vertical(const struct v0_bilinear_map *map, const uint8_t *s
         const unsigned parity = shift > 0, j = r + parity;
         struct v0_history_line *cur = hist->line[parity] + r;
         const struct v0_history_line *prev = hist->line[1u-parity] + j;
-        v0_fine_history(cur, gen, a, width);
-        v0_fine_history(cur+1, gen, b, width);
+        v0_fine_history(cur, gen, a, width, v0_fine_limit(level));
+        v0_fine_history(cur+1, gen, b, width, v0_fine_limit(level));
 #define V0_LAST_FIELD(l) ((l)->valid && gen - (l)->field == 1u)
         if (V0_LAST_FIELD(prev)) {
             mid = prev->y;
@@ -1542,7 +1553,7 @@ static inline void v0_resample_bilinear_with_cache(unsigned out_width, const uin
     if (!src_base || !height || top >= bottom) return;
     const uint16_t *xq = map && map->width == out_width ? (uv ? map->uv_q : map->y_q) : NULL;
     unsigned max_row = avail_end && avail_end < height ? avail_end : height;
-    const int shift = uv ? 0 : (v0_vshift < -3 ? -3 : (v0_vshift > 3 ? 3 : v0_vshift));
+    const int shift = v0_field_shift(uv);
     unsigned panel = 1080u >> uv, pad = (1920u - out_width) / 2u;
     struct v0_bilinear_rows local_rows;
     struct v0_bilinear_rows *rows = &local_rows;
@@ -1707,7 +1718,7 @@ static inline void v0_resample_causal(unsigned width, const uint8_t *src,
     if (!src || !width || width > 1920u || (width & 1u) || first >= end ||
         end > height || top >= bottom) return;
     unsigned panel = 1080u >> uv, pad = (1920u - width) / 2u;
-    int shift = uv ? 0 : (v0_vshift < -3 ? -3 : (v0_vshift > 3 ? 3 : v0_vshift));
+    const int shift = v0_field_shift(uv);
     uint8_t cached[1920], overlay[1920];
     unsigned last = UINT32_MAX;
     for (unsigned y = top; y < bottom; ++y) {
