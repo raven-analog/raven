@@ -1,5 +1,5 @@
 /*
- * core.menu, launch-only — starts Raven's apps for the ANALOG entry, adds nothing to DJI's menus.
+ * core.menu, launch-only — starts Raven's apps for the Analog entry, adds nothing to DJI's menus.
  *
  * Derived from tinkerglass' device/core/menu/menu.c (commit 8c953eb, AGPL-3.0-or-later,
  * Copyright Zuim and contributors; based on natartos' menu framework, Copyright grom-labs).
@@ -8,7 +8,7 @@
  * exactly as tinkerglass' menu tap does: fork/exec (no shell), in its own session, without our
  * LD_PRELOAD, with TG_MOD_ID / TG_RUN_DIR / TG_DATA_DIR / TG_CONFIG_FILE / TG_RUN_ROOT set, in the
  * UI's SELinux domain. The More-menu injection (MxBindableAbstractMenu_Reload) is gone: the only
- * thing Raven adds to DJI's menus is ANALOG in Select Aircraft (the mod's own preload).
+ * thing Raven adds to DJI's menus is Analog in Select Aircraft (the mod's own preload).
  *
  *   menu file line: <id>\t<priority>\t<label>\t<subtitle>\t<icon>\t<run>\t<args>
  *

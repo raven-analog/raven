@@ -186,7 +186,7 @@ Each step has a stop criterion; do not continue past a failed one.
 4. **Fusion on the CP (four-chain via the loader patch; two-lane draft retained as stock
    fallback).** Done in the live bench bring-up below: CP job under the per-subframe budget
    with a real VTX, picture on the canvas.
-5. **Native presentation.** `ANALOG` in the N3 `libew_gls` menu (`0900` auto-object
+5. **Native presentation.** `Analog` in the N3 `libew_gls` menu (`0900` auto-object
    `0x640c730`) and the `VIDEO0` plane on `zv300`. Stop: analog under the DJI OSD, stock
    digital restored on exit.
 6. **Band 4 expansion.** Done on paper: the check word, the eight sites and their stock

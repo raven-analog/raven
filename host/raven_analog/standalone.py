@@ -242,7 +242,7 @@ def ram_descriptor(d: dict, root: str) -> dict:
 
 def menu_text(manifests: list[dict]) -> str:
     """The launch table core.menu reads: id, priority, label, subtitle, icon, run, args. Raven's
-    launch-only core.menu shows none of these in DJI's menus; the ANALOG entry starts them."""
+    launch-only core.menu shows none of these in DJI's menus; the Analog entry starts them."""
     clean = lambda s: re.sub(r"[\t\r\n]", " ", s or "").strip()
     rows = []
     for m in manifests:

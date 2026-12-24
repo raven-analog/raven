@@ -11,7 +11,7 @@
 
 <p align="center">
   <b>5.8 GHz analog on the receiver already in your goggles.</b><br>
-  Open <b>ANALOG</b> in <i>Select Aircraft</i>, press <b>5D</b> for the menu. That's it.
+  Open <b>Analog</b> in <i>Select Aircraft</i>, press <b>5D</b> for the menu. That's it.
 </p>
 
 <br>
@@ -40,7 +40,7 @@ the picture in fixed-point NEON and put it straight on the video layer under the
 Plug the goggles into a computer, open the **[web flasher](https://github.com/raven-analog/raven-webflasher)**
 in Chrome or Edge, connect, and **Try in RAM** (gone after a reboot) or **Install** (starts at every
 power-on). Raven brings its own small runtime ([`standalone/`](standalone/README.md)): no mod loader
-needed, and the only thing it adds to DJI's menus is **ANALOG** in *Select Aircraft*.
+needed, and the only thing it adds to DJI's menus is **Analog** in *Select Aircraft*.
 
 - Use the web flasher on stock goggles. It refuses to install alongside another mod loader.
 - Already running TinkerGlass on Goggles 3 firmware 01.00.1600? Use the separate
