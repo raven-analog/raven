@@ -17,8 +17,13 @@ enum {
 
 #define DVR_NTSC_FPS_NUM    60000u
 #define DVR_NTSC_FPS_DEN    1001u
-#define DVR_PAL_FPS_NUM     50u
-#define DVR_PAL_FPS_DEN     1u
+/* Not 50/1: DJI's recorder looks the bitrate up under "res_WxH_fps_<fps * 100>" and lets a hit win
+ * over the bitrate asked for. 5000 is in its table (30 Mbit/s), 4999 and NTSC's 5994 are not. */
+#define DVR_PAL_FPS_NUM     49999u
+#define DVR_PAL_FPS_DEN     1000u
+/* DJI: 30 Mbit/s for 30 pictures a second. */
+#define DVR_BITRATE         24000000u
+#define DVR_DJI_BITRATE     30000000u
 #define DVR_DJI_DEFAULT_NUM 60u
 #define DVR_DJI_DEFAULT_DEN 1u
 
@@ -49,7 +54,8 @@ static inline int dvr_same_fps(uint32_t a_num, uint32_t a_den, uint32_t b_num, u
 static inline int dvr_is_ours_rate(uint32_t num, uint32_t den)
 {
     return (num == DVR_NTSC_FPS_NUM && den == DVR_NTSC_FPS_DEN) ||
-           (num == DVR_PAL_FPS_NUM && den == DVR_PAL_FPS_DEN);
+           (num == DVR_PAL_FPS_NUM && den == DVR_PAL_FPS_DEN) ||
+           (num == 50u && den == 1u);      /* Raven up to 0.1.14 */
 }
 
 /* Compute next recorder frame-rate adjustment (1 = set to *to_num / *to_den, 0 = leave untouched).

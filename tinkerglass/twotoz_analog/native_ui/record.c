@@ -24,11 +24,15 @@
 #include "dvr_timing.h"
 #include "record.h"
 #include "stock_ui.h"
+#ifdef __ANDROID__
+#include "dvr_full_rate.h"
+#endif
 
 enum { BY_QUICK_BAR = RECORD_BY_QUICK_BAR, BY_TOOL_BAR, BY_DEBUG_UI, BY_RC, BY_MOTOR_UP, BY_MOTOR_OFF };
 enum { IDLE = 1, STARTING, RECORDING, STOPPING };
 
-#define REC_PARAM_FPS    (1u << 6)
+#define REC_PARAM_FPS     (1u << 6)
+#define REC_PARAM_BITRATE (1u << 7)
 #define REC_SETTLE_MS    5000LL
 #define REC_RATE_TRIES   3
 #define REC_RATE_PAUSE   40   /* rounds (10 s) backoff after repeated failure */
@@ -40,7 +44,8 @@ typedef struct {
     uint32_t mask, id;
     uint8_t pad0[0x28];
     uint32_t fps_num, fps_den;   /* offset 0x30 */
-    uint8_t pad1[BGREC_PARAM_SIZE - 0x38];
+    uint32_t bitrate;            /* offset 0x38, bit/s */
+    uint8_t pad1[BGREC_PARAM_SIZE - 0x3c];
 } rec_param_t;
 _Static_assert(sizeof(rec_param_t) == BGREC_PARAM_SIZE, "rec_param_t must match 600 B ABI");
 
@@ -56,7 +61,7 @@ static struct {
 static pthread_mutex_t g_rate = PTHREAD_MUTEX_INITIALIZER;
 static struct {
     int (*get)(void *, void *), (*set)(void *, void *);
-    uint32_t num, den, dji_num, dji_den;
+    uint32_t num, den, bitrate, dji_num, dji_den, dji_bitrate;
     int known, lent, asked;
     int fails, pause;
 } P;
@@ -69,6 +74,7 @@ static char g_note[256];
 static struct {
     int64_t pending;
     int standard;
+    int panel_locked;
 } F;
 
 static int64_t rec_now_ms(void)
@@ -107,17 +113,17 @@ void record_invalidate_bg_cache(void)
         bgrec_cache_invalidate(&g_bgrec);
 }
 
-static int rate_io(void *rm, int set, uint32_t *num, uint32_t *den)
+static int rate_io(void *rm, int set, uint32_t *num, uint32_t *den, uint32_t *bitrate)
 {
     void *handle = rm ? *(void **)((uint8_t *)rm + RM_HANDLE) : NULL;
     if (!handle || !P.get || !P.set) return -1;
     rec_param_t p;
     memset(&p, 0, sizeof p);
-    p.mask = REC_PARAM_FPS;
+    p.mask = REC_PARAM_FPS | REC_PARAM_BITRATE;
     p.id = *(uint32_t *)((uint8_t *)rm + RM_ID);
-    if (set) { p.fps_num = *num; p.fps_den = *den; }
+    if (set) { p.fps_num = *num; p.fps_den = *den; p.bitrate = *bitrate; }
     int r = set ? P.set(handle, &p) : P.get(handle, &p);
-    if (!set && !r) { *num = p.fps_num; *den = p.fps_den; }
+    if (!set && !r) { *num = p.fps_num; *den = p.fps_den; *bitrate = p.bitrate; }
     return r;
 }
 
@@ -129,12 +135,12 @@ static void boot_id(char *b, size_t n)
     b[strcspn(b, "\r\n")] = 0;
 }
 
-static int note_write(uint32_t num, uint32_t den)
+static int note_write(uint32_t num, uint32_t den, uint32_t bitrate)
 {
     if (!g_note[0]) return -1;
     char boot[64], line[96], tmp[280];
     boot_id(boot, sizeof boot);
-    int n = snprintf(line, sizeof line, "%u %u %s\n", num, den, boot);
+    int n = snprintf(line, sizeof line, "%u %u %s %u\n", num, den, boot, bitrate);
     if (n <= 0 || n >= (int)sizeof line) return -1;
     snprintf(tmp, sizeof tmp, "%s.tmp", g_note);
     int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
@@ -145,18 +151,18 @@ static int note_write(uint32_t num, uint32_t den)
     return 0;
 }
 
-static int note_read(uint32_t *num, uint32_t *den)
+static int note_read(uint32_t *num, uint32_t *den, uint32_t *bitrate)
 {
     if (!g_note[0]) return 0;
     char boot[64], was[64];
-    uint32_t n = 0, d = 0;
+    uint32_t n = 0, d = 0, b = 0;
     FILE *f = fopen(g_note, "re");
     if (!f) return 0;
-    int ok = fscanf(f, "%u %u %63s", &n, &d, was) == 3 && n && d;
+    int ok = fscanf(f, "%u %u %63s %u", &n, &d, was, &b) >= 3 && n && d;
     fclose(f);
     boot_id(boot, sizeof boot);
     if (!ok || boot[0] == '?' || strcmp(was, boot)) return 0;
-    *num = n; *den = d;
+    *num = n; *den = d; *bitrate = b;
     return 1;
 }
 
@@ -164,13 +170,14 @@ static int note_read(uint32_t *num, uint32_t *den)
 static int rate_known(void *rm)
 {
     if (P.known) return 0;
-    if (rate_io(rm, 0, &P.num, &P.den)) return -1;
+    if (rate_io(rm, 0, &P.num, &P.den, &P.bitrate)) return -1;
     P.known = 1;
-    if (!P.asked) { P.asked = 1; note_read(&P.dji_num, &P.dji_den); }
+    if (!P.asked) { P.asked = 1; note_read(&P.dji_num, &P.dji_den, &P.dji_bitrate); }
     P.lent = dvr_is_ours_rate(P.num, P.den);
     if (P.den && !P.lent) {
         P.dji_num = P.num;
         P.dji_den = P.den;
+        P.dji_bitrate = P.bitrate;
         if (g_note[0]) unlink(g_note);
     }
     return 0;
@@ -186,20 +193,21 @@ static int rate_change(void *rm, int start, int standard, int idle, int pending)
         !dvr_select_rate(start, standard, idle, pending, P.dji_num, P.dji_den, P.num, P.den, &req_n, &req_d))
         return 0;
     if (!start && P.dji_den) { req_n = P.dji_num; req_d = P.dji_den; }
-    if (start && P.dji_den && note_write(P.dji_num, P.dji_den) < 0)
+    if (start && P.dji_den && note_write(P.dji_num, P.dji_den, P.dji_bitrate) < 0)
         TG_LOG(H, TG_WARN, "recording: could not persist DJI rate %u/%u", P.dji_num, P.dji_den);
 
-    int r = rate_io(rm, 1, &req_n, &req_d);
-    uint32_t app_n = 0, app_d = 0;
-    int got_back = (r == 0 && rate_io(rm, 0, &app_n, &app_d) == 0);
+    uint32_t req_b = start ? DVR_BITRATE : P.dji_bitrate ? P.dji_bitrate : DVR_DJI_BITRATE;
+    int r = rate_io(rm, 1, &req_n, &req_d, &req_b);
+    uint32_t app_n = 0, app_d = 0, app_b = 0;
+    int got_back = (r == 0 && rate_io(rm, 0, &app_n, &app_d, &app_b) == 0);
     int applied = got_back && dvr_same_fps(app_n, app_d, req_n, req_d);
     if (!r && (start ? applied : !dvr_is_ours_rate(app_n, app_d)))
         P.lent = start;
     if (!P.lent && g_note[0]) unlink(g_note);
     if (r == 0 && got_back)
         TG_LOG(H, applied ? TG_INFO : TG_WARN,
-               "recording: fps req %u/%u, applied %u/%u (was %u/%u)",
-               req_n, req_d, app_n, app_d, P.num, P.den);
+               "recording: fps req %u/%u, applied %u/%u (was %u/%u); bitrate req %u, applied %u (was %u)",
+               req_n, req_d, app_n, app_d, P.num, P.den, req_b, app_b, P.bitrate);
     else
         TG_LOG(H, TG_WARN, "recording: fps req %u/%u failed (%d, was %u/%u)",
                req_n, req_d, r, P.num, P.den);
@@ -292,6 +300,51 @@ void _ZN11GlassCoolie27handleRecordCaptureKeyEventEbh(void *self, _Bool long_pre
     if (!record_press(trigger, long_press) && real) real(self, long_press, trigger);
 }
 
+#ifdef __ANDROID__
+/* DJI's capture skips every second refresh without an aircraft (dvr_full_rate.h). While we record
+ * and the panel runs at the camera's rate, take them all; at 100 Hz DJI's half is the right one. */
+static void full_rate_step(int want)
+{
+    static struct dvr_wb wb = { .fd = -1 };
+    static uint64_t vtable;
+    static uint32_t off;
+    static int known, tries;
+    static int64_t next;
+    if (!want) {
+        tries = 0; next = 0;
+        if (wb.lent)
+            TG_LOG(H, TG_INFO, "recording: half capture rate %s", dvr_wb_set(&wb, 0) == 1 ? "restored" : "already back");
+        dvr_wb_forget(&wb);
+        return;
+    }
+    if (known < 0) return;
+    if (!known) {
+        known = dvr_wb_library(DVR_WB_PATH, &vtable, &off) == 0 ? 1 : -1;
+        if (known < 0) {
+            TG_LOG(H, TG_WARN, "recording: unknown capture library, DVR stays at half the panel rate");
+            return;
+        }
+    }
+    if (!wb.obj) {
+        const char *why = "service not found";
+        if (tries >= 5 || rec_now_ms() < next) return;
+        int pid = dvr_wb_pid(DVR_WB_SERVICE);
+        next = rec_now_ms() + 1000;
+        tries++;
+        if (!pid || dvr_wb_find(&wb, pid, DVR_WB_LIB, vtable, off, &why)) {
+            TG_LOG(H, TG_WARN, "recording: full capture rate, try %d: %s", tries, why);
+            return;
+        }
+    }
+    int r = dvr_wb_set(&wb, 1);   /* again when DJI re-applied its own choice */
+    if (r) TG_LOG(H, r > 0 ? TG_INFO : TG_WARN, "recording: %s", r > 0 ? "capturing every panel refresh" : "capture gone");
+}
+#else
+static void full_rate_step(int want) { (void)want; }
+#endif
+
+void record_panel_locked(int locked) { REC_STORE(F.panel_locked, locked); }
+
 void record_step(int analog, const char *status)
 {
     static int was_analog;
@@ -304,6 +357,10 @@ void record_step(int analog, const char *status)
 
     void *rm = manager_existing();
     if (rm) rate_step(rm);
+    if (P.set) {
+        int s = analog ? state_of(rm) : IDLE;
+        full_rate_step(REC_LOAD(F.panel_locked) && (s == STARTING || s == RECORDING));
+    }
 
     if (analog || !g_ours) return;
     g_ours = 0;
