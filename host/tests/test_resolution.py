@@ -316,7 +316,7 @@ static void smooth_scaling(void)
     uint8_t *dst[] = {out};
     unsigned half = 16;
 #define FINE(first, end, r, shift, gen, t) do { v0_bilinear_rows_reset(&rows); rows.level = noise; rows.history = history; \
-        v0_fine_vertical(&map, src, first, end, r, 240, shift, gen, t, dst, 1, 0, &rows); } while (0)
+        v0_fine_vertical(&map, src, first, end, r, 240, shift, gen, t, dst, 1, 0, 1440, &rows); } while (0)
     struct v0_history *history = NULL;
     unsigned noise = 0;
     v0_smooth = 1;
