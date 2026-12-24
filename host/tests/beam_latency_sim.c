@@ -111,7 +111,7 @@ static int v0_beam_front_active(const v0_buf_t *front, uint64_t push_us, uint32_
     return !queued_against(front, 0) && (returned != push_ret || edge_us > push_us);
 }
 
-struct v0_bilinear_rows { int unused; };
+struct v0_bilinear_rows { uint8_t *bars; };
 struct v0_bilinear_map { int unused; };
 static struct v0_bilinear_map v0_bilinear_filter_g;
 static unsigned v0_width = V0_PANEL_W;
@@ -121,6 +121,8 @@ static void v0_bilinear_rows_reset(struct v0_bilinear_rows *c) { (void)c; }
 #include "rk_canvas.h"
 static void v0_scale_nv12_span_bilinear_cached(const uint8_t *, const uint8_t *, unsigned, unsigned, unsigned,
     unsigned, unsigned, unsigned, unsigned, uint8_t *, uint8_t *, unsigned, struct v0_bilinear_rows *, uint32_t);
+static void v0_flush_rows(const uint8_t *p, unsigned stride, unsigned first, unsigned end, uint8_t *bars)
+{ (void)p; (void)stride; (void)first; (void)end; (void)bars; }
 #include "video0_beam.h"
 
 /* ---- parameters ---- */
