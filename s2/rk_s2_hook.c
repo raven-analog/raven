@@ -475,7 +475,8 @@ RK_COLD static uint32_t search_hold(uint32_t settle)
  * stalled the L1 core about once in 800 changes upstream; 12600 direct writes, no restart).
  * The external amplifiers (~18 dB) stay as the window opened them; the table alone covers 86 dB.
  * If the window is not one this can work in, or a bus does not answer, it leaves the gain
- * alone and reports itself off: rk_analogd's own loop takes over. */
+ * alone and reports why (RK_FG_WHY_*). A fresh stream then opens another window (fg_start), and
+ * every request looks again; rk_analogd's own loop takes over only when that does not help. */
 #ifndef RK_GAIN_BUS
 #define RK_GAIN_BUS          0u
 #define RK_GAIN_GO           0u
@@ -505,7 +506,8 @@ static struct {
 #else
     struct rk_fastgain g;
 #endif
-    uint32_t on, failed;        /* failed: a bus did not answer; off until the next fresh stream */
+    uint32_t on, known;         /* known: table, at and g belong to the window in word[] */
+    uint32_t why;               /* RK_FG_WHY_* while off */
     uint32_t word[4];           /* L1C_GAIN_WORD at the start: another value means another window */
     uint8_t  table[RK_FG_STEPS], at[4];
     int32_t  db;                /* the window's gain */
@@ -525,15 +527,19 @@ static int rf_write(uint32_t i, uint32_t word)
 }
 
 /* All four to g_fg.g.d steps down. The chip's page 0 first, as in the L1 core's own lists.
- * Returns 1 when every RFIC bus write acknowledged, 0 on timeout (disables fast gain cleanly). */
+ * A write that is not acknowledged is sent once more. Returns 0 when that fails too: off, and
+ * the next request tries again (fg_look). It stops there, so a dead bus costs two timeouts. */
 RK_COLD static int rf_gain_set(void)
 {
-    uint32_t ok = 1u;
     for (uint32_t i = 0; i < RK_GAIN_CHAINS; i++) {
-        if (!(i & 1u)) ok &= (uint32_t)rf_write(i, 0x7c00u);
-        ok &= (uint32_t)rf_write(i, RF_GAIN_REG(i) | g_fg.table[(int32_t)g_fg.at[i] + g_fg.g.d]);
+        const uint32_t gain = RF_GAIN_REG(i) | g_fg.table[(int32_t)g_fg.at[i] + g_fg.g.d];
+        if ((!(i & 1u) && !rf_write(i, 0x7c00u) && !rf_write(i, 0x7c00u)) ||
+            (!rf_write(i, gain) && !rf_write(i, gain))) {
+            g_fg.on = 0u;
+            g_fg.why = RK_FG_WHY_BUS;
+            return 0;
+        }
     }
-    if (!ok) { g_fg.failed = 1u; g_fg.on = 0u; return 0; }
     return 1;
 }
 
@@ -553,23 +559,34 @@ static inline uint32_t fg_ring_behind(uint32_t base, uint32_t ring_base, uint32_
 RK_COLD static void fg_look(uint32_t settle_samples)
 {
     if (RK_SEARCH_BR == 0u || RK_GAIN_CHAINS == 0u) { g_fg.on = 0u; return; }
-    uint32_t w[4], same = 1u, ok = REG32(RK_SEARCH_BR) == RK_SEARCH_HOLD;
+    uint32_t w[4], same = g_fg.known, amp = 1u, steps = 1u;
     for (uint32_t i = 0; i < RK_GAIN_CHAINS; i++) {
         w[i] = REG32(L1C_GAIN_WORD(i));
         same &= w[i] == g_fg.word[i];
-        ok &= (w[i] >> 6) & 1u & (((w[i] ^ w[0]) & 0x1f80u) == 0u);
+        amp &= (w[i] >> 6) & 1u;
+        steps &= ((w[i] ^ w[0]) & 0x1f80u) == 0u;
     }
-    if (!same) g_fg.failed = 0u;  /* new window: allow fast-gain recovery after a transient bus timeout */
-    if (g_fg.failed || (g_fg.on && same && ok)) return;
+    const uint32_t why = REG32(RK_SEARCH_BR) != RK_SEARCH_HOLD ? RK_FG_WHY_HOLD
+                       : !amp ? RK_FG_WHY_AMP : !steps ? RK_FG_WHY_STEPS : RK_FG_WHY_NONE;
+    if (g_fg.on && same && !why) return;
     g_fg.on = 0u;
+    g_fg.why = why;
+    if (why) return;
+    if (same) {                     /* a bus did not answer before: the same window, go on from there */
+        if (!rf_gain_set()) return;
+        g_fg.left = (int32_t)settle_samples;
+        g_fg.on = 1u;
+        return;
+    }
+    g_fg.known = 0u;
     const uint32_t t = REG32(L1C_GAIN_TABLE);
-    if (!ok || t < RK_GAIN_TABLE_MIN || t > RK_GAIN_TABLE_MAX || (t & 3u)) return;
+    if (t < RK_GAIN_TABLE_MIN || t > RK_GAIN_TABLE_MAX || (t & 3u)) { g_fg.why = RK_FG_WHY_TABLE; return; }
     int32_t lo = 0, hi = (int32_t)RK_FG_STEPS;
     for (uint32_t k = 0; k < RK_FG_STEPS; k++) g_fg.table[k] = (uint8_t)REG32(t + 4u * k);
     for (uint32_t i = 0; i < RK_GAIN_CHAINS; i++) {
         uint32_t k = 0u;
         while (k < RK_FG_STEPS && g_fg.table[k] != ((w[i] >> 17) & 0xffu)) k++;
-        if (k == RK_FG_STEPS) return;
+        if (k == RK_FG_STEPS) { g_fg.why = RK_FG_WHY_BYTE; return; }
         g_fg.at[i] = (uint8_t)k;
         g_fg.word[i] = w[i];
         if ((int32_t)k > lo) lo = (int32_t)k;
@@ -584,19 +601,32 @@ RK_COLD static void fg_look(uint32_t settle_samples)
 #endif
     g_fg.in = g_fg.db;
     g_fg.left = (int32_t)settle_samples;    /* only unread ring samples, never whole ring_n (17 ms) */
+    g_fg.known = 1u;
     g_fg.on = 1u;
     (void)rf_gain_set();            /* an earlier stream may have left the window at another gain */
 }
 
+/* A fresh stream, its window just open: the L1 core may still be setting the gain words, so look
+ * for up to 20 ms. 0: fast gain cannot work in this window. */
+RK_COLD static int fg_start(void)
+{
+    g_fg.on = g_fg.known = 0u;
+    for (uint32_t ms = 0;; ms++) {
+        fg_look(128u);
+        if (g_fg.on || ms >= 20u) return g_fg.on != 0u;
+        VTASK_DELAY(1);
+    }
+}
+
 /* A block of n input samples at level code lv was read up to byte rd_byte of the ring. Returns
- * the report byte for the block header (rk_blk_hdr cvr bits 24-31): 0 off, else bit 7 on and
- * bits 0-6 the samples' gain in dB + FG_GAIN_ZERO. */
+ * the report byte for the block header (rk_blk_hdr cvr bits 24-31): bit 7 on and bits 0-6 the
+ * samples' gain in dB + FG_GAIN_ZERO, or bit 7 off and RK_FG_WHY_*. */
 __attribute__((noinline))
 static uint32_t fg_block(uint32_t base, uint32_t ring_base, uint32_t ring_len, uint32_t rd_byte,
                          uint32_t sb, uint32_t lv, uint32_t n, uint32_t clip_cnt, uint32_t peak_mag,
                          uint32_t wide_rate)
 {
-    if (!g_fg.on) return 0u;
+    if (!g_fg.on) return g_fg.why;
     const uint32_t report = 0x80u | (uint32_t)((g_fg.in + FG_GAIN_ZERO) & 0x7f);
     if (g_fg.left > 0) { g_fg.left -= (int32_t)n; return report; }
     g_fg.in = g_fg.db - RK_FG_STEP_DB * g_fg.g.d;
@@ -612,7 +642,8 @@ static uint32_t fg_block(uint32_t base, uint32_t ring_base, uint32_t ring_len, u
     if (step != 0) {
         if (!rf_gain_set()) {
             g_fg.g.d -= step;       /* bus write failed: do not infer applied gain */
-            return 0u;
+            rk_smartgain_rebase_peaks(&g_fg.g, -step);
+            return g_fg.why;
         }
         /* the samples between the read and the write pointer were taken at the old gain */
         g_fg.left = (int32_t)fg_ring_behind(base, ring_base, ring_len, rd_byte, sb);
@@ -1230,21 +1261,33 @@ __attribute__((noinline)) static void run_iq_stream_blk(void *dev, uint32_t ant_
         g_prof.usb_cycles = 0u; g_prof.block_cycles_max = 0u;
         rk_cache_on();
         g_prof.cache_active = g_rk_cache_on;
-        rk_cal_align();
-        /* a window held from before the alignment keeps the old path modes for the whole
-         * stream (stale path modes can silence chains, upstream 4038b72): hold again in a fresh one */
-        if (g_search_held) { search_release(); (void)search_hold(1u); }
-        wait_active_rx_phase(900u);   /* N3: start in a STRONG window, not an AGC mute */
-        dump_arm_dst(base, ring_base, 0x00103100u, ring_len, 0x0fu, 0xffffu, 1u);
-        cursor.cycles = rk_dwt_cycles();
-        /* IQ8X4 is never streamed on trust: a rate or byte layout that is not IQ8X4 ends the
-         * request with RK_FM_STATUS_LAYOUT (rk_analogd retries) */
+        const uint32_t start_tick = XTASK_GET_TICK();
         uint32_t offset;
-        quad8_layout_why = 0xe0u;   /* stays if the byte check never ran: the rate never settled */
-        g_probe_observed = 0u;
-        g_probe_kbpms = 0u;
-        g_probe_outside = 0u;
-        unsigned stride = probe_quad_stride(base, ring_base, ring_len, g_prof.cpt, &offset);
+        unsigned stride;
+        for (;;) {
+            rk_cal_align();
+            /* a window held from before the alignment keeps the old path modes for the whole
+             * stream (stale path modes can silence chains, upstream 4038b72): hold again in a fresh one */
+            if (g_search_held) { search_release(); (void)search_hold(1u); }
+            wait_active_rx_phase(900u);   /* N3: start in a STRONG window, not an AGC mute */
+            dump_arm_dst(base, ring_base, 0x00103100u, ring_len, 0x0fu, 0xffffu, 1u);
+            cursor.cycles = rk_dwt_cycles();
+            /* IQ8X4 is never streamed on trust: a rate or byte layout that is not IQ8X4 ends the
+             * request with RK_FM_STATUS_LAYOUT (rk_analogd retries) */
+            quad8_layout_why = 0xe0u;   /* stays if the byte check never ran: the rate never settled */
+            g_probe_observed = 0u;
+            g_probe_kbpms = 0u;
+            g_probe_outside = 0u;
+            stride = probe_quad_stride(base, ring_base, ring_len, g_prof.cpt, &offset);
+            if (!stride || !fast || RK_GAIN_CHAINS == 0u) break;
+            /* Fast gain or another window: without it every gain change costs a new window. Only
+             * while there is time: rk_analogd gives the response 2 s (stream_request). */
+            const int ready = fg_start();
+            const uint32_t wr = REG32(base + 0x5cu) - ring_base;    /* it moved on meanwhile */
+            if (wr < ring_len) offset = wr;
+            if (ready || !g_search_held || XTASK_GET_TICK() - start_tick > 600u) break;
+            dump_stop(base);
+        }
         if (!stride) {
             /* bits 8-15 why (quad8_layout_why), 16-19 the stride the rate probe saw last, 20-23
              * log2 of the strongest lane's level: rk_analogd shows them */
@@ -1300,10 +1343,9 @@ __attribute__((noinline)) static void run_iq_stream_blk(void *dev, uint32_t ant_
     }
 
     if (fast) {
-        if (!resume) g_fg.on = g_fg.failed = 0u;
         fg_look(fg_ring_behind(base, ring_base, ring_len, rd_pos * sb, sb));
     } else {
-        g_fg.on = 0u;
+        g_fg.on = g_fg.known = g_fg.why = 0u;
     }
     uint8_t *out = g_rk_cache_on ? (uint8_t *)(uintptr_t)RK_OUT_CACHED_BASE : rk_stream_scratch();
     uint32_t ahead = 0u;    /* samples of the next block the CP already has (High and Full) */
@@ -1596,8 +1638,13 @@ RK_COLD static void rk_sdr_task(void *arg)
             continue;
         }
 
-        /* CMD_PROF_STATS between two stream windows keeps the session (and its counters) */
-        if (req->cmd != CMD_IQ_STREAM_BLK && req->cmd != CMD_PROF_STATS) rk_stream_park();
+        /* CMD_PROF_STATS between two stream windows keeps the session (and its counters). So do
+         * rk_analogd's gain writes on the G3: the new receive window has the same channel,
+         * bandwidth and path modes, the next request drops what the ring lost meanwhile, and if
+         * the DMA does not come back it ends in dma_failed and the one after starts over. */
+        if (req->cmd != CMD_IQ_STREAM_BLK && req->cmd != CMD_PROF_STATS &&
+            !(req->cmd == CMD_W32_BATCH && req->a1 == RK_W32_KEEP_STREAM && g_cfg.layout == LAYOUT_G3))
+            rk_stream_park();
 
         switch (req->cmd) {
         case CMD_PING: {

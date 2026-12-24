@@ -19,6 +19,7 @@ ROOT = Path(__file__).resolve().parents[2]
 S2 = ROOT / "s2"
 STANDARD, HIGH, FULL, STANDARD_20 = 0, 1, 2, 3
 KIB32, KIB16, KIB8, KIB4 = 0, 1, 2, 3
+STARTS = 6     # fresh windows of ~102 ms (the simulated search hold) until 600 ms are over
 CP = {STANDARD: 14000, STANDARD_20: 19500, HIGH: 19500, FULL: 12800}   # cycles per 1024 samples
 
 
@@ -53,13 +54,14 @@ def sim(tmp_path_factory):
                     f"-I{d}", f"-I{S2}", f"-I{S2 / 'demods' / 'fm_quad'}", "-o", str(exe),
                     str(ROOT / "host" / "tests" / "data" / "stream_loop_check.c")], check=True)
 
-    def run(rate, block, send, blocks=1500, jitter=40000):
-        out = subprocess.run([str(exe), *map(str, (rate, block, CP[rate], 7900, send, blocks, jitter))],
+    def run(rate, block, send, blocks=1500, jitter=40000, refuse=0, pause_us=0):
+        out = subprocess.run([str(exe), *map(str, (rate, block, CP[rate], 7900, send, blocks, jitter, refuse, pause_us))],
                              capture_output=True, text=True, timeout=60)
         assert out.returncode == 0, out.stdout + out.stderr
         got = dict(kv.split("=") for kv in out.stdout.split())
         assert got["bad"] == "0" and got["blank"] == "0" and got["restarts"] == "0", out.stdout
         assert int(got["blocks"]) >= blocks
+        assert got["windows"] == str(min(refuse + 1, STARTS) if refuse else 1), out.stdout
         return float(got["lost"].rstrip("%"))
     return run
 
@@ -79,3 +81,18 @@ def test_the_cp_works_through_the_usb_write(sim):
     assert sim(HIGH, KIB16, 216000) == 0
     assert sim(FULL, KIB16, 216000) < 15
     assert sim(FULL, KIB32, 280000) < 1
+
+
+def test_a_start_without_fast_gain_opens_another_window(sim):
+    """And still streams, every block right, when no window will do."""
+    for rate in CP:
+        assert sim(rate, KIB16, 20000, refuse=1) == 0
+    assert sim(STANDARD, KIB16, 20000, refuse=1000) == 0
+
+
+def test_a_gain_write_between_requests_does_not_start_the_stream_over(sim):
+    """The ring laps while rk_analogd's write is on the wire: a marked gap, no new start."""
+    for rate in CP:
+        for pause in (1000, 4000, 9000, 40000):
+            # 128 blocks of 16 KiB are 68 ms (Full), 102 (High) or 136 (Standard)
+            assert sim(rate, KIB16, 20000, pause_us=pause) < 100 * (pause + 4000) / (pause + 4000 + 66000)
