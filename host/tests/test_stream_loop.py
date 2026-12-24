@@ -164,7 +164,9 @@ int main(void)
     assert(!probe() && !g_probe_silent);
     for (unsigned i = 0; i < LEN / 2u; i++) ((int16_t *)ring)[i] = (int16_t)rnd(16);    /* silent IQ16 */
     assert(!probe() && !g_probe_silent);
-    for (unsigned i = 0; i < LEN; i++) b[i] = (i & 6u) == 6u ? 0 : (int8_t)rnd(30);     /* one antenna dead */
+    for (unsigned i = 0; i < LEN; i++) b[i] = (i & 6u) == 6u ? 0 : (int8_t)rnd(30);     /* one antenna still: no reason to wait */
+    assert(probe() && !g_probe_silent);
+    for (unsigned i = 0; i < LEN; i++) b[i] = (i & 6u) == 6u ? 40 : (int8_t)rnd(30);    /* one stuck far from zero */
     assert(!probe() && !g_probe_silent);
     puts("OK");
 }
@@ -182,8 +184,11 @@ def test_the_probe_takes_silence_but_no_wrong_layout(tmp_path):
     exe = tmp_path / ("t.exe" if sys.platform == "win32" else "t")
     target = "x86-windows-gnu" if sys.platform == "win32" else "x86-linux-musl"
     fm = S2 / "demods" / "fm_quad"
+    # the ARM kernels; the Windows linker wants them although nothing here calls them
+    (tmp_path / "stub.c").write_text("void quad8_iq(void) { __builtin_trap(); }\nvoid quad8_iq_avg(void) { __builtin_trap(); }\n",
+                                     encoding="utf-8")
     subprocess.run([sys.executable, "-m", "ziglang", "cc", "-target", target, "-O2", "-UNDEBUG", "-fno-strict-aliasing",
-                    f"-I{tmp_path}", f"-I{fm}", str(tmp_path / "t.c"), str(fm / "quad.c"),
+                    f"-I{tmp_path}", f"-I{fm}", str(tmp_path / "t.c"), str(tmp_path / "stub.c"), str(fm / "quad.c"),
                     "-Wl,--gc-sections", "-ffunction-sections", "-o", str(exe)], check=True)
     out = subprocess.run([str(exe)], capture_output=True, text=True, timeout=60)
     assert out.returncode == 0 and "OK" in out.stdout, out.stdout + out.stderr

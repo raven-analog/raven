@@ -3509,17 +3509,23 @@ static void rk_field_parity(const fm_cvbs_demod_t *d, int y)
 
 /* Where the picture stage takes a line to start. The H-sync edge itself is a whole sample, 1.8
  * pixels of a 1440 wide picture, and noise moves it further: a straight upright edge came out as a
- * wave that ran through the picture. A camera's lines come evenly, so the start follows the unrounded
- * edges through a loop and is kept to 1/16 sample. The loop takes 1/8 of the error a line at first,
+ * wave that ran through the picture. A camera's lines come evenly, so the start follows the measured
+ * edges (rk_hp_edge) through a loop and is kept to 1/16 sample. The loop takes 1/8 of the error a line at first,
  * 1/32 from two fields on, and an eighth of that squared of its rate. The sync stage does not use it:
  * line count, field ends and the edges it reports are as before. */
 #define RK_HP_OFF  (6 << 16)     /* Q16 samples: an edge further off is noise, or the camera moved */
+#define RK_HP_PULL (3 << 15)     /* once settled no edge counts for more than this */
 #define RK_HP_MOVED 4            /* so many of them in a row: it moved */
 #define RK_HP_RATE 16384         /* 1/4 sample a line, ~250 ppm */
 #define RK_HP_REACH 8            /* samples between it and the sync stage's own start */
-static struct { int64_t pos; int32_t rate, off, n; float nom; } g_hp;   /* pos: Q16 stream samples; n 0: none */
+static struct {
+    int64_t pos;                 /* Q16 stream samples; n 0: none */
+    int32_t rate, off, n;
+    float nom;
+    int real;                    /* the line in progress began at an H-sync edge, not on the flywheel */
+} g_hp;
 
-static void rk_hp_reset(void) { g_hp.n = 0; g_hp.rate = 0; g_hp.off = 0; }
+static void rk_hp_reset(void) { g_hp.n = 0; g_hp.rate = 0; g_hp.off = 0; g_hp.real = 0; }
 
 static void rk_hp_line(const fm_cvbs_demod_t *d, int64_t edge, int valid)
 {
@@ -3529,7 +3535,7 @@ static void rk_hp_line(const fm_cvbs_demod_t *d, int64_t edge, int valid)
         g_hp.pos = due;
         return;
     }
-    const int64_t err = edge - due;
+    int64_t err = edge - due;
     if (g_hp.n && (err > RK_HP_OFF || err < -RK_HP_OFF) && ++g_hp.off < RK_HP_MOVED) {
         g_hp.pos = due;
         return;
@@ -3547,9 +3553,26 @@ static void rk_hp_line(const fm_cvbs_demod_t *d, int64_t edge, int valid)
     }
     if (g_hp.n < 512) g_hp.n++;
     const int k = g_hp.n < 128 ? 3 : g_hp.n < 512 ? 4 : 5;
+    if (k > 3) err = err > RK_HP_PULL ? RK_HP_PULL : err < -RK_HP_PULL ? -RK_HP_PULL : err;
     g_hp.pos = due + err / (1 << k);
     int32_t rate = g_hp.rate + (int32_t)(err / (1 << (2 * k + 3)));
     g_hp.rate = rate > RK_HP_RATE ? RK_HP_RATE : rate < -RK_HP_RATE ? -RK_HP_RATE : rate;
+}
+
+/* The middle of the H-sync edge near `edge`, Q16 samples; 0: not to be told. The sync stage finds the
+ * edge where its slow low-pass meets a level some lines old, so a bright right side of the picture, or
+ * a mean level that moves with the picture (AC coupling), shifted it: the picture bent with what it
+ * showed. Here the area under the edge is taken between this line's own sync tip and back porch. In an
+ * FM receiver such an area is a difference of two phases, so noise hardly grows with its width. */
+#define RK_HP_BIAS -0.587f          /* samples: keeps the picture where v0.1.13 had it */
+static float rk_fs_mean(uint64_t from, uint64_t to, float fallback);
+static int64_t rk_hp_edge(const fm_cvbs_demod_t *d, uint64_t edge);
+
+/* The line in progress ends: its start is now known. */
+static void rk_hp_end(const fm_cvbs_demod_t *d)
+{
+    const int64_t edge = g_hp.real ? rk_hp_edge(d, g_st.line_start) : 0;
+    rk_hp_line(d, edge, edge != 0);
 }
 
 /* The line's start for the pixel stage. High and Full have no filter that delays by a part of a
@@ -4045,7 +4068,6 @@ static struct {
     uint32_t step;                   /* samples in a group: 4, or 8 at Full (30.72 MS/s) */
     int32_t a4;                      /* the 450 kHz pole at the group rate, Q15 */
     int32_t run;                     /* the pulse integrator, full-rate samples */
-    int32_t edge_part;               /* what rounding took off edge, Q16 (-1/2..1/2 sample) */
     uint64_t edge;                   /* stream index of the current run's threshold crossing,
                                       * rounded: integer, as a float loses whole samples past
                                       * 2^24 (~1.1 s) and its round-up could pass `now` */
@@ -4079,6 +4101,24 @@ static float rk_fs_mean(uint64_t from, uint64_t to, float fallback)
     int32_t sum = 0;
     for (uint64_t k = k0; k < k1; k++) sum += g_fs.ring[k & (RK_FS_RING - 1u)];
     return (float)sum / (4096.0f * (float)(k1 - k0));
+}
+
+static int64_t rk_hp_edge(const fm_cvbs_demod_t *d, uint64_t edge)
+{
+    const float us = (float)d->sample_rate_hz * 1e-6f;
+    const uint32_t step = g_fs.step, side = (uint32_t)(1.05f * us / (float)step + 0.5f);
+    if (g_fs.rebase || edge < g_fs.base + (uint64_t)step * side) return 0;
+    const float tip = rk_fs_mean(edge + (uint64_t)(1.2f * us), edge + (uint64_t)(4.2f * us), 0.0f);
+    const float porch = rk_fs_mean(edge + (uint64_t)(5.2f * us), edge + (uint64_t)(8.8f * us), tip);
+    const float height = porch - tip, span = d->white_level - d->sync_level;
+    if (height < 0.02f || height < span * 0.14f || height > span * 0.6f) return 0;
+    const uint64_t from = g_fs.base + ((edge - g_fs.base) / step - side + 1u) * step;
+    const float n = (float)(2u * side * step);
+    const float at = (rk_fs_mean(from, from + 2u * side * step, tip) - tip) / height * n - 0.5f;
+    const float off = at - (float)(int32_t)(edge - from);
+    const float most = 0.3f * us;
+    if (off < -most || off > most) return 0;
+    return (int64_t)(edge << 16) + (int64_t)((off + RK_HP_BIAS * us * (1.0f / 15.36f)) * 65536.0f);
 }
 
 static void rk_fs_reset(void)
@@ -4279,7 +4319,6 @@ static void rk_fs_event(fm_cvbs_demod_t *d, int32_t thr)
             const float rel = fstep * t - 0.5f * (fstep + 1.0f) - g_fs.delay + 0.5f;
             int32_t k = (int32_t)rel;
             if ((float)k > rel) k--;
-            g_fs.edge_part = (int32_t)((rel - (float)k - 0.5f) * 65536.0f);
             const uint64_t back = (uint64_t)((int32_t)g_fs.step - k);   /* step 4: rel in -5.15..-1.15, back 6..10 */
             g_fs.edge = now >= back ? now - back : 0u;
         }
@@ -4303,9 +4342,10 @@ static void rk_fs_event(fm_cvbs_demod_t *d, int32_t thr)
                 g_st.last_edge_valid = 1;
                 d->sync_level = (float)g_fs.slev * (1.0f / 1048576.0f);
                 d->white_level = (float)g_fs.wlev * (1.0f / 1048576.0f);
+                rk_hp_end(d);
                 if (d->hsync_locked && g_st.render) rk_fs_line(d, edge);
                 g_st.line_start = edge;
-                rk_hp_line(d, (int64_t)(edge << 16) + (edge == g_fs.edge ? g_fs.edge_part : 0), 1);
+                g_hp.real = 1;
                 d->line_pos = (float)(now - edge) - fstep;    /* + step below */
                 d->cur_line++;
                 if (g_st.on && d->cur_line >= (d->detected_std == CVBS_STD_PAL ? 313 : 263)) {
@@ -4400,9 +4440,10 @@ static void rk_fs_event(fm_cvbs_demod_t *d, int32_t thr)
          * not at 1.06H, so the following line's sync/porch/burst windows stay aligned. */
         uint64_t back = d->line_pos > 0.0f ? (uint64_t)(d->line_pos + 0.5f) : 0u;
         uint64_t fly_end = (now > back && now - back > g_st.line_start) ? (now - back) : now;
+        rk_hp_end(d);
         if (g_st.render) rk_fs_line(d, fly_end);
         g_st.line_start = fly_end;
-        rk_hp_line(d, 0, 0);
+        g_hp.real = 0;
         d->cur_line++;
         d->missed_hsync++;
         if (d->missed_hsync >= 10) {

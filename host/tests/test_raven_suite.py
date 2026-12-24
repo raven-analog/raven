@@ -184,17 +184,27 @@ def test_quad8_layout_matches_iq8x4_and_rejects_iq16_words(quad_lib):
     # unequal antennas, as on our unit (2026-12-11: ~15.5 / 3.2 / 3.2 / 0.5 mean |byte|): accepted
     weak = chains.copy(); weak[:, 0] *= 0.2; weak[:, 1] *= 0.2; weak[:, 2] *= 0.03
     assert quad_lib.quad8_layout_matches(_u32p(_iq8_records(weak)), 2) == 1
-    # a dead chain (constant bytes) and a silent ring
-    dead = chains.copy(); dead[:, 3] = 0
-    assert quad_lib.quad8_layout_matches(_u32p(_iq8_records(dead)), 2) == 0
+    # antennas that stand still near zero, up to three of them: accepted. Stuck further off: not
+    for still in ([0], [3], [0, 2], [0, 1, 2], [1, 2, 3]):
+        for level in (0, 1 - 1j, -1 - 1j):
+            quiet = chains.copy(); quiet[:, still] = level
+            assert quad_lib.quad8_layout_matches(_u32p(_iq8_records(quiet)), 2) == 1, (still, level)
+    stuck = chains.copy(); stuck[:, 3] = 40
+    assert quad_lib.quad8_layout_matches(_u32p(_iq8_records(stuck)), 2) == 0
+    # one antenna of dual IQ16 silent: the other still gives the format away
+    for amp in (30.0, 300.0, 2000.0):
+        rng = np.random.default_rng(int(amp))
+        i_v = rng.normal(0, amp, (n, 2)); q_v = rng.normal(0, amp, (n, 2))
+        i_v[:, 0] = q_v[:, 0] = 0
+        dual = np.ascontiguousarray(_pack_iq(i_v, q_v)).reshape(-1)
+        assert quad_lib.quad8_layout_matches(_u32p(dual), 2) == 0, amp
     assert quad_lib.quad8_layout_matches(_u32p(np.zeros(n * 2, dtype=np.uint32)), 2) == 0
 
 
 def test_quad8_layout_accepts_the_n3_dead_low_pair(quad_lib):
     """Stock N3 0900 / two-chain fallback: ant_mask 0x0f gives IQ8X4 with chains 0/1 exactly
     zero (stock clocks only RXDFE2/3). The gate accepts that as two live chains, the kernel
-    gives the dead pair zero weight, and a merely-constant (not zero) low half is still
-    refused. With the N3 loader patch all four chains are live and low_dead stays 0."""
+    gives the dead pair zero weight, and a chain stuck away from zero is still refused."""
     n = 1024
     chains, _ = _fm_scene(n, [0.0, 0.0, 30.0, 25.0], noise=6.0, seed=7)
     chains[:, 0] = 0.0
@@ -202,7 +212,7 @@ def test_quad8_layout_accepts_the_n3_dead_low_pair(quad_lib):
     rec = _iq8_records(chains)
     assert quad_lib.quad8_layout_matches(_u32p(rec), 2) == 1
 
-    # The dead half must be exactly zero, not a constant DC (that could hide a real signal).
+    # A constant DC could hide a real signal.
     bad = chains.copy()
     bad[:, 0] = 5.0
     assert quad_lib.quad8_layout_matches(_u32p(_iq8_records(bad)), 2) == 0
@@ -212,6 +222,27 @@ def test_quad8_layout_accepts_the_n3_dead_low_pair(quad_lib):
     quad_lib.quad8_weights(ctypes.byref(st), _u32p(rec), n, 2)
     assert st.weights[0] == 0 and st.weights[1] == 0
     assert st.weights[2] != 0 or st.weights[3] != 0
+
+
+def test_an_antenna_that_stands_still_gets_no_weight(quad_lib):
+    """A constant is coherent with nothing but itself, and won the reference: weight 1 against 0.02 for
+    the three antennas with the picture."""
+    n = 1024
+    for amps in ([30.0, 25.0, 20.0, 12.0], [6.0, 5.0, 4.0, 3.0]):
+        chains, _ = _fm_scene(n, amps, noise=1.0, seed=4)
+        for level in (0, 1 - 1j, -1 - 1j):
+            for flicker in (0, 48, 80):               # now and then a step, the first probe included
+                chains[:, 0] = level
+                if flicker:
+                    chains[16::flicker * 5, 0] = 2
+                st = QuadState()
+                for _ in range(3):
+                    quad_lib.quad8_weights(ctypes.byref(st), _u32p(_iq8_records(chains)), n, 2)
+                assert st.weights[0] == 0 and st.weights[1] != 0, (amps, level, flicker)
+    # all four still: whatever was in use stays usable
+    chains[:] = 1 - 1j
+    quad_lib.quad8_weights(ctypes.byref(st), _u32p(_iq8_records(chains)), n, 2)
+    assert any(st.weights)
 
 
 def test_quad8_fusion_beats_the_best_single_chain(quad_lib):

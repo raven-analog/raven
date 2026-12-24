@@ -1,4 +1,4 @@
-"""The picture stage's line start (rk_hp_line) and the field's height (rk_field_parity): a straight
+"""The picture stage's line start (rk_hp_edge, rk_hp_line) and the field's height (rk_field_parity): a straight
 upright bar stays straight and still, and no field hops.
 
 The camera here is a real one where it matters: its lines start between two samples, its clock is
@@ -15,7 +15,8 @@ from raven_analog import neon_regress as nr
 US, W, FIELDS = nr.FS * 1e-6, 640, 16
 
 
-def camera(pal, ppm=31.0):
+def camera(pal, ppm=31.0, sky=False):
+    """sky: every other 40 rows are white up to the right edge."""
     line = nr.FS / (15625.0 if pal else 15734.2657) * (1 + ppm * 1e-6)
     half = (625 if pal else 525) / 2
     out = np.full(int(FIELDS * half * line), nr.BLANK, np.float32)
@@ -35,6 +36,8 @@ def camera(pal, ppm=31.0):
             pulse(j * line, 0, 4.7, nr.SYNC)
             if j * line - top > 18 * line:
                 pulse(j * line, 25.0, 40.0, nr.WHITE)
+                if sky and int(j - k * half - 20) // 40 % 2:
+                    pulse(j * line, 48.0, 62.0, nr.WHITE)
             j += 1
     return out
 
@@ -70,3 +73,24 @@ def test_an_upright_bar_does_not_wave_and_no_field_hops(tmp_path, pal):
         assert np.std(at) < most, (cnr, np.std(at))
         shifts = {line.split("vshift=")[1].split()[0] for line in r.stdout.splitlines()[4:] if line.startswith("field ")}
         assert shifts == {"0"}, (cnr, shifts)
+
+
+def test_what_the_picture_shows_does_not_bend_it(tmp_path):
+    """A bright right side, on a link that lets the mean level sag in 2 ms (AC coupling). v0.1.13 bent
+    the bar by 5 px between dark and bright rows."""
+    video = camera(False, sky=True)
+    blocks = video[:len(video) // 64 * 64].reshape(-1, 64)
+    level, mean, keep = float(video.mean()), blocks.mean(1), 1 - 64 / (2e-3 * nr.FS)
+    sag = np.empty_like(mean)
+    for i, m in enumerate(mean):
+        level = m + (level - m) * keep
+        sag[i] = level
+    src, dump = tmp_path / "in.fm8", tmp_path / "rows.bin"
+    nr.to_fm_s8((blocks - sag[:, None] + video.mean()).reshape(-1)).view(np.uint8).tofile(src)
+    subprocess.run([str(nr.build_host(tmp_path)), f"in={src}", "color=0", "std=ntsc", "pq=1", f"dump={dump}"],
+                   capture_output=True, check=True)
+    raw = np.fromfile(dump, np.uint32).reshape(-1, W + 2)
+    use = (raw[:, 0] >= raw[:, 0].min() + 6) & (raw[:, 1] > 4) & (raw[:, 1] < 230)
+    row, at = raw[use, 1], bar_centres((raw[use, 2:] & 255).astype(float))
+    rows = np.array([at[row == r].mean() for r in range(5, 230)])
+    assert rows.max() - rows.min() < 0.5, rows.max() - rows.min()
