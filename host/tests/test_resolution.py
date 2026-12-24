@@ -86,52 +86,108 @@ static void scale(unsigned panel)
 
 /* Smooth Scaling against its definition, pixel by pixel. */
 static int step(int a, int b) { return a < b ? b - a : a - b; }
-static int cubic(int z, int a, int b, int c, unsigned t)
+static int clip(int v, int lo, int hi) { return v < lo ? lo : v > hi ? hi : v; }
+static void weights(int soft, int t, int w[4])       /* Mitchell-Netravali, 2C + B = 1, /64 */
 {
-    uint8_t w[4];
-    v0_cubic(t / 32., w);
-    const int v = v0_cubic_px(z, a, b, c, w, 6), lo = a < b ? a : b, hi = a < b ? b : a;
-    return v < lo ? lo : v > hi ? hi : v;
+    const double B = soft / 4., C = (1 - B) / 2;
+    double k[4];
+    for (int i = 0; i < 4; ++i) {
+        const double d = t / 32. + 1 - i, x = d < 0 ? -d : d;
+        k[i] = x < 1 ? ((12-9*B-6*C)*x*x*x + (-18+12*B+6*C)*x*x + 6-2*B) / 6
+             : x < 2 ? ((-B-6*C)*x*x*x + (6*B+30*C)*x*x + (-12*B-48*C)*x + 8*B+24*C) / 6 : 0;
+    }
+    const int sign = k[0] + k[3] > 0 ? 1 : -1;
+    for (int i = 0; i < 4; i += 3) w[i] = k[i]*sign > 0 ? sign * (int)(k[i]*sign*64 + .5) : 0;
+    w[2] = (int)(k[2]*64 + .5);
+    w[1] = 64 - w[0] - w[2] - w[3];
 }
-static int edge_cost(const uint8_t *a, const uint8_t *b, int x, int d)
+static int cubic(int soft, int z, int a, int b, int c, int t)
 {
-    int sum = 0;
-    for (int k = -1; k <= 1; ++k) sum += step(a[x+d+k], b[x-d+k]) >> 2;
-    return sum;
+    static int known[5][32], tables[5][32][4];
+    int *w = tables[soft][t];
+    if (!known[soft][t]) { weights(soft, t, w); known[soft][t] = 1; }
+    const int v = (z*w[0] + a*w[1] + b*w[2] + c*w[3] + 32) >> 6;
+    return w[0] + w[3] > 0 ? v : clip(v, a < b ? a : b, a < b ? b : a);
+}
+/* pixel x of a row at 1/scale of the width, the outer ones repeated */
+struct pixels { uint8_t at[5][1600 + 128]; };
+static void shrink(struct pixels *p, const uint8_t *row)
+{
+    for (int scale = 1; scale <= 4; scale *= 2)
+        for (int i = 0, n = (int)width/scale; i < n + 128; ++i) {
+            const int x = clip(i - 64, 0, n-1);
+            p->at[scale][i] = scale == 1 ? row[x]
+                            : (uint8_t)((p->at[scale/2][64+2*x] + p->at[scale/2][64+2*x+1] + 1) / 2);
+        }
+}
+static inline int shrunk(const struct pixels *p, int x, int scale) { return p->at[scale][64+x]; }
+/* the best of eight directions for one block of four of those pixels: returns its level */
+static int direction(const struct pixels *a, const struct pixels *b, int block, int scale, int around, int least, int *slant)
+{
+    static const int near[] = {1, 2, 3, 4}, far[] = {3, 4, 6, 8};
+    static const int limit[] = {12, 10, 9, 7};
+    int straight = 0, best = 1 << 30, level = 0;
+    for (int k = -1; k < 8; ++k) {
+        const int d = k < 0 ? 0 : (k & 1 ? 1 : -1) * (scale == 2 ? near : far)[k/2];
+        int sum = 0;
+        for (int x = 4*(block-around); x < 4*(block+around+1); ++x) sum += step(shrunk(a, x+d, scale), shrunk(b, x-d, scale));
+        if (k < 0) straight = sum;
+        else if (sum < best) { best = sum; *slant = d*scale/2; }
+    }
+    if (straight < least*4*(2*around+1)) return 0;
+    if (scale == 4) { best = (best + best*3/16) / 2; straight /= 2; }
+    for (int i = 0; i < 4; ++i) level += 16*best < limit[i]*straight;
+    return level;
+}
+/* the pixel at t/32 on the line through x whose edge moves 4*slant pixels per row */
+static int along(const struct pixels *a, const struct pixels *b, int x, int slant, int t)
+{
+    const int at = slant*t + 4096, i = at/8 - 512, f = at%8, w1 = ((32-t)*f + 1)/2, w3 = (t*f + 1)/2;
+    const int v = (shrunk(a, x+i, 1)*(4*(32-t)-w1) + shrunk(a, x+i+1, 1)*w1 +
+                   shrunk(b, x+i-4*slant, 1)*(4*t-w3) + shrunk(b, x+i-4*slant+1, 1)*w3 + 64) >> 7;
+    const int p = shrunk(a, x, 1), q = shrunk(b, x, 1), lo = (p < q ? p : q) - 16, hi = (p < q ? q : p) + 16;
+    return clip(v, lo < 0 ? 0 : lo, hi > 255 ? 255 : hi);
 }
 static void fine_rows(unsigned panel, unsigned h, int slow)
 {
     static uint8_t field[9][1600*288], out[2][1920*1080];
-    static uint8_t still[2][288][200];
+    static uint8_t still[2][288][202];
     static struct v0_bilinear_map map;
     static struct v0_bilinear_rows rows;
     static struct v0_history hist;
-    unsigned ways[3] = {0}, seed = 9;
+    const int blocks = (int)width/8;
+    unsigned ways[5] = {0}, seed = 9;
     v0_src_width = width;
     v0_smooth = 1;
     v0_bilinear_map_init(&map, panel);
     assert(map.neon_valid);
     hist.width = 0;
     for (unsigned gen = 1; gen <= 6; ++gen) {
-        const int shift = gen & 1 ? -1 : 1, p = shift > 0;
+        static const int levels[] = {0, 0, 0, 0, 90, 0, 230}, softs[] = {0, 0, 0, 0, 2, 0, 4};
+        const int shift = gen & 1 ? -1 : 1, p = shift > 0, soft = softs[gen], noise = levels[gen];
+        const int least1 = 8 + noise/16 + (noise > 192 ? (noise-192)/2 : 0), least2 = 8 + noise/64;
         uint8_t *src = field[gen];
         v0_vshift = shift;
+        v0_pq_level = noise;
         for (unsigned i = 0; i < width*h; ++i) {
             seed = seed * 1664525u + 1013904223u;
             const unsigned x = i % width, y = i / width, part = x * 4 / width;
-            const unsigned slant = part == 1 ? 4*y : part == 2 ? 2000 - 2*y : y;
-            src[i] = (uint8_t)(((x + slant + (part == 3 ? 5*gen : 0)) / 23 & 1 ? 200 : 40) +
+            /* each part a slant of its own, the third of them flat, and changing down the picture */
+            const unsigned slant = part == 1 ? (4 + y/40)*y : part == 2 ? 20000 - (9 + y/16)*y : y;
+            src[i] = (uint8_t)(((x + slant + (part == 3 ? 5*gen : 0)) / (part == 2 ? 90 : 23) & 1 ? 200 : 40) +
                                (part ? 0 : 60 * (y + p) % 90) + (seed >> 24) % (x & 32 ? 4 : 16));
         }
-        for (unsigned r = 0; r < h; ++r)
-            for (unsigned g = 0; g < width/8; ++g) {
+        for (unsigned r = 0; r < h; ++r) {
+            uint8_t *s = still[p][r] + 1;
+            for (int g = 0; g < blocks; ++g) {
                 int max = gen > 2 ? 0 : 255;
-                for (unsigned x = 8*g; gen > 2 && x < 8*g+8; ++x) {
+                for (int x = 8*g; gen > 2 && x < 8*g+8; ++x) {
                     const int d = step(src[r*width+x], field[gen-2][r*width+x]);
                     if (d > max) max = d;
                 }
-                still[p][r][g] = max <= 10;
+                s[g] = max <= 10;
             }
+        }
         memset(out[0], 0xab, sizeof out[0]);
         for (int cut = 0; cut < 2; ++cut) {     /* whole, then in stripes with only their rows ready */
             uint8_t *dst = out[cut];
@@ -141,40 +197,55 @@ static void fine_rows(unsigned panel, unsigned h, int slow)
                 const unsigned to = cut ? rk_scale_ready_bottom(end, h, 1080, shift) : 1080;
                 if (to > y) v0_resample_bilinear_with_cache(panel, src, h, 0, cut && end < h ? end : h, y, to, 0,
                                                 dst, 1920, NULL, NULL, NULL, &map, &rows, gen);
+                v0_pq_level = 77;               /* one field, one level */
                 y = to > y ? to : y;
             }
+            v0_pq_level = noise;
         }
         assert(!memcmp(out[0], out[1], sizeof out[0]));
-        if (gen < 3 || (!slow && gen != 5)) continue;
+        if (gen < 3 || (!slow && gen != 5 && gen != 6)) continue;
+        int level[202], slant[202], group[202], have = -1;
+        struct pixels up, down;
         for (unsigned y = 0; y < 1080; y += slow ? 1 : 7) {
-            int q = (int)(((2*y+1)*h*16 + 540) / 1080) - 8*(2+shift);
-            q = q < 0 ? 0 : q > (int)(h-1)*32 ? (int)(h-1)*32 : q;
-            const unsigned r = q / 32, t = q % 32, near = t < 16 ? t : 32 - t;
-            const uint8_t *a = src + r*width, *b = r+1 < h ? a + width : a;
-            const uint8_t *z = r ? a - width : a, *c = r+2 < h ? b + width : b;
-            const uint8_t *other = field[gen-1] + (r+p)*width;
+            const int q = clip((int)(((2*y+1)*h*16 + 540) / 1080) - 8*(2+shift), 0, (int)(h-1)*32);
+            const int r = q / 32, t = q % 32;
+            const uint8_t *a = src + r*width, *b = r+1 < (int)h ? a + width : a;
+            const uint8_t *z = r ? a - width : a, *c = r+2 < (int)h ? b + width : b;
+            const uint8_t *other = field[gen-1] + (r+p)*(int)width;
             uint8_t row[1602];
-            for (unsigned x = 0; x < width; ++x) {
-                const unsigned g = x / 8;
-                if (b != a && still[p][r][g] && still[p][r+1][g] && still[1-p][r+p][g]) {
-                    const int u = r+p ? other[(int)x-(int)width] : a[x], v = r+p+1 < h ? other[x+width] : b[x];
-                    row[x] = (uint8_t)(t < 16 ? cubic(u, a[x], other[x], b[x], 2*t) : cubic(a[x], other[x], b[x], v, 2*t-32));
+            if (have != r) {
+                have = r;
+                shrink(&up, a);
+                shrink(&down, b);
+                for (int g = 0; g < blocks; ++g)
+                    group[g] = b != a && still[p][r][g+1] && still[p][r+1][g+1] && still[1-p][r+p][g+1];
+                for (int g = 0; g < blocks; ++g) {
+                    int s2 = 0, l2;
+                    level[g] = direction(&up, &down, g, 2, 1, least1, &slant[g]);
+                    l2 = direction(&up, &down, g/2, 4, 2, least2, &s2);
+                    if (l2 > level[g] || (l2 == level[g] && (slant[g] == 4 || slant[g] == -4))) { level[g] = l2; slant[g] = s2; ++ways[3]; }
+                    if (b == a || (group[g] && group[g ? g-1 : 0] && group[g+1 < blocks ? g+1 : g])) level[g] = 0;
+                }
+            }
+            for (int x = 0; x < (int)width; ++x) {
+                int v;
+                if (group[x/8]) {
+                    const int u = r+p ? other[x-(int)width] : a[x], w = r+p+1 < (int)h ? other[x+width] : b[x];
+                    v = t < 16 ? cubic(soft, u, a[x], other[x], b[x], 2*t) : cubic(soft, a[x], other[x], b[x], w, 2*t-32);
                     ++ways[0];
-                    continue;
+                } else {
+                    v = cubic(soft, z[x], a[x], b[x], c[x], t);
+                    ++ways[1];
                 }
-                int mid = -1;
-                if (x >= 16 && x < width-16 && step(a[x], b[x]) >= 48) {
-                    static const int slant[] = {-1, 1, -2, 2};
-                    int best = edge_cost(a, b, (int)x, 0) / 2;
-                    for (int k = 0; k < 4; ++k)
-                        if (edge_cost(a, b, (int)x, slant[k]) < best) {
-                            best = edge_cost(a, b, (int)x, slant[k]);
-                            mid = (a[(int)x+slant[k]] + b[(int)x-slant[k]] + 1) / 2;
-                        }
+                if (t || soft) {        /* between the middles of two blocks: from the one to the other */
+                    const int g = (x+4)/8 - 1, f = 2*((x+4)%8) + 1;
+                    const int g0 = g < 0 ? 0 : g, g1 = g+1 < blocks ? g+1 : g;
+                    const int u0 = level[g0]*(16-f), u1 = level[g1]*f;
+                    v = (v*(64-u0-u1) + along(&up, &down, x, slant[g0], t)*u0 + along(&up, &down, x, slant[g1], t)*u1 + 32) >> 6;
+                    ways[2] += u0 || u1;
+                    ways[4] += u0 && u1 && slant[g0] != slant[g1];
                 }
-                if (mid >= 0 && t) row[x] = (uint8_t)(((t < 16 ? a[x] : b[x])*(16-near) + mid*near + 8) / 16);
-                else row[x] = (uint8_t)cubic(z[x], a[x], b[x], c[x], t);
-                ++ways[1 + (mid >= 0)];
+                row[x] = (uint8_t)v;
             }
             const uint8_t *line = out[0] + y*1920 + (1920-panel)/2;
             for (unsigned x = 0; x < panel; ++x) {
@@ -184,49 +255,67 @@ static void fine_rows(unsigned panel, unsigned h, int slow)
             }
         }
     }
-    assert(ways[0] > 1000 && ways[1] > 1000 && ways[2] > 1000);
+    for (int i = 0; i < 5; ++i) assert(ways[i] > 500);
     v0_smooth = 0;
     v0_vshift = 0;
+    v0_pq_level = 0;
 }
 
 static void smooth_scaling(void)
 {
     static uint8_t src[1600*288], plain[1920*1080], smooth[1920*1080];
     static struct v0_bilinear_map map;
+    static struct v0_bilinear_rows rows;
     static struct v0_history hist;
     static uint8_t out[1920];
     uint8_t *dst[] = {out};
     unsigned half = 16;
+#define FINE(first, end, r, shift, gen, t) do { v0_bilinear_rows_reset(&rows); rows.level = noise; rows.history = history; \
+        v0_fine_vertical(&map, src, first, end, r, 240, shift, gen, t, dst, 1, &rows); } while (0)
+    struct v0_history *history = NULL;
+    unsigned noise = 0;
     v0_smooth = 1;
     v0_src_width = 1440;            /* as wide as the panel: the rows come out unstretched */
     v0_bilinear_map_init(&map, 1440);
-    /* A diagonal step moves four pixels from one row to the next.
-     * Its halfway edge should move two, without the grey staircase. */
-    for (unsigned i = 0; i < 4*1440; ++i) src[i] = i % 1440 < 98 + i/1440*4 ? 0 : 255;
-    v0_fine_vertical(&map, src, 0, 4, 1, 240, 0, 1, &half, dst, 1, NULL);
-    assert(out[103] == 0 && out[104] == 255);
-    /* Four uniform rows, all 32 phases: clamped Catmull-Rom. */
-    static const unsigned sample[] = {215, 37, 173, 74};
-    for (unsigned i = 0; i < 4; ++i) memset(src + 1440*i, sample[i], 1440);
-    for (unsigned t = 0; t < 32; ++t) {
-        v0_fine_vertical(&map, src, 0, 4, 1, 240, 0, 1, &t, dst, 1, NULL);
-        for (unsigned x = 0; x < 1440; ++x) assert(out[x] == cubic(215, 37, 173, 74, t));
+    /* A diagonal step moves some pixels from one row to the next. At each phase between them its
+     * edge should have moved that part of the way, without the grey staircase. */
+    static const int moves[] = {4, 8, 16, 32, 64};
+    for (unsigned k = 0; k < 10; ++k) {
+        const int move = k & 1 ? -moves[k/2] : moves[k/2];
+        for (int i = 0; i < 4*1440; ++i) src[i] = i % 1440 < 700 + i/1440*move ? 0 : 255;
+        for (unsigned t = 8; t <= 24; t += 8) {
+            const int edge = 700 + move + move*(int)t/32;
+            FINE(0, 4, 1, 0, 1, &t);
+            for (int x = 0; x < 1440; ++x) if (x < edge-1 || x > edge) assert(out[x] == (x < edge ? 0 : 255));
+        }
     }
+    /* Four uniform rows, all 32 phases, each softness: the cubic. */
+    static const unsigned sample[] = {215, 37, 173, 74}, levels[] = {0, 24, 64, 110, 150, 256};
+    for (unsigned i = 0; i < 4; ++i) memset(src + 1440*i, sample[i], 1440);
+    for (unsigned k = 0; k < 6; ++k)
+        for (unsigned t = 0; t < 32; ++t) {
+            noise = levels[k];
+            FINE(0, 4, 1, 0, 1, &t);
+            for (unsigned x = 0; x < 1440; ++x) assert(out[x] == cubic(k < 4 ? (int)k : 4, 215, 37, 173, 74, (int)t));
+        }
+    noise = 0;
     /* No read through either end of the available rows. */
-    v0_fine_vertical(&map, src, 1, 3, 1, 240, 0, 1, &half, dst, 1, NULL);
+    FINE(1, 3, 1, 0, 1, &half);
     assert(out[32] == 105);
     /* Only valid, still, alternating history may supply the missing row. */
+    history = &hist;
     for (unsigned gen = 1; gen <= 5; ++gen) {
         memset(src, gen & 1 ? 30 : 170, 1440*8);
         for (unsigned r = 2; r <= 5; ++r) {
-            v0_fine_vertical(&map, src, 0, 240, r, 240, gen & 1 ? -1 : 1, gen, &half, dst, 1, &hist);
+            FINE(0, 240, r, gen & 1 ? -1 : 1, gen, &half);
             assert(out[32] == ((gen & 1) ^ (gen >= 4) ? 30 : 170));
         }
     }
-    v0_fine_vertical(&map, src, 0, 240, 4, 240, -1, 9, &half, dst, 1, &hist);
+    FINE(0, 240, 4, -1, 9, &half);
     assert(out[32] == 30);          /* a gap */
-    v0_fine_vertical(&map, src, 0, 240, 4, 240, -1, 11, &half, dst, 1, &hist);
+    FINE(0, 240, 4, -1, 11, &half);
     assert(out[32] == 30);          /* these rows are still, but the other field's are too old */
+#undef FINE
 
     v0_src_width = 800;
     for (unsigned i = 0; i < sizeof src; ++i) src[i] = (uint8_t)(i*19 + i/800);
