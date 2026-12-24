@@ -1018,7 +1018,8 @@ static void beam_offer_row(const struct rk_cvbs_line *l, unsigned slot_idx,
     stripe->row = (u16)first;
     stripe->end = (u16)g_beam_row;
     stripe->height = (u16)height;
-    stripe->vshift = l->vshift;
+    stripe->vshift = (s16)l->vshift;
+    stripe->loose = !locked;
     stripe->ready_us = now_us();
     uint32_t prev_write = g_shared_canvas->beam.write;
     rk_beam_submit(&g_shared_canvas->beam);
@@ -1883,7 +1884,6 @@ static void field_done(u32 frames_completed, unsigned out_h, int rendered, u64 r
         if (g_canvas_viewer && g_shared_canvas && __atomic_load_n(&S.live, __ATOMIC_RELAXED) &&
             __atomic_load_n(&S.mode, __ATOMIC_RELAXED) == MODE_ANALOG) {
             u32 slot = (u32)nx + 1u;
-            u32 source = synced ? seq : 0u;
             struct rk_canvas_header *header = &g_shared_canvas->frames[nx].hdr;
             header->magic = RK_NV12_MAGIC;
             header->w = g_field_width;
@@ -1893,10 +1893,8 @@ static void field_done(u32 frames_completed, unsigned out_h, int rendered, u64 r
             header->freq_mhz = __atomic_load_n(&S.freq_mhz, __ATOMIC_RELAXED);
             header->signal_db = __atomic_load_n(&S.dbm, __ATOMIC_RELAXED);
             header->ant_sel = __atomic_load_n(&S.ant, __ATOMIC_RELAXED) + 1u;
-            header->hsync_score = synced ? 100u : 0u;
             header->published_ms = now_ms();
-            header->reserved[RK_CANVAS_FIELD_SEQ] = source;
-            header->reserved[RK_CANVAS_FIELD_META] = RK_CANVAS_FIELD_TAG;
+            rk_canvas_mark_field(header, seq, synced);
             header->reserved[RK_CANVAS_PQ] = rk_canvas_pq(rk_cvbs_picture(), rk_cvbs_pq_level(), g_field_vshift);
             if (g_bw_cur == RK_BW_CODE_20M) header->reserved[RK_CANVAS_PQ] |= RK_CANVAS_PQ_BW20;
             rk_canvas_set_rx_us(header, (g_bench && synced) ? rx_us : 0u);
@@ -2863,10 +2861,8 @@ static void scan_keepalive(void)
     header->freq_mhz = S.freq_mhz;
     header->signal_db = S.dbm;
     header->ant_sel = S.ant + 1u;
-    header->hsync_score = 0;
     header->published_ms = t;
-    header->reserved[RK_CANVAS_FIELD_SEQ] = 0;
-    header->reserved[RK_CANVAS_FIELD_META] = RK_CANVAS_FIELD_TAG;
+    rk_canvas_mark_field(header, 0u, 0);
     header->reserved[RK_CANVAS_PQ] = 0;
     rk_canvas_set_rx_us(header, 0u);
     if (canvas_publish_monotonic(slot, obs_epoch, 0u, 1, obs_seq)) {
@@ -2920,16 +2916,13 @@ static void render_canvas(int preview_only)
     header->freq_mhz = S.freq_mhz;
     header->signal_db = S.dbm;
     header->ant_sel = S.ant + 1u;
-    header->hsync_score = S.hsync;
     header->published_ms = now_ms();
-    u32 source = show_lock ? g_disp_slot_seq[video_slot] : 0u;
     u32 pub_seq = has_video ? g_disp_slot_seq[video_slot] : 0u;
-    header->reserved[RK_CANVAS_FIELD_SEQ] = source;
-    header->reserved[RK_CANVAS_FIELD_META] = RK_CANVAS_FIELD_TAG;
+    rk_canvas_mark_field(header, pub_seq, (int)show_lock);
     header->reserved[RK_CANVAS_PQ] = rk_canvas_pq(rk_cvbs_picture(), rk_cvbs_pq_level(),
                                                   has_video ? g_disp_slot_vshift[video_slot] : 0);
     if (g_bw_cur == RK_BW_CODE_20M) header->reserved[RK_CANVAS_PQ] |= RK_CANVAS_PQ_BW20;
-    rk_canvas_set_rx_us(header, g_bench && source ? g_disp_rx_us[video_slot] : 0u);
+    rk_canvas_set_rx_us(header, g_bench && show_lock ? g_disp_rx_us[video_slot] : 0u);
     if (canvas_publish_monotonic(slot, obs_epoch, pub_seq, pub_seq == 0u, obs_seq)) {
         if (g_canvas_viewer) {
             u64 wake = 1u;
@@ -2949,8 +2942,8 @@ static void render_canvas(int preview_only)
                 (void)write_file_atomic(g_canvas_path, &g_file_canvas, sizeof(g_file_canvas));
             }
         }
-        if (source && source != g_published_field_seq) {
-            g_published_field_seq = source;
+        if (pub_seq && pub_seq != g_published_field_seq) {
+            g_published_field_seq = pub_seq;
             g_canvas_published++;
             u64 received = g_disp_rx_us[video_slot];
             g_rx_to_publish_us = received ? now_us() - received : 0u;

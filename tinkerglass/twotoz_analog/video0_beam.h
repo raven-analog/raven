@@ -230,6 +230,7 @@ struct v0_beam_state {
     uint64_t genlock_pushed_us;
     uint32_t arming_push_ret;
     uint32_t field, aborted_field, reset, period;
+    uint8_t loose[2];              /* by field & 1: a stripe of it had no camera sync */
     uint32_t cmd_gen, set_h, set_v, pending_op;
     unsigned next_row, height;
     unsigned rendered_y, rendered_uv;   /* already-rendered output rows for current beam field */
@@ -741,7 +742,16 @@ static int v0_beam_scale_stripe(struct v0_beam_state *beam, struct rk_beam_ring 
 
 static int v0_finish_field(struct v0_beam_state *beam)
 {
-    if (beam->fixed_height) return rk_safe_window(&beam->pacer, beam->clock.period_us);
+    if (beam->fixed_height) {
+        /* Static runs on the decoder's own line count. Shown like any field, but neither the
+         * phase nor the margin follows it: the panel holds the camera's last rate and the race
+         * goes on in phase when the signal is back. */
+        if (beam->loose[beam->field & 1u]) {
+            rk_beam_pacer_begin_field(&beam->pacer);
+            return 0;
+        }
+        return rk_safe_window(&beam->pacer, beam->clock.period_us);
+    }
     return rk_beam_pacer_finish_field(&beam->pacer, beam->clock.period_us);
 }
 
@@ -1104,6 +1114,8 @@ static void v0_beam_update(struct v0_beam_state *beam, struct rk_beam_ring *ring
             rk_beam_consume(ring);
             continue;
         }
+        if (!row) beam->loose[field & 1u] = 0u;
+        if (s->loose) beam->loose[field & 1u] = 1u;
 
         unsigned top = rk_scale_row_start(row, height, V0_PANEL_H);
         unsigned bottom = 2u * rk_scale_row_start(end / 2u, height / 2u, V0_PANEL_H / 2u);
@@ -1273,9 +1285,12 @@ static void v0_beam_update(struct v0_beam_state *beam, struct rk_beam_ring *ring
             continue;
         }
 
+        /* Static drifts through the scan: it is written whenever it comes. A tear does not show in
+         * it, rows left standing do. */
         now = v0_now_us();
-        if (has_write && !rk_beam_can_write_lead(&beam->clock, beam->target, now,
-                                                 write_top, write_bot, rk_beam_write_guard(&beam->pacer))) {
+        if (has_write && !(beam->fixed_height && s->loose) &&
+            !rk_beam_can_write_lead(&beam->clock, beam->target, now,
+                                    write_top, write_bot, rk_beam_write_guard(&beam->pacer))) {
             if (beam->fixed_height) {
                 /* Too late for this scan: these rows keep the last field for one refresh. The
                  * front, the clock fit and the stripes after it stay as they are. */

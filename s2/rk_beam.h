@@ -69,7 +69,8 @@ struct rk_beam_stripe {
     uint32_t field;
     uint32_t slot_gen;              /* slot generation when published (guards against reuse) */
     uint16_t row, end, height, slot;/* 1-based NV12 slot in rk_canvas_shared->frames[] */
-    int32_t vshift;                 /* field parity, quarter field lines (rk_cvbs_line.vshift) */
+    int16_t vshift;                 /* field parity, quarter field lines (rk_cvbs_line.vshift) */
+    uint16_t loose;                 /* drawn on the flywheel: its time says nothing of the camera's */
     uint64_t ready_us;
 };
 

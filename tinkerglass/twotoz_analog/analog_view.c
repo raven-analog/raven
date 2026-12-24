@@ -832,7 +832,7 @@ static uint32_t canvas_sequence(void)
 {
     const struct rk_canvas_header *header = native_frame ? &native_frame->hdr : &file_frame.hdr;
     return header->reserved[RK_CANVAS_FIELD_META] == RK_CANVAS_FIELD_TAG
-        ? header->reserved[RK_CANVAS_FIELD_SEQ] : header->seq;
+        ? rk_canvas_field_seq(header) : header->seq;
 }
 
 static void on_stop_sig(int s) { (void)s; g_stop_sig = 1; }
@@ -1281,7 +1281,8 @@ static int run_video0_loop(struct menu_start *start, int lock_fd)
             unsigned h = native_frame && native_frame->hdr.mode == MODE_ANALOG ? native_frame->hdr.h : 0u;
             requested = v0_confirm_standard(&standard, fixed_height, h,
                 __atomic_load_n(&shared_canvas->beam.field_ns, __ATOMIC_ACQUIRE),
-                canvas_sequence(), loop_us);
+                /* static has a height and a number too, but it is no camera's */
+                native_frame && rk_canvas_synced(&native_frame->hdr) ? canvas_sequence() : 0u, loop_us);
         }
         if (requested != fixed_height) {
             if (fixed_height) stop_beam_mode(&beam);
@@ -1306,14 +1307,16 @@ static int run_video0_loop(struct menu_start *start, int lock_fd)
 #ifndef RK_NO_RAVEN_MENU
             mode = vm.m.aspect;
 #endif
-            unsigned h = native_frame->hdr.mode == MODE_ANALOG && canvas_sequence()
-                ? native_frame->hdr.h : 0;
+            unsigned h = rk_canvas_field_height(&native_frame->hdr);
             unsigned was_cropped = aspect.crop;
             /* Automatic zoom needs a whole-field read. Keep the uncropped
              * 4:3 view in JIT and PhaseLock Auto so letterbox detection cannot switch paths. */
             if (use_beam && !mode) mode = 1;
-            v0_aspect_update(&aspect, mode, native_frame->hdr.freq_mhz, h, native_frame->pixels.y,
-                             h == HEIGHT ? WIDTH : v0_src_width);
+            /* No letterbox votes on static: the zoom of the picture before it stays. */
+            if (mode || rk_canvas_synced(&native_frame->hdr) || !h || aspect.height != h ||
+                aspect.freq != native_frame->hdr.freq_mhz)
+                v0_aspect_update(&aspect, mode, native_frame->hdr.freq_mhz, h, native_frame->pixels.y,
+                                 h == HEIGHT ? WIDTH : v0_src_width);
             if (fixed_height && beam.state_mu_init) {
                 pthread_mutex_lock(&beam.state_mu);
                 v0_width = aspect.width;
@@ -1391,8 +1394,9 @@ static int run_video0_loop(struct menu_start *start, int lock_fd)
 #ifndef RK_NO_RAVEN_MENU
             vm_fps(&vm, fps.feed_fps, fps.output_fps);   /* shown in the RAVEN bar */
 #endif
-            unsigned height = native_frame && field && native_frame->hdr.mode == MODE_ANALOG
-                ? native_frame->hdr.h : 0u;
+            /* Static keeps its height: a fade must not end PhaseLock's front (the worker ends it
+             * itself when the camera's rate has expired). */
+            unsigned height = native_frame ? rk_canvas_field_height(&native_frame->hdr) : 0u;
             /* JIT keeps its front across transient sync drops on decoded 240/288 fields;
              * only non-decoded 360-row snow/blank previews or scanning release it. */
             unsigned jit_height = (native_frame && native_frame->hdr.mode == MODE_ANALOG &&
@@ -1466,8 +1470,7 @@ static int run_video0_loop(struct menu_start *start, int lock_fd)
                         shared_sequence = newer->hdr.seq;
                         native_frame = newer;
                         height = newer->hdr.h;
-                        field = (newer->hdr.reserved[RK_CANVAS_FIELD_META] == RK_CANVAS_FIELD_TAG)
-                                    ? newer->hdr.reserved[RK_CANVAS_FIELD_SEQ] : 0u;
+                        field = rk_canvas_field_seq(&newer->hdr);
                     } else {
                         if (newer) rk_canvas_unpin(shared_canvas);
                         native_frame = NULL;

@@ -72,6 +72,27 @@ def test_short_fades_keep_the_race(sim, height):
 
 
 @pytest.mark.parametrize("height", [240, 288])
+@pytest.mark.parametrize("drift", [32, 0, -100])
+def test_static_keeps_the_frame_rate(sim, height, drift):
+    """No sync for up to 0.45 s, the decoder's own fields a little longer or shorter than the camera's.
+    The viewer used to end the race after three of them: 40 to 60 fronts lost a minute, and 2 to 3 %
+    of the refreshes showed the field before again."""
+    for drop_us in (120000, 300000):
+        for r in sim(height=height, phase=5000, trim_ppm=250, margin_us=800, block_kib=16, warm=20, secs=80,
+                     drops=1, drop_us=drop_us, drift=drift):
+            assert r["repeats"] < 0.002 and r["whole"] < 0.02 and r["lost"] <= 3, (drop_us, r)
+            assert r["aim"] == 800 and r["p50"] < 3.6, (drop_us, r)   # static teaches the race nothing
+
+
+@pytest.mark.parametrize("height", [240, 288])
+def test_long_static_is_shown_too(sim, height):
+    """The camera's rate has expired: whole fields, and the race again when the signal is back."""
+    for r in sim(height=height, phase=5000, trim_ppm=250, margin_us=800, block_kib=16, warm=20, secs=80,
+                 drops=0.2, drop_us=2000000, drift=32):
+        assert r["repeats"] < 0.03 and 0 < r["whole"] < 0.6 and r["max"] < 3 * FIELD_MS[height], r
+
+
+@pytest.mark.parametrize("height", [240, 288])
 def test_a_late_stripe_costs_its_own_rows(sim, height):
     for r in sim(height=height, phase=5000, warm=20, secs=120, stalls=0.001):
         assert r["late"] > 0, r
