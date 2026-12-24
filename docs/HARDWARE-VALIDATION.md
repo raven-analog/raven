@@ -108,6 +108,14 @@ At 15.36 MS/s, collecting the payload takes 1.065, 0.531 or 0.265 ms at
 16, 8 or 4 KiB. Full sampling takes one size up (32, 16 or 8 KiB), so a block
 keeps its time. Each halving doubles the block rate. Compare CPU, CP overruns,
 `st_gap_overrun`, frame rate and backlog at 20 MHz before reducing the margin.
+
+### New defaults after an update
+
+`defaults=` in `analog.conf` is the number of the defaults the file was saved
+under (`RK_CONF_DEFAULTS`). A file with an older number, or without one, gets the
+current defaults for sync trim, USB blocks, scanout margin, sampling and
+resolution. All other settings stay, and so does what is chosen afterwards.
+
 ### G3 experimental sampling and resolution
 
 Use a matched daemon, viewer and radio build. The shared NV12 slots now
@@ -119,8 +127,8 @@ Change **Receiver > Experimental > Sampling**, **Resolution** or
 
 | Sampling | FM_S8 output | Widths in pixels |
 | --- | --- | --- |
-| Standard (default) | 15.36 MS/s | 640 (default), 704, 720, 768, 800 |
-| High | 20.48 MS/s | Standard plus 960, 1024 |
+| Standard (default) | 15.36 MS/s | 640, 704, 720, 768, 800, 960 (Detail, default) |
+| High | 20.48 MS/s | Standard plus 1024 |
 | Full | 30.72 MS/s | High plus 1152, 1280, 1440, 1600 |
 
 High and Full require G3, 20 MHz and a verified 30.72 MS/s IQ8X4 stream.
@@ -154,8 +162,8 @@ sync, progressive sources and retunes for combing and ghosts. Chroma,
 whole-field presentation and urgent causal stripes stay single-field.
 The decoder still emits 240/288 rows per field. No panel timing changes.
 
-Test NTSC and PAL at 1.2 ms first, then lower **Scanout margin** one step
-at a time. Watch for late rows, tearing and changes in p99 under fades.
+The default **Scanout margin** is 0.8 ms. Test NTSC and PAL at 1.2 ms first,
+then lower it one step at a time. Watch for late rows, tearing and changes in p99 under fades.
 Check `busy_skipped` in view.stats while testing VIDEO0 contention. A busy
 field gets one retry only if a buffer returns within 2 ms.
 (Since C4 there is no job queue: the name is kept, and `jobs_evicted` and

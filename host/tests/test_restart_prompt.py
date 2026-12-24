@@ -33,8 +33,18 @@ def test_session_comparison(tmp_path):
 #include "analog_conf.h"
 int main(void) {
     rk_conf_t a, b;
-    rk_conf_parse(&a, "rf_bw=20\n"); a.rf_bw = 1; b = a;
+    rk_conf_parse(&a, "rf_bw=20\n"); a.rf_bw = 1; a.decode_width = 640; b = a;
     assert(rk_session_same(&a, &b));
+    assert(!a.smooth_scaling);
+    b.smooth_scaling = 1; b.decode_width = 960;
+    assert(!rk_session_same(&a, &b));
+#ifdef _WIN32
+    _putenv_s("TG_DATA_DIR", ".");
+#else
+    setenv("TG_DATA_DIR", ".", 1);
+#endif
+    assert(!rk_conf_save(&b) && !rk_conf_load(&b) && b.smooth_scaling && b.decode_width == 960);
+    b = a;
     /* these work at once */
     b.usb_kib = 8; b.margin_us = 800; b.lock_ppm = 300; b.std = 2; b.channel = 4;
     assert(rk_session_same(&a, &b));
@@ -87,13 +97,49 @@ static void vm_close(struct view_menu *vm) { vm->open = 0; vm->screen = VM_SCR_M
 """ + exp + leave + r"""
 static struct view_menu fresh(void) {
     struct view_menu vm; memset(&vm, 0, sizeof vm);
-    rk_conf_parse(&vm.conf, ""); vm.running = vm.conf; vm.can_restart = 1;
+    rk_conf_parse(&vm.conf, ""); vm.conf.decode_width = 640;   /* not the Detail preset */
+    vm.running = vm.conf; vm.can_restart = 1;
     vm.m.decode_width = vm.conf.decode_width; vm.open = 1; vm.screen = VM_SCR_EXP;
     return vm;
 }
 int main(void) {
     struct view_menu vm = fresh();
     vm_exp_key(&vm, VM_BACK); assert(vm.screen == VM_SCR_RX);                 /* nothing changed */
+
+    vm = fresh(); vm.exp_sel = RAVEN_EXP_SMOOTH; vm_exp_key(&vm, VM_OK);
+    assert(vm.m.smooth_scaling && vm.conf.smooth_scaling && !vm.conf.deinterlace);
+    vm_exp_key(&vm, VM_BACK); assert(vm.screen == VM_SCR_RESTART);
+
+    vm = fresh(); vm.exp_sel = RAVEN_EXP_RESOLUTION;
+    vm.m.decode_width = vm.conf.decode_width = 800;
+    vm_exp_key(&vm, VM_RIGHT);
+    assert(vm.m.decode_width == 960 && rk_session_width(&vm.conf) == 960 && !vm.conf.sampling);
+    vm.exp_sel = RAVEN_EXP_SMOOTH; vm_exp_key(&vm, VM_OK);
+    vm.exp_sel = RAVEN_EXP_DEINTERLACE; vm_exp_key(&vm, VM_RIGHT);
+    assert(!vm.conf.smooth_scaling && !vm.conf.deinterlace); /* preset preserves both preferences */
+    vm_exp_key(&vm, VM_BACK); assert(vm.screen == VM_SCR_RESTART);
+    vm.screen = VM_SCR_EXP; vm.exp_sel = RAVEN_EXP_RESOLUTION;
+    vm_exp_key(&vm, VM_LEFT); assert(vm.m.decode_width == 800);
+    vm_exp_key(&vm, VM_RIGHT); vm.exp_sel = RAVEN_EXP_SAMPLING; vm_exp_key(&vm, VM_RIGHT);
+    vm.exp_sel = RAVEN_EXP_SMOOTH; vm_exp_key(&vm, VM_OK);
+    assert(vm.m.decode_width == 960 && vm.conf.sampling == 1 && vm.conf.smooth_scaling);
+
+    /* 960 at High or Full is not a choice for Detail: Standard and 10 MHz then run 800 */
+    for (int full = 0; full <= 1; ++full) {
+        vm = fresh(); vm.exp_sel = RAVEN_EXP_SAMPLING;
+        vm.m.sampling = vm.conf.sampling = 1 + full;
+        vm.m.decode_width = vm.conf.decode_width = 960;
+        assert(rk_session_width(&vm.conf) == 960);
+        vm.conf.rf_bw = 0; assert(rk_session_width(&vm.conf) == 800); vm.conf.rf_bw = 1;
+        vm_exp_key(&vm, full ? VM_RIGHT : VM_LEFT);
+        assert(!vm.conf.sampling && vm.m.decode_width == 800 && vm.conf.decode_width == 800);
+    }
+    /* but at 10 MHz it can be chosen, whatever sampling is saved for 20 MHz */
+    vm = fresh(); vm.exp_sel = RAVEN_EXP_RESOLUTION;
+    vm.conf.rf_bw = vm.m.rf_bw = 0; vm.conf.sampling = 1; vm.m.sampling = 0;
+    vm.m.decode_width = vm.conf.decode_width = 800;
+    vm_exp_key(&vm, VM_RIGHT);
+    assert(vm.m.decode_width == 960 && rk_session_width(&vm.conf) == 960);
 
     vm = fresh(); vm.exp_sel = RAVEN_EXP_USB_KIB; vm_exp_key(&vm, VM_RIGHT);
     vm_exp_key(&vm, VM_BACK); assert(vm.screen == VM_SCR_RX);                 /* works at once */

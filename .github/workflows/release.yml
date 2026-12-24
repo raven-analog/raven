@@ -1,7 +1,7 @@
 # Attach the standalone package(s) to a GitHub release, so the web flasher lists them.
 #
 # The flasher's server reads the releases of this repository: each release carries, per packaged
-# profile (g3_1600 ported and n3_0900 bring-up), raven-<version>-<git>-<profile>.json
+# profile (g3_1600; n3_0900 is paused), raven-<version>-<git>-<profile>.json
 # (the entry: id, title, notes, date, git, mod_version, model, firmware, status, standalone {size, sha256})
 # and the matching raven-<version>-<git>-<profile>-standalone.zip. A pre-release shows on the
 # flasher's test channel, a v* tag on stable.
@@ -48,10 +48,9 @@ jobs:
         run: python -m pytest -q host/tests
       - name: Standalone package(s)
         working-directory: host
-        # one per packaged profile: g3_1600 (ported) and n3_0900 (bring-up, boot-start off)
+        # one per packaged profile (standalone/contract/firmware.json): n3_0900 is paused
         run: |
           python -m raven_analog.standalone build --out ../build --profile g3_1600
-          python -m raven_analog.standalone build --out ../build --profile n3_0900
       - name: Attach to the release
         env:
           GH_TOKEN: ${{ github.token }}

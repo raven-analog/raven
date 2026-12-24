@@ -58,11 +58,11 @@ int main(int argc, char **argv)
     m.dbm = -38; m.locked = 1; m.std = RAVEN_STD_NTSC;
     m.fps_feed = 60; m.fps_out = 60;
     m.topbar = RAVEN_TOPBAR_AUTO; m.aspect = 0;
-    m.lock_ppm = 200;
+    m.lock_ppm = 250;
     m.usb_kib = 16;
-    m.margin_us = 1200;
+    m.margin_us = 800;
     m.rf_bw = 1;
-    m.decode_width = 640;
+    m.decode_width = 960;
     fill_scan(&m);
 
     const char *s = argv[3];
