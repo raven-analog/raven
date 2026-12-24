@@ -486,7 +486,6 @@ static struct {
     u32 lock_ms;
     u32 live;           /* render the on-goggle canvas continuously */
     u64 t_start;
-    u32 last_err;
     /* render timing, summed since the last status write (us) */
     u64 t_render;
     u32 n_frames;

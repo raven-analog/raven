@@ -16,26 +16,12 @@ def test_smart_controls(tmp_path):
     exe = tmp_path / "smart_controls"
     src.write_text(r'''
 #include <assert.h>
-#include "rk_fast_gain.h"
 #include "rk_smart_gain.h"
 #include "rk_smart_color.h"
 #include "analog_conf.h"
 
 int main(void)
 {
-    /* The former FastGain API is now exactly the same runtime policy. */
-    struct rk_fastgain a;
-    struct rk_smartgain b;
-    rk_fastgain_init(&a, -20, 20);
-    rk_smartgain_init(&b, -20, 20);
-    for (unsigned i = 0; i < 300; ++i) {
-        uint32_t lv = i < 20 ? 158u : i < 22 ? 175u : i < 150 ? 90u : 158u;
-        uint32_t clips = i == 20 ? 4u : 0u;
-        int32_t x = rk_fastgain_block_ex(&a, 8160u, lv, clips, 0u);
-        int32_t y = rk_smartgain_block_ex(&b, 8160u, lv, clips, 0u);
-        assert(x == y && a.d == b.d);
-    }
-
     /* Slow-window transport observes confirmed gain, waits out settle, and
      * never commits a failed/unconfirmed proposal to future decisions. */
     struct rk_smartagc_window w;
@@ -72,7 +58,7 @@ int main(void)
     assert(!rk_smart_color_short_gap(2, 50, 4, 10, 240, 10));
     assert(!rk_smart_color_short_gap(2, 50, 2, 240, 240, 3));
 
-    struct rk_smart_color c;
+    struct rk_smart_color c = {0};   /* reset keeps narrow: 0 is RK_SC_WIDE */
     rk_smart_color_reset(&c);
     const float nominal = 0.016f;
     for (unsigned i = 0; i < 7u; ++i)

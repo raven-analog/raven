@@ -527,7 +527,6 @@ struct rk_beam_pacer {
     int      cur_has_obs;
     uint8_t  cur_late;
     int32_t  last_third_lead;
-    int32_t  last_mid_lead;
     int32_t  lock_margin_us;      /* requested PhaseLock floor, zero selects the default */
     int32_t  aim_lead_us;         /* adaptive elastic target lead (us) */
     uint32_t phase_shift_us;      /* desired +delta_us shift of VSync (0..period_us-1) */
@@ -744,7 +743,6 @@ static inline int rk_safe_window(struct rk_beam_pacer *p, int32_t period)
     for (unsigned i = 0; i < 8u; ++i) p->window_leads[i] = p->window_leads[i + 4];
     p->window_count = 8;
     p->last_third_lead = sorted[2];
-    p->last_mid_lead = sorted[6];
     /* One or two late fields in twelve are hiccups: they cost their own rows, not a larger margin
      * for every field after them. The third-lowest lead says when it is more than that. */
     if (p->window_lates && p->phase_aligned && sorted[2] < (int32_t)rk_beam_write_guard(p)) {
@@ -874,7 +872,6 @@ static inline int rk_beam_pacer_finish_field(struct rk_beam_pacer *p, uint32_t p
     int32_t third = sorted[pick];
     int32_t mid = sorted[win_n / 2u];
     p->last_third_lead = third;
-    p->last_mid_lead = mid;
 
     int32_t aim = p->aim_lead_us > 0 ? p->aim_lead_us : RK_BEAM_AIM_LEAD_US;
     int64_t shift = ((int64_t)aim - (int64_t)third) % (int64_t)T;

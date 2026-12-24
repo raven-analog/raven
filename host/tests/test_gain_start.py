@@ -66,7 +66,7 @@ static void window(uint32_t step, uint32_t amp)
 { for (int i = 0; i < 4; i++) { word[i] = (100u + step) << 17 | step << 7 | amp << 6; chip[i] = 100u + step; } }
 static void VTASK_DELAY(uint32_t n) { (void)n; if (amp_after >= 0 && !amp_after--) window(20u, 1u); }
 #include "rk_fast_gain.h"
-#define RK_SMARTGAIN_ENABLE 1
+#include "rk_smart_gain.h"
 ''' + _cut(HOOK, "#define RF_BUS(i)", "static uint32_t set_dc_cal") + r'''
 static uint32_t block(uint32_t lv) { return fg_block(0x50000000u, 0, 1u << 19, 0, 8u, lv, 16352u, 0, 50u, 0); }
 static void all(uint32_t step) { for (int i = 0; i < 4; i++) assert(chip[i] == 100u + step); }

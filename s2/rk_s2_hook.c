@@ -462,9 +462,6 @@ RK_COLD static uint32_t search_hold(uint32_t settle)
 
 #include "rk_fast_gain.h"
 #include "rk_smart_gain.h"
-#ifndef RK_SMARTGAIN_ENABLE
-#define RK_SMARTGAIN_ENABLE 1
-#endif
 /* ---- Fast gain: the hook follows the signal level itself (rk_fast_gain.h) ----
  * Port of upstream tinkerglass-org/tinkerglass mods/analog/hook/hook.c (PR #125, 8ec048e; SPDX
  * MIT, Copyright (c) 2026 LAP87 and contributors; NOTICE), same firmware (G3 01.00.1600). The two radio chips hang on
@@ -501,11 +498,7 @@ RK_COLD static uint32_t search_hold(uint32_t settle)
 #define FG_GAIN_ZERO     64             /* reported: gain dB + this, 7 bits */
 
 static struct {
-#if RK_SMARTGAIN_ENABLE
     struct rk_smartgain g;
-#else
-    struct rk_fastgain g;
-#endif
     uint32_t on, known;         /* known: table, at and g belong to the window in word[] */
     uint32_t why;               /* RK_FG_WHY_* while off */
     uint32_t word[4];           /* L1C_GAIN_WORD at the start: another value means another window */
@@ -594,11 +587,7 @@ RK_COLD static void fg_look(uint32_t settle_samples)
     }
     g_fg.db = FG_DB0 - RK_FG_STEP_DB * (int32_t)((w[0] >> 7) & 63u);
     const int32_t up = (FG_DB_MAX - g_fg.db) / RK_FG_STEP_DB;
-#if RK_SMARTGAIN_ENABLE
     rk_smartgain_init(&g_fg.g, -(up < hi ? up : hi), (int32_t)RK_FG_STEPS - 1 - lo);
-#else
-    rk_fastgain_init(&g_fg.g, -(up < hi ? up : hi), (int32_t)RK_FG_STEPS - 1 - lo);
-#endif
     g_fg.in = g_fg.db;
     g_fg.left = (int32_t)settle_samples;    /* only unread ring samples, never whole ring_n (17 ms) */
     g_fg.known = 1u;
@@ -634,11 +623,7 @@ static uint32_t fg_block(uint32_t base, uint32_t ring_base, uint32_t ring_len, u
      * actual unread samples. At 20 MHz the ring always fills at 16 B per
      * reference tick, regardless of the requested output rate. */
     if (wide_rate) n = n * sb / 16u;
-#if RK_SMARTGAIN_ENABLE
     const int32_t step = rk_smartgain_block_ex(&g_fg.g, n, lv, clip_cnt, peak_mag);
-#else
-    const int32_t step = rk_fastgain_block_ex(&g_fg.g, n, lv, clip_cnt, peak_mag);
-#endif
     if (step != 0) {
         if (!rf_gain_set()) {
             g_fg.g.d -= step;       /* bus write failed: do not infer applied gain */

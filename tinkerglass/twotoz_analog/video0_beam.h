@@ -230,7 +230,7 @@ struct v0_beam_state {
     v0_buf_t *front;
     v0_buf_t *stage;
     uint64_t arming_started_us, arming_push_us, last_progress, target, last_cmd_us;
-    uint64_t completed_us, syncing_since, fallback_since, cooldown_until, unlocked_since;
+    uint64_t completed_us, syncing_since, fallback_since, cooldown_until;
     uint64_t genlock_pushed_us;
     uint32_t arming_push_ret;
     uint32_t field, aborted_field, reset, period;
@@ -1051,7 +1051,6 @@ static void v0_beam_update(struct v0_beam_state *beam, struct rk_beam_ring *ring
         if (!fns) v0_beam_request_restore(beam);
         beam->syncing_since = now;
         beam->cooldown_until = now + RK_BEAM_FALLBACK_RETRY_US;
-        beam->unlocked_since = 0;
         return;
     }
 
@@ -1084,8 +1083,6 @@ static void v0_beam_update(struct v0_beam_state *beam, struct rk_beam_ring *ring
             (void)v0_beam_send_panel_cmd(beam, ring, V0_BEAM_CMD_RATE, height, 0u);
         return;
     }
-
-    beam->unlocked_since = 0;
 
     if (!beam->tracing) {
         beam->tracing = 1;

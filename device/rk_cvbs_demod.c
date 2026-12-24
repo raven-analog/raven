@@ -1652,42 +1652,6 @@ static inline __attribute__((always_inline)) void rk_fx_rot_yuv_nv12(const int16
     }
 }
 
-/* One NV12 row: luma as is, each horizontal chroma pair as its rounded mean; an odd row with
- * its even partner in g_uv_hist writes the rounded mean of both rows' pairs. */
-static __attribute__((unused)) void rk_nv12_row(struct rk_nv12_out *o, const uint8_t *y8, const uint8_t *cb8, const uint8_t *cr8)
-{
-    __builtin_memcpy(o->y, y8, g_decode_width);
-    int k = 0;
-#if RK_NEON
-    for (; k + 16 <= g_decode_width / 2; k += 16) {
-        uint8x16x2_t b = vld2q_u8(cb8 + 2 * k), c = vld2q_u8(cr8 + 2 * k);
-        uint8x16x2_t uv = { { vrhaddq_u8(b.val[0], b.val[1]), vrhaddq_u8(c.val[0], c.val[1]) } };
-        if (o->top) {
-            uint8x16x2_t h = vld2q_u8(o->hist + 2 * k);
-            uv.val[0] = vrhaddq_u8(h.val[0], uv.val[0]);
-            uv.val[1] = vrhaddq_u8(h.val[1], uv.val[1]);
-        } else if (o->hist) {
-            vst2q_u8(o->hist + 2 * k, uv);
-        }
-        vst2q_u8(o->uv + 2 * k, uv);
-    }
-#endif
-    for (; k < g_decode_width / 2; k++) {
-        uint32_t cb = (cb8[2 * k] + cb8[2 * k + 1] + 1u) >> 1, cr = (cr8[2 * k] + cr8[2 * k + 1] + 1u) >> 1;
-        if (o->top) {
-            o->uv[2 * k] = (uint8_t)((o->hist[2 * k] + cb + 1u) >> 1);
-            o->uv[2 * k + 1] = (uint8_t)((o->hist[2 * k + 1] + cr + 1u) >> 1);
-            continue;
-        }
-        o->uv[2 * k] = (uint8_t)cb;
-        o->uv[2 * k + 1] = (uint8_t)cr;
-        if (o->hist) {
-            o->hist[2 * k] = (uint8_t)cb;
-            o->hist[2 * k + 1] = (uint8_t)cr;
-        }
-    }
-}
-
 static const uint8_t *rk_feed_bytes(uint64_t a0, int cnt, uint8_t *buf);
 static void rk_feed_forget(void);
 
@@ -2233,15 +2197,7 @@ static int rk_vc_narrow(void)
 #endif
 
 /* narrow: the caller may take u, v from g_pq_vc16 if this returns 1. */
-static int rk_pq_chroma_vertical_any(const int16_t *cp, const int16_t *cq, int32_t bc2, int32_t bs2, int vneg,
-                                     const struct rk_line_rec *r, int level, float inv, int narrow);
-static __attribute__((unused)) void rk_pq_chroma_vertical(const int16_t *cp, const int16_t *cq, int32_t bc2, int32_t bs2, int vneg,
-                                  const struct rk_line_rec *r, int level, float inv)
-{
-    (void)rk_pq_chroma_vertical_any(cp, cq, bc2, bs2, vneg, r, level, inv, 0);
-}
-
-static int rk_pq_chroma_vertical_any(const int16_t *cp, const int16_t *cq, int32_t bc2, int32_t bs2, int vneg,
+static int rk_pq_chroma_vertical(const int16_t *cp, const int16_t *cq, int32_t bc2, int32_t bs2, int vneg,
                                   const struct rk_line_rec *r, int level, float inv, int narrow)
 {
     const struct rk_cvbs_line *v = &r->v;
@@ -3491,7 +3447,7 @@ static void rk_line_back(fm_cvbs_demod_t *d, const struct rk_line_rec *r, struct
 #if RK_NEON
                 narrow = nv12 && f->short_x == g_decode_width && rk_line_narrow(f, bc2, bs2, blank);
 #endif
-                narrow = rk_pq_chroma_vertical_any(f->cp, f->cq, bc2, bs2, pal_vneg, r, pq_level, inv, narrow);
+                narrow = rk_pq_chroma_vertical(f->cp, f->cq, bc2, bs2, pal_vneg, r, pq_level, inv, narrow);
                 ucol = g_pq_vc.u;
                 vcol = g_pq_vc.v;
 #if RK_NEON
@@ -5130,16 +5086,6 @@ void rk_cvbs_feed_flush(fm_cvbs_demod_t *d)
     rk_feed_forget();
 }
 
-void rk_cvbs_stream_declick(int on)
-{
-    g_st.declick = on;
-}
-
-void rk_cvbs_stream_tune(float click_rad)
-{
-    g_st.click_rad = click_rad;
-}
-
 void rk_cvbs_set_load(int behind)
 {
     g_st.behind = behind;
@@ -5153,11 +5099,4 @@ int rk_cvbs_last_rendered(void)
 unsigned rk_cvbs_fields_skipped(void)
 {
     return g_st.fields_skipped;
-}
-
-int rk_cvbs_last_line_edge(uint64_t *out_sample)
-{
-    if (!g_st.last_edge_valid) return 0;
-    if (out_sample) *out_sample = g_st.last_edge_samp;
-    return 1;
 }
