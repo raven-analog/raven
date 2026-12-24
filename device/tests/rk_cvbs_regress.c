@@ -267,7 +267,7 @@ int main(int argc, char **argv)
     const char *in = NULL, *std = "auto";
     int color = 1, repeat = 1, async = 0, workers = 1, fieldend = 0, rt = 0;
     double hiccup_ms = 0.0, hiccup_every_ms = 0.0;
-    unsigned shed_us = 0, shed_lines = 0;
+    unsigned shed_us = 0, shed_lines = 0, shed_ring_us = 51000u, shed_mean_ns = 0;
     uint32_t blk = 32736u, ring = 48u, split = 0;
 #if HAVE_DECODE_THREAD
     pthread_t worker[MAX_WORKERS];
@@ -296,6 +296,7 @@ int main(int argc, char **argv)
         else if (!strncmp(a, "rt=", 3)) rt = atoi(a + 3);
         else if (!strncmp(a, "hiccup=", 7)) sscanf(a + 7, "%lf:%lf", &hiccup_ms, &hiccup_every_ms);
         else if (!strncmp(a, "shed_us=", 8)) shed_us = (unsigned)atoi(a + 8);
+        else if (!strncmp(a, "shed_ring=", 10)) shed_ring_us = (unsigned)atoi(a + 10);
         else if (!strncmp(a, "shed_lines=", 11)) shed_lines = (unsigned)atoi(a + 11);
         else if (!strncmp(a, "slow=", 5)) g_slow_us = (unsigned)atoi(a + 5);
         else if (!strncmp(a, "out=", 4)) g_out_nv12 = !strcmp(a + 4, "nv12");
@@ -440,7 +441,8 @@ int main(int argc, char **argv)
             }
             if (shed_us || shed_lines)
                 rk_cvbs_set_load(shed_lines ? rk_cvbs_decode_pending() > shed_lines
-                                            : rk_cvbs_decode_backlog_us() > shed_us);
+                                            : rk_cvbs_decode_backlog_us() > shed_us +
+                                              rk_cvbs_patience_us(&shed_mean_ns, rk_cvbs_decode_line_ns(), shed_ring_us));
             uint32_t k = (fed - fed0) % ring;
             memcpy(slots[k], buf + pos, n);
             slot_n[k] = (uint32_t)n;

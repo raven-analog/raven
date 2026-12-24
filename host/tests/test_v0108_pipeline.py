@@ -579,7 +579,7 @@ static pthread_mutex_t g_pmu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t  g_pcv = PTHREAD_COND_INITIALIZER;
 static volatile int g_pause_worker = 1;
 static volatile int g_quit_worker = 0;
-static unsigned g_decoded_lines = 0;
+static unsigned g_decoded_lines = 0, g_field_ends = 0;
 
 static void w_wait(uint32_t *word, uint32_t seen)
 {
@@ -606,6 +606,7 @@ static void sink_pause_cb(const struct rk_cvbs_line *l)
 static void fe_pause_cb(const struct rk_cvbs_field_end *f)
 {
     (void)f;
+    g_field_ends++;
 }
 
 static void *worker_fn(void *arg)
@@ -641,8 +642,8 @@ int main(void)
 
     /* 2. Mode 2 async cancel + non-blocking sync admission while worker is paused */
     const unsigned line_len = 976u;
-    const unsigned n_lines = 430u; /* > RK_LQ_N (384) so queue saturates */
-    static uint8_t fm[430u * 976u];
+    const unsigned n_lines = 1100u; /* > RK_LQ_N (768) so queue saturates */
+    static uint8_t fm[1100u * 976u];
     make_lines(fm, n_lines, line_len);
 
     static fm_cvbs_demod_t d;
@@ -655,7 +656,7 @@ int main(void)
     pthread_t th;
     assert(pthread_create(&th, NULL, worker_fn, NULL) == 0);
 
-    /* Feed > 384 lines while worker is paused: sync must NOT block, and must omit overflow lines */
+    /* Feed > 768 lines while worker is paused: sync must NOT block, and must omit overflow lines */
     (void)rk_cvbs_feed(&d, fm, n_lines * line_len, 1, 0);
     assert(rk_cvbs_decode_omitted() > 0u);
     assert(rk_cvbs_decode_pending() <= RK_LQ_N);
@@ -671,10 +672,12 @@ int main(void)
     pthread_mutex_unlock(&g_pmu);
     rk_cvbs_decode_drain();
     assert(g_decoded_lines == 0u);
+    /* a full queue leaves out lines, never a field end */
+    assert(d.frames_completed >= 2 && g_field_ends == (unsigned)d.frames_completed);
     assert(rk_cvbs_decode_cancelled() >= 300u);
 
     /* Subsequent clean field after field-boundary recovery decodes normally */
-    (void)rk_cvbs_feed(&d, fm, 300u * line_len, 0, 16384u);
+    (void)rk_cvbs_feed(&d, fm, 600u * line_len, 0, 16384u);
     rk_cvbs_decode_drain();
     assert(g_decoded_lines > 100u);
 

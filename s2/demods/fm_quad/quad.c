@@ -572,5 +572,26 @@ int quad8_layout_matches(const uint32_t *words, unsigned stride)
     return 1;
 }
 
+/* With the VTX off and the gain low the noise is below one step of the 8-bit samples: every lane
+ * stands still or nearly so, and quad8_layout_matches has nothing to judge. That is no wrong layout.
+ * 1: a silent ring; 2: all zero, receivers that are not running; 0: neither. An IQ16 ring passes
+ * only when it is silent on a 16 times finer scale, so look again once there is something. */
+int quad8_layout_quiet(const uint32_t *words, unsigned stride)
+{
+    int32_t any = 0;
+    for (unsigned b = 0; b < 8; ++b) {
+        const int8_t *lane = (const int8_t *)words + b;
+        int32_t lo = 127, hi = -128;
+        for (unsigned k = 0; k < QUAD_LAYOUT_RECORDS; ++k, lane += stride * 4u) {
+            if (*lane < lo) lo = *lane;
+            if (*lane > hi) hi = *lane;
+        }
+        if (hi - lo > 8 || lo < -32 || hi > 32)
+            return 0;
+        any |= lo | hi;
+    }
+    return any ? 1 : 2;
+}
+
 #endif
 

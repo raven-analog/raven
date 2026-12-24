@@ -948,13 +948,32 @@ static uint32_t g_probe_kbpms, g_probe_outside;   /* last fill rate (KiB per ms)
  * (zeros, noise or signal: what the antennas gave), so a refusal can be read on the goggles. */
 static uint32_t g_probe_dbg[32];
 static uint32_t g_probe_wait_ms;   /* ms until the write pointer entered the ring */
+/* The newest whole records before write offset `last`. */
+enum { LOOK_WRONG, LOOK_IQ8X4, LOOK_SILENT, LOOK_DEAD };
+static uint32_t g_look[(QUAD_LAYOUT_RECORDS + 1) * 8];
+static uint32_t look_layout(uint32_t ring, uint32_t len, uint32_t last, unsigned stride)
+{
+    const volatile uint32_t *words = (const volatile uint32_t *)(uintptr_t)ring;
+    uint32_t pos = ((last + len - 8192u) % len) & ~31u;
+    unsigned span = (QUAD_LAYOUT_RECORDS + 1) * stride;
+    /* Never across the ring's end (one invalidate must cover the window): such a window is
+     * taken from just before the end, written under one lap ago, behind the write pointer. */
+    if (pos + span * 4u > len) pos = (len - span * 4u) & ~31u;
+    rk_dcache_inv(ring + pos, span * 4u);
+    for (unsigned i = 0; i < span; ++i) g_look[i] = words[pos / 4u + i];
+    if (quad8_layout_matches(g_look, stride)) return LOOK_IQ8X4;
+    const int quiet = quad8_layout_quiet(g_look, stride);
+    return quiet == 1 ? LOOK_SILENT : quiet ? LOOK_DEAD : LOOK_WRONG;
+}
+
+static uint32_t g_probe_silent;    /* the probe took a silent ring: its layout is still to be seen */
 /* Measure the producer before interpreting the ring. Use 1 ms delay + DWT_CYCCNT
  * so even 32 B records at 491.52 MB/s (~491 KB in 1 ms) never wrap a 960 KiB ring. */
 static unsigned probe_quad_stride(uint32_t base, uint32_t ring, uint32_t len,
                                   uint32_t cpt, uint32_t *offset)
 {
     uint32_t stride = 0;
-    const volatile uint32_t *words = (const volatile uint32_t *)(uintptr_t)ring;
+    g_probe_silent = 0u;
     g_probe_dbg[0] = base; g_probe_dbg[1] = ring; g_probe_dbg[2] = len; g_probe_dbg[3] = XTASK_GET_TICK();
     for (unsigned i = 16; i < 32u; ++i) g_probe_dbg[i] = 0u;
     /* After rk_cal_align and the fresh search hold the engine only starts writing when the next
@@ -995,24 +1014,14 @@ static unsigned probe_quad_stride(uint32_t base, uint32_t ring, uint32_t len,
             continue;
         }
 
-        static uint32_t snapshot[(QUAD_LAYOUT_RECORDS + 1) * 8];
-        uint32_t pos = ((last - ring + len - 8192u) % len) & ~31u;
-        unsigned span = (QUAD_LAYOUT_RECORDS + 1) * observed;
-        /* Never across the ring's end (one invalidate must cover the window): such a window is
-         * taken from just before the end, written under one lap ago, behind the write pointer.
-         * CP build only: the n3_0900 release hook has no room for it (24,496 B of 24,448). */
-        if (pos + span * 4u > len) pos = (len - span * 4u) & ~31u;
-        uint32_t index = pos / 4u;
-        rk_dcache_inv(ring + pos, span * 4u);
-        for (unsigned i = 0; i < span; ++i) {
-            snapshot[i] = words[index++];
-            if (index == len / 4u) index = 0;
-        }
-        if (quad8_layout_matches(snapshot, observed)) {
+        const uint32_t look = look_layout(ring, len, last - ring, observed);
+        /* a silent ring until the last attempt: static is a picture too, stream it */
+        if (look == LOOK_IQ8X4 || (look == LOOK_SILENT && attempt + 1u == attempts)) {
+            g_probe_silent = look == LOOK_SILENT;
             *offset = last - ring;
             return observed;
         }
-        for (unsigned i = 0; i < 16u; ++i) g_probe_dbg[16 + i] = snapshot[i];
+        for (unsigned i = 0; i < 16u; ++i) g_probe_dbg[16 + i] = g_look[i];
     }
     return 0;
 }
@@ -1132,7 +1141,11 @@ static struct {
     uint64_t rd_abs;
     struct rk_dma_cursor cursor;
     uint32_t rd_pos, tick, sb, requested_modes;
+    uint32_t words;      /* the ring's own stride, as the probe saw it */
+    uint32_t unsure;     /* started on a silent ring: 1 + the looks in a row that saw another layout */
 } g_sp;
+#define RK_UNSURE_BLOCKS 16u   /* look again every so many blocks (a power of two) */
+#define RK_UNSURE_LOOKS  16u
 
 /* The mailbox and the CP's output sit in shared RAM (0x611f0000..0x611fffff). The CP maps them
  * non-cacheable on its side (rk_cp_fusion.c, MPU region 12); on the AP nothing does, and
@@ -1322,6 +1335,8 @@ __attribute__((noinline)) static void run_iq_stream_blk(void *dev, uint32_t ant_
             if (!continuous) (void)usb_send_all(dev, (const uint8_t *)&fail, sizeof(fail));
             return;
         }
+        g_sp.words = stride;
+        g_sp.unsure = g_probe_silent;
         ring_n = ring_len / sb;
         cursor.previous = offset / sb;
         cursor.cycles = rk_dwt_cycles();
@@ -1512,6 +1527,15 @@ __attribute__((noinline)) static void run_iq_stream_blk(void *dev, uint32_t ant_
         g_prof.total_cycles_lo = (uint32_t)tot;
         g_prof.total_cycles_hi = (uint32_t)(tot >> 32);
         b++;
+        /* It began in silence. With noise or a signal the layout shows after all: right, or this
+         * stream ends and the next one probes again. */
+        if (g_sp.unsure && !(b & (RK_UNSURE_BLOCKS - 1u))) {
+            const uint32_t wr = REG32(base + 0x5cu) - ring_base;
+            const uint32_t look = wr < ring_len ? look_layout(ring_base, ring_len, wr, g_sp.words) : LOOK_DEAD;
+            if (look == LOOK_IQ8X4) g_sp.unsure = 0u;
+            else if (look != LOOK_WRONG) g_sp.unsure = 1u;
+            else if (++g_sp.unsure > RK_UNSURE_LOOKS) goto dma_failed;
+        }
     }
     if (b == nblk) {
         g_sp.on = 1u; g_sp.base = base;

@@ -118,6 +118,53 @@ def test_auto_standard_detects_pal_and_keeps_ntsc(tmp_path, split):
             assert any(color for _rows, color, _hash in r["fields"]), case.name
 
 
+@pytest.mark.parametrize("first_pal", [True, False])
+def test_auto_standard_follows_another_camera(tmp_path, first_pal):
+    exe = nr.build_host(tmp_path)
+    src = tmp_path / "swap.fm8"
+    nr.to_fm_s8(np.concatenate([nr.composite(first_pal, 16, color=True, box=False),
+                                nr.composite(not first_pal, 24, color=True, box=False)])).view(np.uint8).tofile(src)
+    r = subprocess.run([str(exe), f"in={src}", "std=auto"], capture_output=True, text=True, timeout=60)
+    assert r.returncode == 0, r.stderr
+    assert nr.parse(r.stdout)["summary"]["std"] == ("ntsc" if first_pal else "pal")
+
+
+@pytest.mark.parametrize("cn, seed", [(0, 1), (-2, 2)])
+def test_weak_pal_stays_pal(tmp_path, monkeypatch, cn, seed):
+    """One false V-sync in a weak PAL picture made it NTSC for up to 77 fields."""
+    monkeypatch.setattr(nr, "FS", 15360000)
+    monkeypatch.setattr(nr, "DEV_CODES", 3.6e6 * 2 / 15360000 * 127)
+    prog, exe, src = tmp_path / "std.c", tmp_path / "std.exe", tmp_path / "weak.fm8"
+    prog.write_text(r'''
+#include <stdio.h>
+#include <stdint.h>
+#include "fm_cvbs_demod.h"
+#include "rk_cvbs_stream.h"
+static fm_cvbs_demod_t d;
+static uint8_t blk[64][16352];
+int main(int argc, char **argv)
+{
+    FILE *f = fopen(argv[argc - 1], "rb");
+    int pal = 0, back = 0;
+    fm_cvbs_init(&d, 15360000, 1);
+    for (unsigned i = 0; fread(blk[i & 63u], 1, 16352, f) == 16352; i++) {
+        rk_cvbs_feed(&d, blk[i & 63u], 16352, !i, 0);
+        pal |= d.detected_std == CVBS_STD_PAL;
+        back += pal && d.detected_std != CVBS_STD_PAL;
+    }
+    printf("%d %d\n", pal, back);
+    return 0;
+}
+''', encoding="utf-8")
+    subprocess.run([sys.executable, "-m", "ziglang", "cc", "-O2", "-w", f"-I{nr.OPENDJI}", f"-I{nr.DEVICE}",
+                    prog, nr.DEVICE / "rk_cvbs_demod.c", "-o", exe, "-lm"], check=True)
+    bb = nr.composite(True, 100)
+    level = np.where(np.arange(len(bb)) < 4000000, 30.0, cn)
+    nr.through_channel(bb, level, seed).tofile(src)
+    out = subprocess.run([exe, src], check=True, capture_output=True, text=True, timeout=60).stdout
+    assert out.split() == ["1", "0"]
+
+
 def test_noise_is_shown_as_static_and_does_not_lock(tmp_path):
     """#18: with no carrier the decoder draws the noise (static) on its flywheel instead of
     blanking every line, and never claims a lock."""
@@ -496,6 +543,30 @@ def test_shedding_on_backlog_time(tmp_path):
     assert by_time * 2 <= by_lines, (by_time, by_lines)
     shed, p99 = _shed_run(exe, src, "slow=90", "shed_us=12000")
     assert shed > 20 and p99 < 25.0, (shed, p99)
+
+
+def test_patience_needs_time_to_spare(tmp_path):
+    src = tmp_path / "p.c"
+    src.write_text(r'''
+#include <assert.h>
+#include "fm_cvbs_demod.h"
+#include "rk_cvbs_stream.h"
+int main(void)
+{
+    unsigned mean = 0;
+    assert(!rk_cvbs_patience_us(&mean, 0, 51000));             /* the rate is not known yet */
+    assert(rk_cvbs_patience_us(&mean, 31000, 51000) == RK_CVBS_PATIENCE_US);
+    assert(!rk_cvbs_patience_us(&mean, 31000, 25000));         /* 8 KiB blocks: the ring would fill */
+    for (int i = 0; i < 20; i++) assert(rk_cvbs_patience_us(&mean, 70000, 51000));    /* a burst */
+    for (int i = 0; i < 1000; i++) rk_cvbs_patience_us(&mean, 50000, 51000);
+    assert(!rk_cvbs_patience_us(&mean, 50000, 51000));         /* really slow */
+    return 0;
+}
+''', encoding="utf-8")
+    exe = tmp_path / "p.exe"
+    subprocess.run([sys.executable, "-m", "ziglang", "cc", "-UNDEBUG", f"-I{nr.OPENDJI}",
+                    f"-I{nr.DEVICE}", src, "-o", exe], check=True)
+    subprocess.run([exe], check=True, timeout=5)
 
 
 def test_worker_cannot_claim_unpublished_record(tmp_path):

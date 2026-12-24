@@ -1254,6 +1254,16 @@ int main(void)
     assert(rk_canvas_hdr_fresh(&hold_hdr, 1800u, 150u, 1500u) == 1);
     assert(rk_canvas_hdr_fresh(&hold_hdr, 2600u, 150u, 1500u) == 0);
 
+    /* 4. Static is a field like any other: number and height, only not a camera's sync */
+    struct rk_canvas_header field = { .mode = 1u, .h = 240u, .published_ms = 1000u };
+    rk_canvas_mark_field(&field, 7u, 0);
+    assert(rk_canvas_field_seq(&field) == 7u && rk_canvas_field_height(&field) == 240u && !rk_canvas_synced(&field));
+    assert(!rk_canvas_hdr_fresh(&field, 1200u, 150u, 1500u));
+    rk_canvas_mark_field(&field, 8u, 1);
+    assert(rk_canvas_field_seq(&field) == 8u && rk_canvas_synced(&field));
+    rk_canvas_mark_field(&field, 0u, 1);   /* a preview or a blank canvas */
+    assert(!rk_canvas_field_seq(&field) && !rk_canvas_field_height(&field) && !rk_canvas_synced(&field));
+
     printf("fastlock_and_canvas_freshness: OK\n");
     return 0;
 }

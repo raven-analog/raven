@@ -72,12 +72,44 @@ def test_short_fades_keep_the_race(sim, height):
 
 
 @pytest.mark.parametrize("height", [240, 288])
+@pytest.mark.parametrize("drift", [32, 0, -100])
+def test_static_keeps_the_frame_rate(sim, height, drift):
+    """No sync for up to 0.45 s, the decoder's own fields a little longer or shorter than the camera's.
+    The viewer used to end the race after three of them: 40 to 60 fronts lost a minute, and 2 to 3 %
+    of the refreshes showed the field before again."""
+    for drop_us in (120000, 300000):
+        for r in sim(height=height, phase=5000, trim_ppm=250, margin_us=800, block_kib=16, warm=20, secs=80,
+                     drops=1, drop_us=drop_us, drift=drift):
+            assert r["repeats"] < 0.002 and r["whole"] < 0.02 and r["lost"] <= 3, (drop_us, r)
+            assert r["aim"] == 800 and r["p50"] < 3.6, (drop_us, r)   # static teaches the race nothing
+
+
+@pytest.mark.parametrize("height", [240, 288])
+def test_long_static_is_shown_too(sim, height):
+    """The camera's rate has expired: whole fields, and the race again when the signal is back."""
+    for r in sim(height=height, phase=5000, trim_ppm=250, margin_us=800, block_kib=16, warm=20, secs=80,
+                 drops=0.2, drop_us=2000000, drift=32):
+        assert r["repeats"] < 0.03 and 0 < r["whole"] < 0.6 and r["max"] < 3 * FIELD_MS[height], r
+
+
+@pytest.mark.parametrize("height", [240, 288])
 def test_a_late_stripe_costs_its_own_rows(sim, height):
     for r in sim(height=height, phase=5000, warm=20, secs=120, stalls=0.001):
         assert r["late"] > 0, r
         assert not r["lost"] and not r["whole"], r
         assert r["jumps"] <= 2, r   # one 3 ms stall covers a quarter of the rows
         assert r["p50"] < 4.5 and r["p99"] < 6.0, r
+
+
+@pytest.mark.parametrize("height", [240, 288])
+def test_lost_samples_cost_their_own_rows(sim, height):
+    """A block that never came (17 lines, five times a second) used to end the race for its field:
+    half a field stood still for it, 4-5 % of the picture. The missing rows themselves are 0.6 %."""
+    for rows, most in ((17, 0.012), (60, 0.035)):
+        for r in sim(height=height, phase=5000, trim_ppm=250, margin_us=800, block_kib=16, warm=20, secs=60,
+                     gaps=5, gap_rows=rows):
+            assert 0.0 < r["stale"] < most, (rows, r)
+            assert not r["lost"] and not r["whole"] and r["aim"] == 800, (rows, r)
 
 
 @pytest.mark.parametrize("height", [240, 288])
@@ -118,3 +150,26 @@ def test_a_field_pushed_over_the_front_does_not_freeze(sim, height):
             covered += r["covered"]
             assert r["max"] < 3 * FIELD_MS[height], r
     assert covered, "the case was not exercised"
+
+
+@pytest.mark.parametrize("height, ppm", [(240, 240), (240, -240), (288, 225), (288, -225)])
+def test_a_camera_inside_the_trim_is_raced(sim, height, ppm):
+    """The rate estimate stopped at 100 ppm whatever the menu's trim: a slower camera then ate the
+    margin, and at 240 ppm there was no race at all."""
+    for r in sim(height=height, ppm=ppm, trim_ppm=250, margin_us=800, block_kib=16, phase=5000, warm=20,
+                 secs=60, retime=0):
+        assert not r["lost"] and not r["whole"] and not r["jumps"] and not r["repeats"], r
+
+
+@pytest.mark.parametrize("height", [240, 288])
+@pytest.mark.parametrize("ppm", [600, -600, 1905, -1905])
+def test_a_camera_beyond_the_trim_gets_its_own_timing(sim, height, ppm):
+    """Another camera on the next channel; 1905 ppm is one without the half line. One new timing."""
+    for r in sim(height=height, ppm=ppm, trim_ppm=250, margin_us=800, block_kib=16, phase=5000, warm=45, secs=90):
+        assert not r["whole"] and not r["jumps"] and r["repeats"] < 0.002 and not r["retimes"], r   # a late stripe repeats too
+
+
+@pytest.mark.parametrize("height", [240, 288])
+def test_the_timing_stays_for_a_camera_that_fits(sim, height):
+    for r in sim(height=height, ppm=100, trim_ppm=250, margin_us=800, block_kib=16, phase=5000, warm=1, secs=60):
+        assert not r["retimes"], r
