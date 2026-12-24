@@ -11,6 +11,7 @@ Verifies:
 """
 
 from pathlib import Path
+import re
 import subprocess
 import sys
 
@@ -291,6 +292,18 @@ int main(void) {{
     assert(M.state == STARTING && M.num == DJI60 && !P.lent);
     M.set_fails = 0; M.state = IDLE; record_step(1, "state=viewing\\nstandard=1\\n");
 
+    /* The signal drops out just before the start: the last camera's rate */
+    record_step(1, "state=viewing\\nstandard=2\\n");
+    record_step(1, "state=viewing\\nstandard=0\\n");
+    assert(record_press(BY_RC, 0) == 1 && M.num == 50u && M.den == 1u);
+    M.state = RECORDING; record_step(1, "state=viewing\\nstandard=0\\n");
+    M.state = IDLE; record_step(1, "state=viewing\\nstandard=0\\n");
+    assert(M.num == DJI60);
+    record_step(0, ""); record_step(1, "state=viewing\\nstandard=0\\n");       /* a new analog session */
+    assert(record_press(BY_RC, 0) == 1 && M.num == DJI60);
+    M.state = RECORDING; record_step(1, "state=viewing\\nstandard=0\\n");
+    M.state = IDLE; record_step(1, "state=viewing\\nstandard=0\\n");
+
     /* 5. O4 rate set while idle is never overwritten by analog restore */
     uint32_t dji50 = 50u * DJI_DEN;
     M.num = dji50; M.den = DJI_DEN;
@@ -303,3 +316,19 @@ int main(void) {{
     )
 
     _compile_and_run(src, exe, [stubs, NATIVE_UI, SDK_DIR], extra_flags=["-lm"])
+
+
+def test_the_recorder_sees_the_standard_in_the_status_file(tmp_path):
+    """entry.c reads the head of analog.status only. The standard stood kilobytes further on, so
+    the camera's rate was never set and DJI's own (about 30 fps) stayed."""
+    entry = (NATIVE_UI / "entry.c").read_text(encoding="utf-8")
+    size = int(re.search(r"std_status\[(\d+)\]", entry)[1])
+    daemon = (ROOT / "device" / "rk_analogd.c").read_text(encoding="utf-8")
+    body = daemon[daemon.index("static void write_status(void)\n{"):]
+    body = body[:body.index("\n}\n")]
+    assert body.count('"\\nstandard="') == 1
+    head = body[body.index('p_str(p, "mode=")'):body.index('"\\nstandard="')]
+    # all that can stand before it, every alternative added up
+    longest = sum(len(text.replace("\\n", "\n")) for text in re.findall(r'"([^"]*)"', head))
+    assert "p_u64" not in head and "p_hex" not in head and "for (" not in head
+    assert longest + len("\nstandard=1\n") < size - 1, longest
