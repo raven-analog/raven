@@ -17,6 +17,9 @@
 #include "video0_jit.h"
 #include "ui/raven_ui.h"
 #include "view_menu.h"
+#ifndef RK_N3
+#include "flight_log.h"
+#endif
 
 #include <errno.h>
 #include <fcntl.h>
@@ -111,6 +114,21 @@ static void compose_osd_native(uint8_t *luma, uint8_t *chroma, unsigned height)
     for (unsigned y = 0; y < height / 2u; y++)
         rk_osd_compose_uv(v0_osd, (2u * y + 1u) * RK_OSD_H / height, chroma + y * WIDTH);
 }
+
+#ifndef RK_N3
+/* What the receiver says now, to the flight log (the caller reads the OSD every 100 ms). */
+static void log_sample(int log_fd)
+{
+    if (!osd_ready) return;
+    struct fl_sample s = {
+        .mhz = (int32_t)osd_state.freq_mhz, .dbm = osd_state.dbm,
+        .lock = (osd_state.flags & RK_OSD_LOCK) != 0, .std = (uint8_t)osd_state.std,
+    };
+    memcpy(s.ant, osd_state.fusion_weights, sizeof s.ant);
+    memcpy(s.channel, osd_state.band, sizeof s.channel);
+    flight_log_sample(log_fd, &s);
+}
+#endif
 
 static int fresh(const struct stat *st, int64_t limit_ns)
 {
@@ -1095,6 +1113,11 @@ static int run_video0_loop(struct menu_start *start, int lock_fd)
     }
 #endif
     write_view_status("starting", "Starting Raven Analog...");
+#ifndef RK_N3
+    char dvr_rec[256];
+    run_dir_path(dvr_rec, sizeof dvr_rec, "dvr.rec");
+    const int log_fd = flight_log_start(ANALOG_STATUS, dvr_rec);
+#endif
     static struct view_menu vm;
     {
         char logo[300] = "";   /* <mod>/bin/analog_view -> <mod>/assets/raven_logo.rgba */
@@ -1260,6 +1283,9 @@ static int run_video0_loop(struct menu_start *start, int lock_fd)
             last_osd_us = loop_us;
             int need_raster = !vm.ready && vm_topbar_visible(&vm);
             update_osd(need_raster);
+#ifndef RK_N3
+            log_sample(log_fd);
+#endif
             vm_osd(&vm, osd_ready ? &osd_state : NULL);
             if (vm.ready || !vm_topbar_visible(&vm)) v0_osd = NULL;   /* the RAVEN bar replaces the old OSD */
         }
@@ -1662,6 +1688,9 @@ static int run_video0_loop(struct menu_start *start, int lock_fd)
     }
 
     publish_panel_locked(0);
+#ifndef RK_N3
+    if (log_fd >= 0) close(log_fd);   /* ends the log */
+#endif
     stop_jit_mode(&jit);
     stop_beam_mode(&beam);
     vm_close_all(&vm);

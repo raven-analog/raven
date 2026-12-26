@@ -1,0 +1,76 @@
+/* The flight log against a card in a directory: argv[1] holds mounts, card/, status and dvr.rec. */
+#define _GNU_SOURCE
+#include "flight_log.h"
+
+static char g_dir[200];
+static const char *at(const char *name)
+{
+    static char p[4][300];
+    static int i;
+    i = (i + 1) % 4;
+    snprintf(p[i], sizeof p[i], "%s/%s", g_dir, name);
+    return p[i];
+}
+
+static void put(const char *name, const char *text)
+{
+    char tmp[300];
+    snprintf(tmp, sizeof tmp, "%s", at("tmp"));
+    FILE *f = fopen(tmp, "w");
+    fputs(text, f);
+    fclose(f);
+    rename(tmp, at(name));
+}
+
+static void mounts(const char *line)
+{
+    char t[600];
+    snprintf(t, sizeof t, "tmpfs /dev tmpfs rw 0 0\n/dev/block/by-name/dji %s vfat rw 0 0\n%s", at("internal"), line);
+    put("mounts", t);
+}
+
+static void run(int fd, int ticks, struct fl_sample s)
+{
+    for (int i = 0; i < ticks; i++) {
+        if (i % 10 == 0) put("status", "mode=analog\nstandard=1\ngain_db=stock\npq_snr_cdb=2150\nst_fields=60\nst_drops=2\n"
+                                       "st_req_err=0\nrx_to_publish_us=900\nbw_mhz=10\n");
+        flight_log_sample(fd, &s);
+        usleep(100000);
+    }
+}
+
+int main(int argc, char **argv)
+{
+    if (argc != 2) return 2;
+    snprintf(g_dir, sizeof g_dir, "%s", argv[1]);
+    if (chdir(g_dir)) return 2;
+    char card[400], t[64];
+    snprintf(card, sizeof card, "/dev/block/vold/public:179,1 %s vfat rw,dirsync 0 0\n", at("card"));
+    struct fl_sample s = { .mhz = 5806, .dbm = -60, .lock = 1, .std = 1, .ant = { 255, 10, 20, 30 }, .channel = "R5" };
+
+    /* no card: nothing is written anywhere */
+    mounts("");
+    int fd = flight_log_start(at("status"), at("dvr.rec"));
+    run(fd, 5, s);
+    close(fd);
+    usleep(400000);
+
+    mounts(card);
+    fd = flight_log_start(at("status"), at("dvr.rec"));
+    run(fd, 12, s);
+    snprintf(t, sizeof t, "%lld\n", (long long)fl_ms(CLOCK_MONOTONIC));
+    put("dvr.rec", t);
+    run(fd, 3, s);
+    put("card/DCIM/DJI_001/DJI_20200101000000_0002_D.MP4", "x");   /* appears a little later */
+    run(fd, 14, s);
+    s.lock = 0; s.dbm = -90; run(fd, 3, s);
+    s.lock = 1; s.dbm = -60; run(fd, 12, s);
+    unlink(at("dvr.rec"));
+    run(fd, 3, s);
+    s.mhz = 5843; memcpy(s.channel, "R6", 3);
+    run(fd, 3, s);
+    close(fd);
+    usleep(400000);
+    flight_log_sample(fd, &s);      /* a closed log does no harm */
+    return 0;
+}

@@ -101,6 +101,7 @@ static int is_verified_g3_1600(void)
 static void *manager_existing(void) { return R.instance ? *R.instance : NULL; }
 static int state_of(void *rm) { return rm && R.state ? R.state(rm) : IDLE; }
 static int state(void) { return R.get ? R.state(R.get()) : IDLE; }
+int record_rolling(void) { return state_of(manager_existing()) == RECORDING; }
 int record_runs(void) { int s = state(); return s == STARTING || s == RECORDING; }
 
 void record_invalidate_bg_cache(void)
