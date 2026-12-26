@@ -37,7 +37,8 @@ def test_the_log_names_the_recording_and_its_time(tmp_path):
     assert len({line.count(",") for line in text.splitlines()}) == 1, text
     rows = list(csv.DictReader(text.splitlines()))
     events = [r["event"] for r in rows if r["event"]]
-    assert events == ["start", "rec_start", "lock_lost", "lock_back", "rec_stop", "channel", "end"]
+    assert events == ["start", "settings", "rec_start", "lock_lost", "lock_back", "phaselock_lost", "settings",
+                      "rec_stop", "channel", "end"]
     by = {r["event"]: r for r in rows if r["event"]}
 
     clip = "DJI_20200101000000_0002_D.MP4"
@@ -46,10 +47,16 @@ def test_the_log_names_the_recording_and_its_time(tmp_path):
     assert by["channel"]["dvr_file"] == by["channel"]["dvr_s"] == ""
     assert (by["channel"]["channel"], by["channel"]["mhz"]) == ("R6", "5843")
 
+    assert by["start"]["info"] == "raven=v1 smooth=1" and by["phaselock_lost"]["info"] == "reason=clock"
+    first, second = [r["info"] for r in rows if r["event"] == "settings"]
+    assert first == "latency=phaselock picture=auto gain=auto bw=10 sampling=0 width=960"
+    assert second == first.replace("auto gain", "sharp gain")
+
     seconds = [r for r in rows if not r["event"] and r["fields"]]
     assert len(seconds) >= 4
     r = seconds[1]
     assert (r["standard"], r["fields"], r["dropped_blocks"], r["snr_db"], r["gain_db"], r["temp_c"], r["ant1"]) == \
         ("NTSC", "60", "2", "21.5", "", "61", "255")
+    assert (r["clicks"], r["shown"], r["info"]) == ("340", "58", "")
     dip = [r for r in seconds if r["signal_min_dbm"] == "-90"]
     assert dip and all(int(r["lock_pct"]) < 100 for r in dip)

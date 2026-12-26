@@ -29,11 +29,18 @@ static void mounts(const char *line)
     put("mounts", t);
 }
 
+static const char *g_picture = "auto";
+
 static void run(int fd, int ticks, struct fl_sample s)
 {
     for (int i = 0; i < ticks; i++) {
-        if (i % 10 == 0) put("status", "mode=analog\nstandard=1\ngain_db=stock\npq_snr_cdb=2150\nst_fields=60\nst_drops=2\n"
-                                       "st_req_err=0\nrx_to_publish_us=900\nbw_mhz=10\n");
+        if (i % 10 == 0) {
+            char t[500];
+            snprintf(t, sizeof t, "mode=analog\nstandard=1\ngain_mode=auto\ngain_db=stock\npq_snr_cdb=2150\nst_clicks=340\n"
+                     "st_fields=60\nst_drops=2\nst_req_err=0\nrx_to_publish_us=900\nbw_mhz=10\nbw_cfg_mhz=10\n"
+                     "sampling_requested=0\ndecode_width=960\npicture=%s\n", g_picture);
+            put("status", t);
+        }
         flight_log_sample(fd, &s);
         usleep(100000);
     }
@@ -46,17 +53,17 @@ int main(int argc, char **argv)
     if (chdir(g_dir)) return 2;
     char card[400], t[64];
     snprintf(card, sizeof card, "/dev/block/vold/public:179,1 %s vfat rw,dirsync 0 0\n", at("card"));
-    struct fl_sample s = { .mhz = 5806, .dbm = -60, .lock = 1, .std = 1, .ant = { 255, 10, 20, 30 }, .channel = "R5" };
+    struct fl_sample s = { .mhz = 5806, .dbm = -60, .lock = 1, .std = 1, .shown = 58, .phaselock = 1, .lost = { 0, 7 }, .ant = { 255, 10, 20, 30 }, .channel = "R5" };
 
     /* no card: nothing is written anywhere */
     mounts("");
-    int fd = flight_log_start(at("status"), at("dvr.rec"));
+    int fd = flight_log_start(at("status"), at("dvr.rec"), "raven=v1 smooth=1");
     run(fd, 5, s);
     close(fd);
     usleep(400000);
 
     mounts(card);
-    fd = flight_log_start(at("status"), at("dvr.rec"));
+    fd = flight_log_start(at("status"), at("dvr.rec"), "raven=v1 smooth=1");
     run(fd, 12, s);
     snprintf(t, sizeof t, "%lld\n", (long long)fl_ms(CLOCK_MONOTONIC));
     put("dvr.rec", t);
@@ -64,7 +71,7 @@ int main(int argc, char **argv)
     put("card/DCIM/DJI_001/DJI_20200101000000_0002_D.MP4", "x");   /* appears a little later */
     run(fd, 14, s);
     s.lock = 0; s.dbm = -90; run(fd, 3, s);
-    s.lock = 1; s.dbm = -60; run(fd, 12, s);
+    s.lock = 1; s.dbm = -60; s.lost[2] = 1; g_picture = "sharp"; run(fd, 12, s);
     unlink(at("dvr.rec"));
     run(fd, 3, s);
     s.mhz = 5843; memcpy(s.channel, "R6", 3);

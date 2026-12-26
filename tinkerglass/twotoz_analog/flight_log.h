@@ -3,7 +3,8 @@
  * analog session, only while a card is in.
  *
  * A row a second, plus a row at the moment something happens (`event`): start, end, channel, lock_lost,
- * lock_back, rec_start, rec_stop. While DJI's DVR records, every row carries the name of the recording and
+ * lock_back, rec_start, rec_stop, settings (also when one changes) and phaselock_lost, the last two with
+ * the details in `info`. While DJI's DVR records, every row carries the name of the recording and
  * the time in it, so log and video match even when the goggles' clock is wrong.
  *
  * It is a process of its own: a slow card must not hold up the picture, and Android ends a process
@@ -48,17 +49,21 @@
 #define FL_NAME_TRIES 10       /* seconds to look for the DVR's file after it starts */
 #define FL_FREE_MIN (64ull << 20)   /* the last of the card is for the DVR */
 #define FL_HEADER "time,session_s,event,dvr_file,dvr_s,channel,mhz,standard,lock_pct,signal_dbm,signal_min_dbm," \
-                  "ant1,ant2,ant3,ant4,gain_db,snr_db,fields,dropped_blocks,usb_errors,decode_us,bw_mhz,temp_c\n"
+                  "ant1,ant2,ant3,ant4,gain_db,snr_db,clicks,fields,shown,dropped_blocks,usb_errors,decode_us,bw_mhz," \
+                  "temp_c,info\n"
+#define FL_LOST 5              /* RK_BEAM_LOST_N, in that order */
 
 struct fl_sample {
     int32_t mhz, dbm;
-    uint8_t lock, std, ant[4];
+    uint32_t lost[FL_LOST];          /* PhaseLock given up, by reason, since the viewer started */
+    uint8_t lock, std, ant[4], shown, phaselock;   /* shown: fields on the panel in the last second */
     char channel[4];
 };
 
 struct fl_log {
     char status_path[256], dvr_path[256];
     char name[64];                   /* RAVEN_20261226_203500.CSV */
+    char setup[160], settings[200];  /* info of the start row, and of the last settings row */
     char buf[16384];
     size_t len;
     int64_t start_ms, row_ms, flush_ms;
@@ -195,7 +200,7 @@ static int fl_temp(void)
 }
 
 /* event "": the row of this second, with the receiver's status and what the samples since the last one said */
-static void fl_row(struct fl_log *l, const char *event, const char *status)
+static void fl_row(struct fl_log *l, const char *event, const char *status, const char *info)
 {
     if (l->len > sizeof l->buf - 1024) fl_flush(l);
     const int64_t now = fl_ms(CLOCK_MONOTONIC), wall = fl_ms(CLOCK_REALTIME);
@@ -215,13 +220,17 @@ static void fl_row(struct fl_log *l, const char *event, const char *status)
         for (int i = 0; i < 4; i++) fl_put(l, ",%d", s->ant[i]);
     }
     static const struct { const char *key; int div; } cols[] = {
-        { "gain_db", 1 }, { "pq_snr_cdb", 100 }, { "st_fields", 1 }, { "st_drops", 1 }, { "st_req_err", 1 },
+        { "gain_db", 1 }, { "pq_snr_cdb", 100 }, { "st_clicks", 1 }, { "st_fields", 1 }, { NULL, 0 }, { "st_drops", 1 }, { "st_req_err", 1 },
         { "rx_to_publish_us", 1 }, { "bw_mhz", 1 },
     };
-    for (size_t i = 0; i < sizeof cols / sizeof cols[0]; i++) fl_put_status(l, status, cols[i].key, cols[i].div);
+    for (size_t i = 0; i < sizeof cols / sizeof cols[0]; i++) {
+        if (cols[i].key) fl_put_status(l, status, cols[i].key, cols[i].div);
+        else if (*event || !l->n) fl_put(l, ",");
+        else fl_put(l, ",%d", s->shown);
+    }
     const int temp = *event ? 0 : fl_temp();
-    if (temp) fl_put(l, ",%d\n", temp);
-    else fl_put(l, ",\n");
+    if (temp) fl_put(l, ",%d,%s\n", temp, info);
+    else fl_put(l, ",,%s\n", info);
     if (!*event) { l->n = l->locked = 0; l->row_ms = now; }
 }
 
@@ -234,8 +243,14 @@ static void fl_add(struct fl_log *l, const struct fl_sample *s)
     if (!l->n || s->dbm < l->min_dbm) l->min_dbm = s->dbm;
     l->n++;
     l->locked += s->lock != 0;
-    if (had && was.mhz != s->mhz) fl_row(l, "channel", "");
-    if (had && !was.lock != !s->lock) fl_row(l, s->lock ? "lock_back" : "lock_lost", "");
+    if (had && was.mhz != s->mhz) fl_row(l, "channel", "", "");
+    if (had && !was.lock != !s->lock) fl_row(l, s->lock ? "lock_back" : "lock_lost", "", "");
+    static const char *const why[FL_LOST] = { "phase", "signal", "clock", "covered", "stall" };
+    char info[80] = "";
+    for (int i = 0; had && i < FL_LOST; i++)
+        if (s->lost[i] != was.lost[i])
+            snprintf(info + strlen(info), sizeof info - strlen(info), "%sreason=%s", *info ? " " : "", why[i]);
+    if (*info) fl_row(l, "phaselock_lost", "", info);
 }
 
 /* <run>/dvr.rec: the clock at which DJI's recorder started (native_ui/entry.c), gone when it stopped */
@@ -253,7 +268,7 @@ static void fl_dvr_step(struct fl_log *l)
     if (at != l->rec_ms) {
         if (l->rec_ms) {
             if (!l->dvr[0]) fl_find_dvr(l);
-            fl_row(l, "rec_stop", "");
+            fl_row(l, "rec_stop", "", "");
             snprintf(l->last_dvr, sizeof l->last_dvr, "%s", l->dvr);
             l->dvr[0] = 0;
             l->rec_ms = 0;
@@ -264,7 +279,7 @@ static void fl_dvr_step(struct fl_log *l)
             l->name_tries = 0;
             l->name_ms = 0;
             fl_find_dvr(l);
-            fl_row(l, "rec_start", "");
+            fl_row(l, "rec_start", "", "");
         }
     }
     if (l->rec_ms && !l->dvr[0] && l->name_tries < FL_NAME_TRIES && now - l->name_ms >= 1000) {
@@ -292,6 +307,29 @@ static int fl_status(struct fl_log *l, char *buf, size_t n)
     return 1;
 }
 
+/* The settings the menu can change while analog runs: a row at the first status, and one at each change */
+static void fl_settings(struct fl_log *l, const char *status)
+{
+    static const struct { const char *key, *name; } keys[] = {
+        { "picture", "picture" }, { "gain_mode", "gain" }, { "bw_cfg_mhz", "bw" },
+        { "sampling_requested", "sampling" }, { "decode_width", "width" },
+    };
+    char now[sizeof l->settings], want[48];
+    if (!l->have) return;           /* the latency mode comes with the samples */
+    size_t n = (size_t)snprintf(now, sizeof now, "latency=%s", l->s.phaselock ? "phaselock" : "jit");
+    for (size_t i = 0; i < sizeof keys / sizeof keys[0]; i++) {
+        snprintf(want, sizeof want, "\n%s=", keys[i].key);
+        const char *p = strstr(status, want);
+        if (!p) continue;
+        p += strlen(want);
+        const size_t len = strcspn(p, "\n,");
+        n += (size_t)snprintf(now + n, sizeof now - n, " %s=%.*s", keys[i].name, (int)(len < 16 ? len : 16), p);
+    }
+    if (!strcmp(now, l->settings)) return;
+    snprintf(l->settings, sizeof l->settings, "%s", now);
+    fl_row(l, "settings", "", now);
+}
+
 static void fl_run(struct fl_log *l, int fd)
 {
     static char status[16384];
@@ -300,7 +338,7 @@ static void fl_run(struct fl_log *l, int fd)
     localtime_r(&sec, &tm);
     strftime(l->name, sizeof l->name, "RAVEN_%Y%m%d_%H%M%S.CSV", &tm);
     l->start_ms = l->row_ms = l->flush_ms = fl_ms(CLOCK_MONOTONIC);
-    fl_row(l, "start", "");
+    fl_row(l, "start", "", l->setup);
     for (;;) {
         struct pollfd p = { .fd = fd, .events = POLLIN };
         if (poll(&p, 1, 250) > 0) {
@@ -310,17 +348,18 @@ static void fl_run(struct fl_log *l, int fd)
             else if (n == 0 || (errno != EAGAIN && errno != EINTR)) break;   /* the viewer is gone */
         }
         fl_dvr_step(l);
-        if (fl_status(l, status, sizeof status) || fl_ms(CLOCK_MONOTONIC) - l->row_ms >= FL_ROW_MS)
-            fl_row(l, "", status);
+        const int fresh = fl_status(l, status, sizeof status);
+        if (fresh) fl_settings(l, status);
+        if (fresh || fl_ms(CLOCK_MONOTONIC) - l->row_ms >= FL_ROW_MS) fl_row(l, "", status, "");
         if (fl_ms(CLOCK_MONOTONIC) - l->flush_ms >= FL_FLUSH_MS) fl_flush(l);
     }
     fl_dvr_step(l);
-    fl_row(l, "end", "");
+    fl_row(l, "end", "", "");
     fl_flush(l);
 }
 
-/* The viewer's end, or -1. Call before the viewer has threads. */
-static int flight_log_start(const char *status_path, const char *dvr_path)
+/* The viewer's end, or -1. Call before the viewer has threads. setup: what stays the same all session. */
+static int flight_log_start(const char *status_path, const char *dvr_path, const char *setup)
 {
     int sv[2];
     if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sv) < 0) return -1;
@@ -336,6 +375,7 @@ static int flight_log_start(const char *status_path, const char *dvr_path)
         static struct fl_log l;
         snprintf(l.status_path, sizeof l.status_path, "%s", status_path);
         snprintf(l.dvr_path, sizeof l.dvr_path, "%s", dvr_path);
+        snprintf(l.setup, sizeof l.setup, "%s", setup);
         fl_run(&l, sv[1]);
         _exit(0);
     }

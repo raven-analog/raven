@@ -117,13 +117,17 @@ static void compose_osd_native(uint8_t *luma, uint8_t *chroma, unsigned height)
 
 #ifndef RK_N3
 /* What the receiver says now, to the flight log (the caller reads the OSD every 100 ms). */
-static void log_sample(int log_fd)
+_Static_assert(FL_LOST == RK_BEAM_LOST_N, "flight log: a reason for each lost PhaseLock");
+static void log_sample(int log_fd, unsigned shown, int phaselock)
 {
     if (!osd_ready) return;
     struct fl_sample s = {
         .mhz = (int32_t)osd_state.freq_mhz, .dbm = osd_state.dbm,
         .lock = (osd_state.flags & RK_OSD_LOCK) != 0, .std = (uint8_t)osd_state.std,
+        .shown = (uint8_t)(shown < 255u ? shown : 255u), .phaselock = phaselock != 0,
     };
+    for (unsigned i = 0; shared_canvas && i < FL_LOST; i++)
+        s.lost[i] = __atomic_load_n(&shared_canvas->beam.lost[i], __ATOMIC_RELAXED);
     memcpy(s.ant, osd_state.fusion_weights, sizeof s.ant);
     memcpy(s.channel, osd_state.band, sizeof s.channel);
     flight_log_sample(log_fd, &s);
@@ -1114,9 +1118,11 @@ static int run_video0_loop(struct menu_start *start, int lock_fd)
 #endif
     write_view_status("starting", "Starting Raven Analog...");
 #ifndef RK_N3
-    char dvr_rec[256];
+    char dvr_rec[256], setup[160];
     run_dir_path(dvr_rec, sizeof dvr_rec, "dvr.rec");
-    const int log_fd = flight_log_start(ANALOG_STATUS, dvr_rec);
+    snprintf(setup, sizeof setup, "raven=%s deinterlace=%d smooth=%d saver=%d", RAVEN_VERSION,
+             !!session_deinterlace, !!v0_smooth, session.hires_saver);
+    const int log_fd = flight_log_start(ANALOG_STATUS, dvr_rec, setup);
 #endif
     static struct view_menu vm;
     {
@@ -1284,7 +1290,7 @@ static int run_video0_loop(struct menu_start *start, int lock_fd)
             int need_raster = !vm.ready && vm_topbar_visible(&vm);
             update_osd(need_raster);
 #ifndef RK_N3
-            log_sample(log_fd);
+            log_sample(log_fd, fps.output_fps, fixed_height != 0u);
 #endif
             vm_osd(&vm, osd_ready ? &osd_state : NULL);
             if (vm.ready || !vm_topbar_visible(&vm)) v0_osd = NULL;   /* the RAVEN bar replaces the old OSD */

@@ -95,6 +95,7 @@ int rk_cvbs_picture(void);
 void rk_cvbs_force_level(int level);
 int rk_cvbs_pq_level(void);          /* the level the current field is decoded with */
 int rk_cvbs_pq_snr_cdb(void);        /* the last field's measured picture SNR, centi-dB */
+uint32_t rk_cvbs_pq_clicks_total(void);   /* and in every field so far, wraps */
 unsigned rk_cvbs_pq_clicks(void);    /* FM clicks repaired in the last field */
 /* 1 if the field that just completed was decoded (the caller should commit it to the display). */
 int rk_cvbs_last_rendered(void);

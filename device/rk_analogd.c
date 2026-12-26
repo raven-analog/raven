@@ -3179,9 +3179,9 @@ static void write_status(void)
     static u32 last_published, last_submitted, last_windows, last_prefetches;
     static u32 last_rx, last_empty, last_prep;
     static u32 last_blocks, last_fields, last_drops, last_resync, last_rx_away, last_gap_overrun;
-    static u32 last_gap_away, last_gap_other, last_shed, last_req_err, last_ring_waits;
+    static u32 last_gap_away, last_gap_other, last_shed, last_req_err, last_ring_waits, last_clicks;
     /* Each scan entry can use five frequency digits, a signed 16-bit level and separators. */
-    char buf[4832 + MAX_SCAN * sizeof("65535:-32768,")], *p = buf;
+    char buf[4864 + MAX_SCAN * sizeof("65535:-32768,")], *p = buf;
     p = p_str(p, "mode="); p = p_str(p, S.mode == MODE_ANALOG ? "analog" : (S.mode == MODE_SCANNING ? "scanning" : "digital"));
     p = p_str(p, "\ndemod=");
     p = p_str(p, ldi(&g_quad_failed) ? "unavailable" : "quadversity");
@@ -3392,6 +3392,11 @@ static void write_status(void)
         p = p_str(p, "\npq_level="); p = p_u64(p, (u64)rk_cvbs_pq_level());
         p = p_str(p, "\npq_snr_cdb="); p = p_s64(p, (s64)rk_cvbs_pq_snr_cdb());
         p = p_str(p, "\npq_clicks="); p = p_u64(p, (u64)rk_cvbs_pq_clicks());
+        const u32 clicks = rk_cvbs_pq_clicks_total();
+        if (rk_cvbs_picture() != 0) {   /* Sharp does not count them */
+            p = p_str(p, "\nst_clicks="); p = p_u64(p, clicks - last_clicks);
+        }
+        last_clicks = clicks;
         p = p_str(p, "\nchroma_pct="); p = p_u64(p, (u64)rk_cvbs_chroma_pct());
         p = p_str(p, "\ndark_noise="); p = p_u64(p, (u64)rk_cvbs_dark_noise());
     }

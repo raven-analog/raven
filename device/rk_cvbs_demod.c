@@ -246,6 +246,8 @@ int rk_cvbs_picture(void) { return g_pq_mode; }
 void rk_cvbs_force_level(int level) { g_pq_force = level > RK_PQ_ONE ? RK_PQ_ONE : level; }
 int rk_cvbs_pq_level(void) { return __atomic_load_n(&g_pq.level, __ATOMIC_RELAXED); }
 int rk_cvbs_pq_snr_cdb(void) { return __atomic_load_n(&g_pq.snr_cdb, __ATOMIC_RELAXED); }
+static uint32_t g_pq_clicks_total;
+uint32_t rk_cvbs_pq_clicks_total(void) { return __atomic_load_n(&g_pq_clicks_total, __ATOMIC_RELAXED); }
 unsigned rk_cvbs_pq_clicks(void) { return __atomic_load_n(&g_pq.last_clicks, __ATOMIC_RELAXED); }
 
 /* 10 log10(x) for x > 0, within ~0.05 dB (no libm in the daemon) */
@@ -287,6 +289,7 @@ static void rk_pq_field(uint32_t field)
         __atomic_store_n(&g_pq.level, rk_pq_step(g_pq.level, snr, RK_PQ_SNR_HI, RK_PQ_SNR_LO), __ATOMIC_RELAXED);
         __atomic_store_n(&g_pq.colour, rk_pq_step(g_pq.colour, snr, g_pq_col_hi, g_pq_col_lo), __ATOMIC_RELAXED);
         __atomic_store_n(&g_pq.last_clicks, g_pq.clicks, __ATOMIC_RELAXED);
+        __atomic_add_fetch(&g_pq_clicks_total, g_pq.clicks, __ATOMIC_RELAXED);
         const unsigned h = g_pq.nhist;
         __atomic_store_n(&g_pq.hist[h % 8u].level, g_pq.level, __ATOMIC_RELAXED);
         __atomic_store_n(&g_pq.hist[h % 8u].src, g_pq.field, __ATOMIC_RELAXED);
