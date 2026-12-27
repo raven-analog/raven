@@ -335,15 +335,16 @@ int record_press(int trigger, int long_press)
 #define RETIME_LEAST   2.5              /* s of picture: whole numbers of refreshes are told apart from here */
 #define RETIME_SLACK   1.0              /* s: a recording begins a little after the press */
 
-/* The time between two frames, or 0 to leave the file as it is. `unit`: one refresh of the panel. Frames
- * that were lost make the file a little short: up to 3 % they are spread over it. */
+/* The time between two frames, or 0 to leave the file as it is. `unit`: one refresh of the panel. Measured
+ * on a G3: 60 frames a second, 1 in 25 stamped twice as long, and with even times 0.24 % is left. In a long
+ * recording that is more than the slack: up to 3 %, either way, the time between the presses decides. */
 static double record_period(double wall, unsigned frames, double unit)
 {
     if (unit <= 0 || wall <= 0 || frames < 150 || frames * unit < RETIME_LEAST) return 0;
     for (int k = 1; k <= 4; k++) {
-        const double off = wall - frames * k * unit, most = wall * 0.03;
-        if (off <= RETIME_SLACK && off >= -RETIME_SLACK) return k * unit;
-        if (off > 0 && off <= most) return wall / frames;
+        const double d = wall - frames * k * unit, off = d < 0 ? -d : d;
+        if (off <= RETIME_SLACK) return k * unit;
+        if (off <= wall * 0.03) return wall / frames;
     }
     return 0;
 }
