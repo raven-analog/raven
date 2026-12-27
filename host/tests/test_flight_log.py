@@ -19,14 +19,14 @@ def test_the_log_names_the_recording_and_its_time(tmp_path):
                             str(HERE / "data" / "flight_log_check.c"), "-o", str(exe)], capture_output=True, text=True)
     assert built.returncode == 0, built.stderr
     run_dir = tmp_path / "run"
-    clips = run_dir / "card" / "DCIM" / "DJI_001"
+    clips = run_dir / "card" / "DCIM" / "100MEDIA"
     clips.mkdir(parents=True)
     (run_dir / "internal").mkdir()
     (run_dir / "thermal" / "thermal_zone3").mkdir(parents=True)
     (run_dir / "thermal" / "thermal_zone3" / "temp").write_text("61500\n")
-    old = clips / "DJI_20991231235959_0001_D.MP4"     # a later name, from a clock that was wrong
+    old = clips / "DJI_0001.MOV"     # newer than the new one: the goggles' clock went back
     old.write_text("x")
-    os.utime(old, (1_600_000_000, 1_600_000_000))
+    os.utime(old, (4_000_000_000, 4_000_000_000))
     run = subprocess.run([str(exe), str(run_dir)], capture_output=True, text=True, timeout=60)
     assert run.returncode == 0, run.stdout + run.stderr
 
@@ -41,7 +41,7 @@ def test_the_log_names_the_recording_and_its_time(tmp_path):
                       "rec_stop", "channel", "end"]
     by = {r["event"]: r for r in rows if r["event"]}
 
-    clip = "DJI_20200101000000_0002_D.MP4"
+    clip = "100MEDIA/DJI_0002.MOV"
     assert by["lock_lost"]["dvr_file"] == clip and abs(float(by["lock_lost"]["dvr_s"]) - 1.7) < 0.5
     assert by["rec_stop"]["dvr_file"] == clip and abs(float(by["rec_stop"]["dvr_s"]) - 3.2) < 0.6
     assert by["channel"]["dvr_file"] == by["channel"]["dvr_s"] == ""

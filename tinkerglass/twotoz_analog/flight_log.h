@@ -17,8 +17,6 @@
 #ifndef FLIGHT_LOG_H
 #define FLIGHT_LOG_H
 
-#include <ctype.h>
-#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
@@ -28,7 +26,6 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <strings.h>
 #include <sys/prctl.h>
 #include <sys/resource.h>
 #include <sys/socket.h>
@@ -37,6 +34,8 @@
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
+
+#include "native_ui/dcim.h"
 
 #ifndef FL_MOUNTS
 #define FL_MOUNTS "/proc/mounts"
@@ -72,7 +71,7 @@ struct fl_log {
     int64_t rec_ms;                  /* CLOCK_MONOTONIC when the DVR started, 0: not recording */
     int64_t name_ms;
     int name_tries;
-    char dvr[128], last_dvr[128];
+    char dvr[DCIM_NAME], last_dvr[DCIM_NAME];   /* being written, and the last one before it */
     struct timespec status_mtime;
 };
 
@@ -92,13 +91,13 @@ static int fl_card(char *out, size_t n)
     FILE *f = fopen(FL_MOUNTS, "re");
     while (f && !found && fgets(line, sizeof line, f)) {
         if (sscanf(line, "%255s %255s %31s %7s", dev, dir, type, opt) != 4 || strncmp(opt, "rw", 2)) continue;
-        int fat = 0;
+        int fat = !strcmp(dir, DCIM_CARD);      /* where the Goggles 3 have it, whatever the type */
         for (size_t i = 0; i < sizeof types / sizeof types[0]; i++) fat |= !strcmp(type, types[i]);
         if (!fat) continue;
         /* DJI has FAT partitions of its own: a card is what vold mounted, or what holds a DCIM */
         struct stat st;
         snprintf(dcim, sizeof dcim, "%s/DCIM", dir);
-        if (strncmp(dev, "/dev/block/vold/", 16) && (stat(dcim, &st) < 0 || !S_ISDIR(st.st_mode))) continue;
+        if (strcmp(dir, DCIM_CARD) && strncmp(dev, "/dev/block/vold/", 16) && (stat(dcim, &st) < 0 || !S_ISDIR(st.st_mode))) continue;
         snprintf(out, n, "%s", dir);
         found = 1;
     }
@@ -106,34 +105,23 @@ static int fl_card(char *out, size_t n)
     return found;
 }
 
-/* The recording that is being written: the newest DCIM/<dir>/<name>.MP4, no older than the DVR's start */
+/* The recording that is being written: the last file by name, when it was not there before (native_ui/dcim.h) */
 static void fl_find_dvr(struct fl_log *l)
 {
-    char card[256], dcim[300], sub[600], file[900];
+    char card[256], dcim[300], last[DCIM_NAME] = "";
     if (!fl_card(card, sizeof card)) return;
     snprintf(dcim, sizeof dcim, "%s/DCIM", card);
-    /* FAT keeps even seconds, and the start is seen up to 250 ms late */
-    const int64_t since = (fl_ms(CLOCK_REALTIME) - (fl_ms(CLOCK_MONOTONIC) - l->rec_ms)) / 1000 - 3;
-    int64_t best = since - 1;
-    DIR *d = opendir(dcim);
-    struct dirent *e, *g;
-    while (d && (e = readdir(d))) {
-        if (e->d_name[0] == '.') continue;
-        snprintf(sub, sizeof sub, "%s/%s", dcim, e->d_name);
-        DIR *s = opendir(sub);
-        while (s && (g = readdir(s))) {
-            const char *dot = strrchr(g->d_name, '.');
-            struct stat st;
-            if (!dot || dot == g->d_name || strcasecmp(dot, ".mp4") || !strcmp(g->d_name, l->last_dvr) ||
-                strlen(g->d_name) >= sizeof l->dvr) continue;
-            snprintf(file, sizeof file, "%s/%s", sub, g->d_name);
-            if (stat(file, &st) < 0 || !S_ISREG(st.st_mode) || (int64_t)st.st_mtime <= best) continue;
-            best = st.st_mtime;
-            snprintf(l->dvr, sizeof l->dvr, "%s", g->d_name);
-        }
-        if (s) closedir(s);
-    }
-    if (d) closedir(d);
+    if (dcim_list(dcim, l->last_dvr, NULL, 0, last) > 0) memcpy(l->dvr, last, sizeof l->dvr);
+}
+
+/* What is there while nothing records, so the next one is told apart */
+static void fl_before_dvr(struct fl_log *l)
+{
+    char card[256], dcim[300];
+    l->last_dvr[0] = 0;
+    if (!fl_card(card, sizeof card)) return;
+    snprintf(dcim, sizeof dcim, "%s/DCIM", card);
+    (void)dcim_list(dcim, "", NULL, 0, l->last_dvr);
 }
 
 static void fl_flush(struct fl_log *l)
@@ -269,8 +257,8 @@ static void fl_dvr_step(struct fl_log *l)
         if (l->rec_ms) {
             if (!l->dvr[0]) fl_find_dvr(l);
             fl_row(l, "rec_stop", "", "");
-            snprintf(l->last_dvr, sizeof l->last_dvr, "%s", l->dvr);
             l->dvr[0] = 0;
+            fl_before_dvr(l);
             l->rec_ms = 0;
             fl_flush(l);
         }
@@ -338,6 +326,7 @@ static void fl_run(struct fl_log *l, int fd)
     localtime_r(&sec, &tm);
     strftime(l->name, sizeof l->name, "RAVEN_%Y%m%d_%H%M%S.CSV", &tm);
     l->start_ms = l->row_ms = l->flush_ms = fl_ms(CLOCK_MONOTONIC);
+    fl_before_dvr(l);
     fl_row(l, "start", "", l->setup);
     for (;;) {
         struct pollfd p = { .fd = fd, .events = POLLIN };

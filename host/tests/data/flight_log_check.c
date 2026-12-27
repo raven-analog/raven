@@ -68,7 +68,7 @@ int main(int argc, char **argv)
     snprintf(t, sizeof t, "%lld\n", (long long)fl_ms(CLOCK_MONOTONIC));
     put("dvr.rec", t);
     run(fd, 3, s);
-    put("card/DCIM/DJI_001/DJI_20200101000000_0002_D.MP4", "x");   /* appears a little later */
+    put("card/DCIM/100MEDIA/DJI_0002.MOV", "x");   /* appears a little later */
     run(fd, 14, s);
     s.lock = 0; s.dbm = -90; run(fd, 3, s);
     s.lock = 1; s.dbm = -60; s.lost[2] = 1; g_picture = "sharp"; run(fd, 12, s);

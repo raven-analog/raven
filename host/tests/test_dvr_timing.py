@@ -186,6 +186,7 @@ static int __system_property_get(const char *k, char *v) {{
 }}
 
 #include "record.c"
+#include "movtime.c"
 
 /* Mock capture.c: 1 while DJI's capture takes every refresh */
 static int g_every = 1, g_gives;
