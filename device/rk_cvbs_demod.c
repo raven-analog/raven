@@ -1681,13 +1681,19 @@ static struct {
     unsigned count;
 } g_levels;
 
-/* NTSC black above blanking, of the span: see rk_ntsc_black. Decode thread only. */
+/* NTSC black above blanking, of the span: see rk_black_field. Decode thread only. */
 static struct {
     uint16_t bins[64];
     unsigned patches;
     uint32_t field;
     float black;
 } g_black = { .black = RK_ACC_SETUP };
+
+/* White above blanking (demodulated units): see rk_white_field. Decode thread only. */
+static struct {
+    uint16_t bins[64];
+    float span, held, sync;     /* white; the field's own span; its sync heights added up */
+} g_white;
 
 static void rk_insert_level(float *values, unsigned n, float x)
 {
@@ -1729,6 +1735,7 @@ static void rk_track_levels(const struct rk_line_rec *r, float *blank, float *in
             g_black.patches = 0;
             g_black.black = RK_ACC_SETUP;
             __builtin_memset(g_black.bins, 0, sizeof g_black.bins);
+            __builtin_memset(&g_white, 0, sizeof g_white);
         }
     }
     if (r->v.frames_completed != g_levels.field) {
@@ -1756,41 +1763,72 @@ static void rk_track_levels(const struct rk_line_rec *r, float *blank, float *in
     g_levels.invert = r->invert;
 }
 
+static float rk_ntsc_black(void)
+{
+    if (g_setup_mode == 0) return 0.0f;
+    return g_setup_mode == 1 || (g_setup_mode < 0 && g_pq_mode != 1) ? RK_ACC_SETUP : g_black.black;
+}
+
 /* The camera's black, from blanking (0) up to broadcast NTSC's 7.5 % setup. Many FPV cameras have
  * no setup, or less of it: taking 7.5 % off anyway turns their shadows solid black. The picture shows
  * it: nothing is darker than black. A level is the mean of 32 pixels, so noise does not pass for
  * black, and a field's black is the one 1/64 of its patches lie under. It is the camera's and not the
  * scene's: down over about a quarter of a second, up only over a minute, so the brightness does not
  * follow what is in view. */
-static float rk_ntsc_black(const int16_t *y, int32_t blank, float inv, unsigned row, uint32_t field)
+static void rk_black_field(void)
 {
-    if (g_setup_mode == 0) return 0.0f;
-    if (g_setup_mode == 1 || (g_setup_mode < 0 && g_pq_mode != 1)) return RK_ACC_SETUP;
+    unsigned b = 0, under = g_black.bins[0];
+    while (under * 64u < g_black.patches && b < 63u) under += g_black.bins[++b];
+    float at = ((float)b - 0.5f) * (1.0f / 512.0f);      /* the bin's lower edge */
+    at = at < 0.0f ? 0.0f : at > RK_ACC_SETUP ? RK_ACC_SETUP : at;
+    const float step = at - g_black.black;
+    g_black.black += step * (step < 0.0f ? 1.0f / 8.0f : 1.0f / 4096.0f);
+}
+
+/* The picture's white. rk_track_levels' span comes from the sync and the lines' envelope: too small
+ * for a camera that goes over 100 IRE or has a low sync, and for a bright sky over a dark ground (most
+ * lines hold no white). Those whites were cut off flat. 1/128 of a field's patches lie over its white;
+ * up over about a quarter of a second. What is over 100 IRE (2.5 x sync) is the camera's: down over a
+ * minute, as black. The rest is the scene's, down over a second. */
+static void rk_white_field(void)
+{
+    unsigned b = 63, over = g_white.bins[63];
+    while (over * 128u < g_black.patches && b) over += g_white.bins[--b];
+    const float full = g_white.sync * 2.5f / (float)g_black.patches;
+    const float low = full < g_white.held ? full : g_white.held;
+    if (g_white.span < low) g_white.span = low;
+    const float step = (b ? g_white.held * (1.0f + (float)(b + 1u) * (1.0f / 128.0f)) : low) - g_white.span;
+    g_white.span += step * (step > 0.0f ? 1.0f / 8.0f : g_white.span > full ? 1.0f / 4096.0f : 1.0f / 64.0f);
+}
+
+/* Black and white from the same patches, for the lines after them. sync: the line's sync height. */
+static void rk_measure_levels(const int16_t *y, int32_t blank, float inv, float sync, unsigned row, uint32_t field)
+{
     if (field != g_black.field) {
         if (g_black.patches >= 256u) {
-            unsigned b = 0, under = g_black.bins[0];
-            while (under * 64u < g_black.patches && b < 63u) under += g_black.bins[++b];
-            float at = ((float)b - 0.5f) * (1.0f / 512.0f);      /* the bin's lower edge */
-            at = at < 0.0f ? 0.0f : at > RK_ACC_SETUP ? RK_ACC_SETUP : at;
-            const float step = at - g_black.black;
-            g_black.black += step * (step < 0.0f ? 1.0f / 8.0f : 1.0f / 4096.0f);
+            rk_black_field();
+            rk_white_field();
         }
         __builtin_memset(g_black.bins, 0, sizeof g_black.bins);
+        __builtin_memset(g_white.bins, 0, sizeof g_white.bins);
+        g_white.sync = 0.0f;
         g_black.patches = 0;
         g_black.field = field;
     }
     /* no blanking at the edges; every fourth row is plenty */
     if (g_levels.ready && row >= 16u && row < 224u && !(row & 3u)) {
         const float k = inv * (512.0f / (32.0f * 4096.0f));
+        g_white.held = 1.0f / inv;
         for (int x = 32; x + 32 <= g_decode_width - 32; x += 32) {
             int32_t sum = -32 * blank;
             for (int i = 0; i < 32; i++) sum += y[x + i];
-            const int b = (int)((float)sum * k + 0.5f);
+            const int b = (int)((float)sum * k + 0.5f), w = (b - 512) / 4;
             g_black.bins[b < 0 ? 0 : b > 63 ? 63 : b]++;
+            g_white.bins[w < 0 ? 0 : w > 63 ? 63 : w]++;
+            g_white.sync += sync;
             g_black.patches++;
         }
     }
-    return g_black.black;
 }
 
 /* Picture: FM clicks filled by a straight line from the good sample before to the good one after
@@ -2867,7 +2905,7 @@ struct rk_front {
     uint16_t top;                                   /* the line's largest |FM code|, 128: not known or clicks */
     uint16_t short_x;                               /* g_decode_width on nominal lines; clamp index if short */
     int16_t short_c, short_s;                       /* clamped subcarrier value for x >= short_x */
-    float blank_f, inv;                             /* the line's own levels (C2) */
+    float blank_f, inv, sync_h;                     /* the line's own levels (C2) */
     float noise;                                    /* the sync tip's noise / span^2, or < 0 */
     unsigned clicks;
     int64_t sc, ss;                                 /* the burst sums */
@@ -3236,6 +3274,7 @@ static void rk_line_front(const struct rk_line_rec *r, struct rk_front *f, struc
             f->noise = per * inv * inv;
             f->clicks = pq_clicks;
         }
+        f->sync_h = line_sync_h;
     }
     f->blank_f = blank_f;
     f->inv = inv;
@@ -3330,7 +3369,7 @@ static void rk_line_front(const struct rk_line_rec *r, struct rk_front *f, struc
 static void rk_line_back(fm_cvbs_demod_t *d, const struct rk_line_rec *r, struct rk_front *f, int nv12,
                          uint8_t *ny, uint8_t *nuv)
 {
-    int16_t *const ycol = f->ya;   /* reuse f->ya in-place after rk_ntsc_black() */
+    int16_t *const ycol = f->ya;   /* reuse f->ya in-place after rk_measure_levels() */
     static uint8_t y8[RK_FIELD_MAX_WIDTH], cb8[RK_FIELD_MAX_WIDTH], cr8[RK_FIELD_MAX_WIDTH];
     static int32_t urot[RK_FIELD_MAX_WIDTH], vrot[RK_FIELD_MAX_WIDTH];
     const int32_t *ucol = urot, *vcol = vrot;
@@ -3395,8 +3434,16 @@ static void rk_line_back(fm_cvbs_demod_t *d, const struct rk_line_rec *r, struct
     if (blank < -32768) blank = -32768;
 
     /* 4. the comb's luma off black, the colour, the matrix, the row */
-    const float black = g_acc_on && !is_pal ?
-        rk_ntsc_black(f->ya, blank, inv, r->v.row, r->v.frames_completed) : 0.0f;
+    /* only from lines whose own levels are the held ones: static, a line without its sync edge and the
+     * first field after a loss say nothing about the camera */
+    const float off = (f->blank_f - blank_f) * inv, tip = f->sync_h * inv;
+    if (g_acc_on && (g_pq_mode == 1 || g_setup_mode == 2) && f->clicks < 16u && r->v.edge_valid &&
+        off > -0.08f && off < 0.08f && tip > 0.25f && tip < 0.54f)
+        rk_measure_levels(f->ya, blank, inv, f->sync_h, r->v.row, r->v.frames_completed);
+    const float black = g_acc_on && !is_pal ? rk_ntsc_black() : 0.0f;
+    /* how much the white widens the span; the colour stays as the burst has it */
+    float wide = g_acc_on && g_pq_mode == 1 ? (g_white.span * inv - black) / (1.0f - black) : 1.0f;
+    if (wide < 1.0f) wide = 1.0f;
     if (black > 0.0f) {
         /* NTSC: black above blanking (the burst read blanking itself) */
         int32_t b2 = blank + rk_fx_round(black / inv * 4096.0f);
@@ -3420,7 +3467,7 @@ static void rk_line_back(fm_cvbs_demod_t *d, const struct rk_line_rec *r, struct
     if (!pq_sat) use_chroma = 0;
     struct rk_fx_mat m;
     /* cvbs_acc: the ACC gain and the calibration go into the matrix (its shift has the room) */
-    rk_fx_matrix(inv, (g_acc_on && use_chroma ? acc_gain * g_chroma * (is_pal ? RK_ACC_CAL_PAL : RK_ACC_CAL) : 1.0f) *
+    rk_fx_matrix(inv / wide, wide * (g_acc_on && use_chroma ? acc_gain * g_chroma * (is_pal ? RK_ACC_CAL_PAL : RK_ACC_CAL) : 1.0f) *
                       (pq_sat < 256 ? (float)pq_sat * (1.0f / 256.0f) : 1.0f), &m);
     int fused_rot = 0, narrow = 0;
     int32_t bc2_saved = 0, bs2_saved = 0;

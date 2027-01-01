@@ -1,4 +1,4 @@
-"""NTSC: black is the camera's own (rk_ntsc_black), not always 7.5 % above blanking. Host-tested."""
+"""NTSC: black is the camera's own (rk_black_field), not always 7.5 % above blanking. Host-tested."""
 import sys
 from pathlib import Path
 
