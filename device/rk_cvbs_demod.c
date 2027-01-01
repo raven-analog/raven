@@ -225,7 +225,7 @@ static int g_pq_mode = 1, g_pq_force = -1;
 static struct {
     float acc;                       /* sum of the lines' noise / span^2 this field */
     unsigned lines, clicks;
-    uint32_t field;
+    uint32_t field, rate;
     int seen;
     int level, colour, snr_cdb;      /* published (relaxed atomics: the status reads them) */
     unsigned last_clicks;
@@ -277,6 +277,17 @@ static int rk_pq_step(int level, float snr, float hi, float lo)
     return level;
 }
 
+/* The sync tip's noise reaches past the colour: with 20 MHz reception, and more at a higher rate,
+ * the meter reads the same colour this much lower than at 10 MHz (dB, simulated), and a picture with
+ * good colour went grey. The colour fade takes it off. */
+static int g_wide;
+void rk_cvbs_set_wide(int wide) { __atomic_store_n(&g_wide, wide != 0, __ATOMIC_RELAXED); }
+static float rk_pq_wide_db(uint32_t rate)
+{
+    if (!__atomic_load_n(&g_wide, __ATOMIC_RELAXED)) return 0.0f;
+    return rate == 30720000u ? 7.8f : rate == 20480000u ? 6.3f : 4.8f;
+}
+
 /* At a field boundary (decode thread): the last field's SNR and the levels the next one gets. */
 static void rk_pq_field(uint32_t field)
 {
@@ -287,7 +298,7 @@ static void rk_pq_field(uint32_t field)
         const float snr = noise > 1e-12f ? -rk_pq_db(noise) : 99.0f;
         __atomic_store_n(&g_pq.snr_cdb, (int)(snr * 100.0f), __ATOMIC_RELAXED);
         __atomic_store_n(&g_pq.level, rk_pq_step(g_pq.level, snr, RK_PQ_SNR_HI, RK_PQ_SNR_LO), __ATOMIC_RELAXED);
-        __atomic_store_n(&g_pq.colour, rk_pq_step(g_pq.colour, snr, g_pq_col_hi, g_pq_col_lo), __ATOMIC_RELAXED);
+        __atomic_store_n(&g_pq.colour, rk_pq_step(g_pq.colour, snr + rk_pq_wide_db(g_pq.rate), g_pq_col_hi, g_pq_col_lo), __ATOMIC_RELAXED);
         __atomic_store_n(&g_pq.last_clicks, g_pq.clicks, __ATOMIC_RELAXED);
         __atomic_add_fetch(&g_pq_clicks_total, g_pq.clicks, __ATOMIC_RELAXED);
         const unsigned h = g_pq.nhist;
@@ -3388,6 +3399,7 @@ static void rk_line_back(fm_cvbs_demod_t *d, const struct rk_line_rec *r, struct
     const int pq_on = g_pq_mode != 0, pq_level = f->level;
     if (f->noise >= 0.0f) {
         g_pq.acc += f->noise;
+        g_pq.rate = r->sample_rate_hz;
         g_pq.lines++;
         g_pq.clicks += f->clicks;
     }

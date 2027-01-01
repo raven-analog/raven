@@ -516,6 +516,30 @@ def test_setup_keeps_the_colour_with_the_luma(tmp_path):
     assert abs(got[1] / got[0] * 0.925 - 1.0) < 0.02, got
 
 
+def test_colour_at_20_mhz_goes_grey_no_earlier_than_at_10(tmp_path):
+    """20 MHz reception lets in noise above the colour, and the fade took the same colour for a 5 dB
+    weaker one: grey at a carrier-to-noise ratio where the burst still locks every line. With wide=1
+    the picture is nearer the clean one, and noise alone stays grey."""
+    exe = nr.build_host(tmp_path)
+    src, dump = tmp_path / "in.fm8", tmp_path / "out.bin"
+
+    def run(fm, *args):
+        fm.view(np.uint8).tofile(src)
+        subprocess.run([str(exe), f"in={src}", "std=ntsc", "pq=1", f"dump={dump}", *args], check=True, capture_output=True)
+        d = np.fromfile(dump, dtype=np.uint32).reshape(-1, 642)
+        d = d[(d[:, 0] >= d[:, 0].max() - 3) & (d[:, 0] < d[:, 0].max()) & (d[:, 1] < 236)][:, 2:]
+        return (d >> 8 & 255).astype(float) - 128 + 1j * ((d >> 16 & 255).astype(float) - 128)
+
+    bb = nr.composite(False, 14, box=False, burst_ire=20.0)
+    clean = run(_through_rf(bb, 20, 0))
+    noisy = _through_rf(bb, 20, 0, cnr=12)
+    error = lambda z: float(np.sqrt(np.mean(np.abs(z - clean) ** 2)))
+    old, new = (run(noisy, f"wide={w}") for w in (0, 1))
+    assert error(new) < 0.75 * error(old) and error(new) < 0.6 * error(0 * clean), (error(old), error(new))
+    noise = run(nr.through_channel(np.zeros(len(bb)), 0.0, seed=5, carrier=False), "wide=1")
+    assert np.mean(np.any(noise != 0, axis=1)) < 0.02
+
+
 def test_colour_noise_stays_grey(tmp_path):
     from raven_analog.fmrec import read_dump
     exe = nr.build_host(tmp_path)

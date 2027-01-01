@@ -2384,6 +2384,7 @@ static void bw_applied(u32 bw)
 {
     g_bw_cur = bw;
     rk_cvbs_set_narrow(g_bw20_cap && bw == RK_BW_CODE_10M);
+    rk_cvbs_set_wide(bw == RK_BW_CODE_20M);
 }
 
 /* Switch active RF bandwidth (4 = 10 MHz Rescue, 5 = 20 MHz) cleanly mid-stream without

@@ -102,6 +102,7 @@ grass, sky and orange (NTSC and PAL, every rate, 20 MHz). What was wrong is the 
 | ACC followed the noise peaks of single bursts | -7 % at 20 dB CNR, -25 % at 15 dB | the flywheel's mean burst |
 | NTSC setup taken off the luma, not the colour | -7.5 % with a setup camera | both |
 | the comb keeps more colour at a higher rate | NTSC +8 / +15 %, PAL +13 / +24 % at High / Full | a factor per rate |
+| the noise meter reads 5-8 dB lower at 20 MHz for the same colour | grey from 10 dB CNR, where 10 MHz keeps its colour | the fade takes that off (`rk_cvbs_set_wide`) |
 
 **PAL at 10 MHz stays uneven (up to 2x between colours).** 4.43 MHz on either side of the carrier does
 not fit the channel, so most brightness levels lose one FM sideband and half their colour, and mid-grey

@@ -291,7 +291,7 @@ int main(int argc, char **argv)
     uint32_t fs = 15360000u;   /* fs=20480000, 30720000: High, Full */
     unsigned width = 0, d960 = 0, quarter = 0;
     int pq = 0, pql = -1;   /* picture: 0 sharp (the goldens), 1 auto, 2 rescue; pql pins the level */
-    int setup_mode = -1, clickw = -1, lift = -1, core = -1, colhi = -1, collo = -1, chroma = -1, narrow = 0, dark = -1;
+    int setup_mode = -1, clickw = -1, lift = -1, core = -1, colhi = -1, collo = -1, chroma = -1, narrow = 0, wide = 0, dark = -1;
     uint32_t lead = 0;   /* a known gap of N samples after the first block: a long-running stream */
     for (int i = 1; i < argc; i++) {
         char *a = argv[i];
@@ -328,6 +328,7 @@ int main(int argc, char **argv)
         else if (!strncmp(a, "collo=", 6)) collo = atoi(a + 6);
         else if (!strncmp(a, "chroma=", 7)) chroma = atoi(a + 7);
         else if (!strncmp(a, "narrow=", 7)) narrow = atoi(a + 7);
+        else if (!strncmp(a, "wide=", 5)) wide = atoi(a + 5);
         else if (!strncmp(a, "fs=", 3)) fs = (uint32_t)strtoul(a + 3, NULL, 10);
         else if (!strncmp(a, "width=", 6)) width = (unsigned)atoi(a + 6);      /* with out=nv12 */
         else if (!strncmp(a, "d960=", 5)) d960 = (unsigned)atoi(a + 5);
@@ -398,6 +399,7 @@ int main(int argc, char **argv)
         if (collo >= 0) rk_cvbs_set_pq_col_lo((float)collo / 10.0f);
         if (chroma >= 0) rk_cvbs_set_chroma_pct((unsigned)chroma);
         rk_cvbs_set_narrow(narrow);
+        rk_cvbs_set_wide(wide);
         if (dark >= 0) rk_cvbs_set_dark_colour(dark);
         if (!strcmp(std, "pal")) g_d.force_std = g_d.detected_std = CVBS_STD_PAL;
         else if (!strcmp(std, "ntsc")) g_d.force_std = g_d.detected_std = CVBS_STD_NTSC;

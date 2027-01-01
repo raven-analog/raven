@@ -75,6 +75,7 @@ void rk_cvbs_set_acc(int on);
 int rk_cvbs_acc(void);
 void rk_cvbs_set_chroma_pct(unsigned pct);
 void rk_cvbs_set_narrow(int narrow);   /* 1: 10 MHz RF, limit the ACC boost (default 0) */
+void rk_cvbs_set_wide(int wide);       /* 1: 20 MHz RF, whose noise meter reads lower (default 0) */
 void rk_cvbs_set_acc_hold(int v);
 void rk_cvbs_set_pq_col_lo(float v);
 void rk_cvbs_set_pq_col_hi(float v);
