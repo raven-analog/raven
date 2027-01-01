@@ -372,16 +372,20 @@ def test_compare_dumps_sees_rounding_and_missing_rows():
     assert nr.compare_dumps(a, dump([(0, 0, px)]))["rows_only_one_side"] == 1
 
 
-def _through_rf(bb, mhz, offset_hz):
+def _through_rf(bb, mhz, offset_hz, cnr=None):
     """FM at 4 x FS, through the channel filter of a 10 or 20 MHz receiver (flat to 90 % of its
     half width) and down to FS as the hook does it: 10 MHz direct, 20 MHz as the mean of sample
-    pairs. A model of the RF path, not a recording."""
+    pairs. cnr: dB in 9 MHz. A model of the RF path, not a recording."""
     k = 4
     n = len(bb) // 65536 * 65536                # a fast FFT length
     spec = np.fft.rfft(bb[:n])
     up = np.fft.irfft(np.concatenate((spec, np.zeros(n * k // 2 + 1 - len(spec)))), n * k) * k
     hz = (up - 0.5) * nr.DEV_CODES / 127.0 * nr.FS / 2 + offset_hz
-    iq = np.fft.fft(np.exp(2j * np.pi * np.cumsum(hz) / (nr.FS * k)))
+    iq = np.exp(2j * np.pi * np.cumsum(hz) / (nr.FS * k))
+    if cnr is not None:
+        rng = np.random.default_rng(1)
+        iq += np.sqrt(0.5 * 10 ** (-cnr / 10) * nr.FS * k / 9e6) * (rng.standard_normal(n * k) + 1j * rng.standard_normal(n * k))
+    iq = np.fft.fft(iq)
     f = np.abs(np.fft.fftfreq(n * k, 1 / (nr.FS * k)))
     edge = mhz * 0.45e6
     iq = np.fft.ifft(iq * np.clip((edge * 1.08 - f) / (edge * 0.08), 0.0, 1.0))
@@ -390,28 +394,46 @@ def _through_rf(bb, mhz, offset_hz):
     return np.clip(np.round(d), -127, 127).astype(np.int8)
 
 
-def _bar_colour(exe, tmp_path, pal, burst_scale, acc=1, pq=0, rf=None, narrow=0):
+def _at_rate(bb, fs):
+    """The composite as the FM_S8 stream of that rate: band-limited resampling."""
+    if fs == nr.FS:
+        return nr.to_fm_s8(bb)
+    n = len(bb) // 65536 * 65536
+    m = n * (fs // 5120000) // 3
+    spec = np.fft.rfft(bb[:n])
+    up = np.fft.irfft(np.concatenate((spec, np.zeros(m // 2 + 1 - len(spec)))), m) * m / n
+    return nr.to_fm_s8(up, nr.FS / fs)
+
+
+def _bar_colour(exe, tmp_path, pal, burst_scale, acc=1, pq=0, rf=None, narrow=0, above=None, fs=nr.FS):
     """Colour strength of the 75 % bars as a share of their correct Cb/Cr, and the largest hue
     error (degrees), with the burst and the chroma both at burst_scale x nominal. rf: (MHz,
-    carrier offset in Hz) sends them through _through_rf first."""
+    carrier offset in Hz) sends them through _through_rf first. above: the level of a field without
+    bars above them, 0 blanking to 1 white. fs: the sample rate (20480000 High, 30720000 Full)."""
     import math
     from raven_analog.fmrec import read_dump
     src = tmp_path / "bars.fm8"
     bb = nr.composite(pal, 8, burst_ire=20.0, cscale=burst_scale)
-    src.write_bytes((_through_rf(bb, *rf) if rf else nr.to_fm_s8(bb)).tobytes())
+    if above is not None:
+        (lines, first), us = (312, 23) if pal else (262, 20), nr.FS * 1e-6
+        for i, s in enumerate(nr.line_starts(pal, 8)):
+            if first <= i % lines < first + 140:
+                bb[s + int(10.5 * us):s + int(62 * us)] = nr.BLANK + above * (nr.WHITE - nr.BLANK)
+    src.write_bytes((_through_rf(bb, *rf) if rf else _at_rate(bb, fs)).tobytes())
     dump = tmp_path / "bars.dump"
     subprocess.run([str(exe), f"in={src}", "color=1", "std=" + ("pal" if pal else "ntsc"), f"acc={acc}",
-                    f"pq={pq}", f"narrow={narrow}", f"dump={dump}"], check=True, capture_output=True)
+                    f"pq={pq}", f"narrow={narrow}", f"fs={fs}", f"dump={dump}"], check=True, capture_output=True)
     d = read_dump(dump.read_bytes())
-    px = np.array([d[sorted(d)[5]][r] for r in range(30, 60)])
+    first = 30 if above is None else 160
+    px = np.array([d[sorted(d)[5]][r] for r in range(first, first + 30)])
     share, hue = [], []
     for i, c in enumerate([(1, 1, 0), (0, 1, 1), (0, 1, 0), (1, 0, 1), (1, 0, 0), (0, 0, 1)], 1):
         seg = px[:, int((i + .3) * 640 / 7):int((i + .7) * 640 / 7)]
         cb = np.median(((seg >> 8) & 255).astype(int)) - 128
         cr = np.median(((seg >> 16) & 255).astype(int)) - 128
         r, g, b = (0.75 * v for v in c)
-        y = 0.299 * r + 0.587 * g + 0.114 * b
-        ecb, ecr = 224 * (b - y) / 1.772, 224 * (r - y) / 1.402
+        y = 0.2126 * r + 0.7152 * g + 0.0722 * b      # the decoder writes BT.709
+        ecb, ecr = 224 * (b - y) / 1.8556, 224 * (r - y) / 1.5748
         share.append(math.hypot(cb, cr) / math.hypot(ecb, ecr))
         hue.append(abs((math.degrees(math.atan2(cr, cb) - math.atan2(ecr, ecb)) + 180) % 360 - 180))
     return float(np.mean(share)), max(hue)
@@ -422,7 +444,7 @@ def test_colour_ntsc_bars_have_their_level_and_a_weak_burst_keeps_colour(tmp_pat
     a burst at 0.4x nominal (what an FM link often leaves) still in colour, hue right. The old
     path (acc=0) killed colour below ~0.95x and gave 0.6x of the level."""
     exe = nr.build_host(tmp_path)
-    for scale, lo, hi in ((1.0, 0.9, 1.1), (0.7, 0.9, 1.1), (0.4, 0.75, 1.1)):
+    for scale, lo, hi in ((1.0, 0.95, 1.1), (0.7, 0.95, 1.1), (0.4, 0.9, 1.1)):
         share, hue = _bar_colour(exe, tmp_path, False, scale)
         assert lo <= share <= hi, (scale, share)
         assert hue < 10.0, (scale, hue)
@@ -453,6 +475,45 @@ def test_colour_at_10_mhz_stays_near_20_mhz(tmp_path):
         assert old > before * wide, (pal, old, wide)
         assert 0.8 * wide < new < 1.25 * wide, (pal, new, wide)
         assert new < 0.95 * old, (pal, new, old)
+
+
+@pytest.mark.parametrize("pal", [False, True])
+def test_colour_strength_follows_neither_the_scene_nor_a_weak_burst(tmp_path, pal):
+    """ACC read the burst against the line's own span, which moves with the picture: under a white sky
+    colour came out 10 % weaker than under a dark one. A weak burst lost up to 25 % to a square root
+    that had not settled. The hue is right within 3 degrees."""
+    exe = nr.build_host(tmp_path)
+    full, hue = _bar_colour(exe, tmp_path, pal, 1.0, pq=1)
+    assert hue < 4.0, hue
+    dark, light = (_bar_colour(exe, tmp_path, pal, 1.0, pq=1, above=a)[0] for a in (0.05, 1.0))
+    assert abs(light / dark - 1.0) < 0.02, (dark, light)
+    weak, hue = _bar_colour(exe, tmp_path, pal, 0.25, pq=1)
+    assert 0.88 * full < weak < 1.05 * full and hue < 5.0, (full, weak, hue)
+
+
+@pytest.mark.parametrize("pal", [False, True])
+def test_colour_is_as_strong_at_high_and_full(tmp_path, pal):
+    """The comb between two samples keeps more of the colour at a higher rate: it came out 12 to 25 %
+    stronger than at Standard."""
+    exe = nr.build_host(tmp_path)
+    std, high, full = (_bar_colour(exe, tmp_path, pal, 1.0, fs=fs)[0] for fs in (15360000, 20480000, 30720000))
+    assert abs(high / std - 1.0) < 0.04 and abs(full / std - 1.0) < 0.04, (std, high, full)
+
+
+def test_setup_keeps_the_colour_with_the_luma(tmp_path):
+    """Setup shrinks a camera's luma and chroma alike, not its burst: a camera with it came out 7.5 %
+    pale next to its own luma."""
+    exe = nr.build_host(tmp_path)
+    src, dump = tmp_path / "setup.fm8", tmp_path / "setup.bin"
+    nr.to_fm_s8(nr.composite(False, 8, box=False, burst_ire=20.0)).view(np.uint8).tofile(src)
+    got = []
+    for setup in (0, 1):
+        subprocess.run([str(exe), f"in={src}", "std=ntsc", f"setup={setup}", f"dump={dump}"], check=True, capture_output=True)
+        rows = np.fromfile(dump, dtype=np.uint32).reshape(-1, 642)
+        rows = rows[(rows[:, 0] == 5) & (rows[:, 1] > 30) & (rows[:, 1] < 200)][:, 2:]
+        red = rows[:, int(5.35 * 640 / 7):int(5.65 * 640 / 7)] >> 16 & 255
+        got.append(float(red.mean()) - 128.0)
+    assert abs(got[1] / got[0] * 0.925 - 1.0) < 0.02, got
 
 
 def test_colour_noise_stays_grey(tmp_path):

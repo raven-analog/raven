@@ -528,10 +528,17 @@ static int rk_acc_burst(float *acc_c, float *acc_s, float amp2, uint64_t start, 
         k = 0;
         g_acc.turn = 0.0f;
     }
+    /* ACC on the flywheel's burst: a single line's amplitude is mostly too large in noise (its power
+     * adds, and the controller follows up faster than down), which took colour off a weak signal. */
+    float level2 = amp2;
+    if (usable && k) {
+        const float lr = pr + RK_ACC_ALPHA * (ar - pr), li = pi + RK_ACC_ALPHA * (ai - pi);
+        level2 = lr * lr + li * li;
+    }
     const int was_locked = g_acc.regulation.locked;
     g_acc.regulation.narrow = !__atomic_load_n(&g_acc_narrow, __ATOMIC_RELAXED) ? RK_SC_WIDE
                               : is_pal ? RK_SC_NARROW_PAL : RK_SC_NARROW_NTSC;
-    const int colour_locked = rk_smart_color_update(&g_acc.regulation, usable, amp2, nom2, (unsigned)g_acc_hold);
+    const int colour_locked = rk_smart_color_update(&g_acc.regulation, usable, level2, nom2, (unsigned)g_acc_hold);
     if (!was_locked && !usable) {
         /* Reacquire phase while the shared confidence controller remains muted. */
         g_acc.turn = 0.0f;
@@ -3345,7 +3352,10 @@ static void rk_line_back(fm_cvbs_demod_t *d, const struct rk_line_rec *r, struct
         g_pq.lines++;
         g_pq.clicks += f->clicks;
     }
+    /* The burst and the picture on one reference: the line's own span moves with the scene, and ACC
+     * took that for a stronger or weaker burst. */
     float blank_f = f->blank_f, inv = f->inv;
+    rk_track_levels(r, &blank_f, &inv);
 
     /* 2. the colour burst, as rk_line_decode (amplitudes from the integer sums) */
     int use_chroma = 0, pal_vneg = 0;
@@ -3358,9 +3368,7 @@ static void rk_line_back(fm_cvbs_demod_t *d, const struct rk_line_rec *r, struct
         if (g_acc_on ? rk_acc_burst(&acc_c, &acc_s, amp2, r->start, is_pal, fs, fsc, n, &acc_gain, r->v.frames_completed, r->v.row)
                      : (amp2 > 0.014f && amp2 < 0.16f)) {
             amp2 = acc_c * acc_c + acc_s * acc_s;
-            float rr = amp2;
-            for (int it = 0; it < 5; it++) rr = 0.5f * (rr + amp2 / (rr + 1e-9f));
-            float inv_amp = 1.0f / (rr + 1e-6f);
+            const float inv_amp = 1.0f / (__builtin_sqrtf(amp2) + 1e-6f);
             burst_cos = -acc_c * inv_amp;
             burst_sin = -acc_s * inv_amp;
             if (is_pal) {
@@ -3382,8 +3390,6 @@ static void rk_line_back(fm_cvbs_demod_t *d, const struct rk_line_rec *r, struct
     }
     if (nv12 && !rk_nv12_begin(&o, &r->v, ny, nuv)) return;   /* no slot: burst only */
 
-    /* Keep burst detection on the instantaneous reference. */
-    rk_track_levels(r, &blank_f, &inv);
     int32_t blank = rk_fx_round(blank_f * 4096.0f);
     if (blank > 32767) blank = 32767;
     if (blank < -32768) blank = -32768;
@@ -3419,8 +3425,9 @@ static void rk_line_back(fm_cvbs_demod_t *d, const struct rk_line_rec *r, struct
     int fused_rot = 0, narrow = 0;
     int32_t bc2_saved = 0, bs2_saved = 0;
     if (use_chroma) {
-        /* 2.45 x the burst reference in Q12 (x the ACC gain) */
-        const float cg = 2.45f * (1.0f - black);
+        /* 2.45 x the burst reference in Q12 (x the ACC gain). Setup shrinks the camera's colour with
+         * its luma, not its burst, so the matrix takes it off both. */
+        float cg = 2.45f;
         /* Match the burst axes to the active FIR. Its response relative
          * to TX.taps has phase -0.49826 (NTSC), -0.48802 (PAL) radians.
          * The burst projection uses the conjugate response. */
@@ -3436,6 +3443,11 @@ static void rk_line_back(fm_cvbs_demod_t *d, const struct rk_line_rec *r, struct
             float rotated = burst_cos * c - burst_sin * s;
             burst_sin = burst_sin * c + burst_cos * s;
             burst_cos = rotated;
+        } else {
+            /* The comb reads between samples, which keeps sinc^2(fsc / fs) of the colour: more at
+             * High and Full than at Standard, where RK_ACC_CAL was set. */
+            const int high = r->sample_rate_hz == 20480000u;
+            cg *= is_pal ? (high ? 0.8822f : 0.8082f) : (high ? 0.9227f : 0.8719f);
         }
         const int32_t bc2 = rk_fx_round(cg * burst_cos * 4096.0f);
         const int32_t bs2 = rk_fx_round(cg * burst_sin * 4096.0f);
