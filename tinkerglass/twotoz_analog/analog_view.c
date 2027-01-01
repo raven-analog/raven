@@ -118,7 +118,7 @@ static void compose_osd_native(uint8_t *luma, uint8_t *chroma, unsigned height)
 #ifndef RK_N3
 /* What the receiver says now, to the flight log (the caller reads the OSD every 100 ms). */
 _Static_assert(FL_LOST == RK_BEAM_LOST_N, "flight log: a reason for each lost PhaseLock");
-static void log_sample(int log_fd, unsigned shown, int phaselock)
+static void log_sample(int log_fd, const char *dvr_rec, unsigned shown, int phaselock)
 {
     if (!osd_ready) return;
     struct fl_sample s = {
@@ -130,7 +130,7 @@ static void log_sample(int log_fd, unsigned shown, int phaselock)
         s.lost[i] = __atomic_load_n(&shared_canvas->beam.lost[i], __ATOMIC_RELAXED);
     memcpy(s.ant, osd_state.fusion_weights, sizeof s.ant);
     memcpy(s.channel, osd_state.band, sizeof s.channel);
-    flight_log_sample(log_fd, &s);
+    flight_log_sample(log_fd, dvr_rec, &s);
 }
 #endif
 
@@ -1290,7 +1290,7 @@ static int run_video0_loop(struct menu_start *start, int lock_fd)
             int need_raster = !vm.ready && vm_topbar_visible(&vm);
             update_osd(need_raster);
 #ifndef RK_N3
-            log_sample(log_fd, fps.output_fps, fixed_height != 0u);
+            log_sample(log_fd, dvr_rec, fps.output_fps, fixed_height != 0u);
 #endif
             vm_osd(&vm, osd_ready ? &osd_state : NULL);
             if (vm.ready || !vm_topbar_visible(&vm)) v0_osd = NULL;   /* the RAVEN bar replaces the old OSD */

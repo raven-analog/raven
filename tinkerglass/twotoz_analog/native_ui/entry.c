@@ -198,11 +198,12 @@ static void leave_step(void)
     TG_LOG(H, TG_INFO, "aircraft chosen: stopping Raven and restoring stock digital");
 }
 
-/* <run>/dvr.rec: CLOCK_MONOTONIC in ms at which DJI's recorder started, for the flight log (../flight_log.h) */
-static void dvr_step(int on)
+/* <run>/dvr.rec: CLOCK_MONOTONIC in ms at which DJI's recorder started, for the flight log (../flight_log.h).
+ * Without analog too: a recording can begin before analog does. */
+static void dvr_step(void)
 {
     static int was = -1;            /* the first time also clears what an earlier run left */
-    const int now = on && record_rolling();
+    const int now = record_rolling();
     if (now == was) return;
     if (now) {
         char tmp[232];
@@ -239,7 +240,7 @@ static void stock_ui_step(void)
     stock_ui_set(on, connecting, msg);
     record_panel_locked(on && access(g_panel, F_OK) == 0);
     record_step(on, std_status);
-    dvr_step(on);
+    dvr_step();
 }
 
 static void *worker(void *arg)

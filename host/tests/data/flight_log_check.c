@@ -41,19 +41,49 @@ static void run(int fd, int ticks, struct fl_sample s)
                      "sampling_requested=0\ndecode_width=960\npicture=%s\n", g_picture);
             put("status", t);
         }
-        flight_log_sample(fd, &s);
+        flight_log_sample(fd, at("dvr.rec"), &s);
         usleep(100000);
     }
 }
 
+/* A card that held the log up: all samples of 30 s are read at once, after 0003 stopped and 0004 began. */
+static void held_up(struct fl_sample s)
+{
+    static struct fl_log l;
+    char t[64];
+    int sv[2];
+    const int64_t t0 = fl_ms(CLOCK_MONOTONIC) - 30000;
+    snprintf(l.status_path, sizeof l.status_path, "%s", at("none"));
+    snprintf(l.dvr_path, sizeof l.dvr_path, "%s", at("dvr.rec"));
+    if (socketpair(AF_UNIX, SOCK_SEQPACKET, 0, sv)) exit(3);
+    snprintf(t, sizeof t, "%lld\n", (long long)t0 + 20000);
+    put("dvr.rec", t);
+    for (int i = 0; i < 30; i++) {
+        s.at_ms = t0 + i * 1000;
+        s.rec_ms = i >= 20 ? t0 + 20000 : i >= 2 && i < 15 ? t0 + 2000 : 0;
+        s.lock = i != 12 && i != 25;
+        s.mhz = i < 17 ? 5806 : 5843;
+        if (send(sv[0], &s, sizeof s, 0) != (ssize_t)sizeof s) exit(4);
+    }
+    close(sv[0]);
+    fl_run(&l, sv[1]);
+    close(sv[1]);
+}
+
 int main(int argc, char **argv)
 {
-    if (argc != 2) return 2;
+    if (argc < 2) return 2;
     snprintf(g_dir, sizeof g_dir, "%s", argv[1]);
     if (chdir(g_dir)) return 2;
     char card[400], t[64];
     snprintf(card, sizeof card, "/dev/block/vold/public:179,1 %s vfat rw,dirsync 0 0\n", at("card"));
     struct fl_sample s = { .mhz = 5806, .dbm = -60, .lock = 1, .std = 1, .shown = 58, .phaselock = 1, .lost = { 0, 7 }, .ant = { 255, 10, 20, 30 }, .channel = "R5" };
+
+    if (argc > 2) {
+        mounts(card);
+        held_up(s);
+        return 0;
+    }
 
     /* no card: nothing is written anywhere */
     mounts("");
@@ -78,6 +108,6 @@ int main(int argc, char **argv)
     run(fd, 3, s);
     close(fd);
     usleep(400000);
-    flight_log_sample(fd, &s);      /* a closed log does no harm */
+    flight_log_sample(fd, at("dvr.rec"), &s);      /* a closed log does no harm */
     return 0;
 }

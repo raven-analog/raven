@@ -9,8 +9,9 @@
  *
  * It is a process of its own: a slow card must not hold up the picture, and Android ends a process
  * that has a file open on a card being taken out. The viewer sends what it reads of the receiver ten times a
- * second and never waits; the log ends when the viewer does. The card is looked up again at every write,
- * and the file is open only during that write. A power cut costs the last FL_FLUSH_MS at most.
+ * second and never waits; the log ends when the viewer does. Each sample says when it was taken and in which
+ * recording, so a row is right however long the card held the log up. The card is looked up again at every
+ * write, and the file is open only during that write. A power cut costs the last FL_FLUSH_MS at most.
  *
  * SPDX-License-Identifier: AGPL-3.0-or-later
  */
@@ -53,6 +54,7 @@
 #define FL_LOST 5              /* RK_BEAM_LOST_N, in that order */
 
 struct fl_sample {
+    int64_t at_ms, rec_ms;           /* CLOCK_MONOTONIC, and fl_rec() then */
     int32_t mhz, dbm;
     uint32_t lost[FL_LOST];          /* PhaseLock given up, by reason, since the viewer started */
     uint8_t lock, std, ant[4], shown, phaselock;   /* shown: fields on the panel in the last second */
@@ -66,6 +68,7 @@ struct fl_log {
     char buf[16384];
     size_t len;
     int64_t start_ms, row_ms, flush_ms;
+    int64_t at_ms;                   /* the moment the next row is about */
     struct fl_sample s;              /* the last one */
     int have, n, locked, min_dbm;    /* have: any sample yet; the rest since the last row */
     int64_t rec_ms;                  /* CLOCK_MONOTONIC when the DVR started, 0: not recording */
@@ -80,6 +83,18 @@ static int64_t fl_ms(clockid_t clk)
     struct timespec ts;
     clock_gettime(clk, &ts);
     return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+
+/* <run>/dvr.rec: the CLOCK_MONOTONIC at which DJI's recorder started (native_ui/entry.c), 0: not recording */
+static int64_t fl_rec(const char *dvr_path)
+{
+    char t[32] = "";
+    const int fd = open(dvr_path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return 0;
+    if (read(fd, t, sizeof t - 1) < 0) t[0] = 0;
+    close(fd);
+    const int64_t at = strtoll(t, NULL, 10);
+    return at > fl_ms(CLOCK_MONOTONIC) ? 0 : at;    /* from before a restart of the goggles */
 }
 
 /* The SD card's mount point. 0 when there is none that can be written. */
@@ -109,6 +124,8 @@ static int fl_card(char *out, size_t n)
 static void fl_find_dvr(struct fl_log *l)
 {
     char card[256], dcim[300], last[DCIM_NAME] = "";
+    const int64_t rec = fl_rec(l->dvr_path);
+    if (rec && rec != l->rec_ms) return;        /* the last file is a later recording's */
     if (!fl_card(card, sizeof card)) return;
     snprintf(dcim, sizeof dcim, "%s/DCIM", card);
     if (dcim_list(dcim, l->last_dvr, NULL, 0, last) > 0) memcpy(l->dvr, last, sizeof l->dvr);
@@ -118,7 +135,8 @@ static void fl_find_dvr(struct fl_log *l)
 static void fl_before_dvr(struct fl_log *l)
 {
     char card[256], dcim[300];
-    l->last_dvr[0] = 0;
+    memcpy(l->last_dvr, l->dvr, sizeof l->last_dvr);
+    if (fl_rec(l->dvr_path)) return;            /* one records already: the last file is its own */
     if (!fl_card(card, sizeof card)) return;
     snprintf(dcim, sizeof dcim, "%s/DCIM", card);
     (void)dcim_list(dcim, "", NULL, 0, l->last_dvr);
@@ -191,7 +209,7 @@ static int fl_temp(void)
 static void fl_row(struct fl_log *l, const char *event, const char *status, const char *info)
 {
     if (l->len > sizeof l->buf - 1024) fl_flush(l);
-    const int64_t now = fl_ms(CLOCK_MONOTONIC), wall = fl_ms(CLOCK_REALTIME);
+    const int64_t now = l->at_ms, wall = fl_ms(CLOCK_REALTIME) - (fl_ms(CLOCK_MONOTONIC) - now);
     const time_t sec = (time_t)(wall / 1000);
     struct tm tm;
     char when[32] = "";
@@ -241,37 +259,28 @@ static void fl_add(struct fl_log *l, const struct fl_sample *s)
     if (*info) fl_row(l, "phaselock_lost", "", info);
 }
 
-/* <run>/dvr.rec: the clock at which DJI's recorder started (native_ui/entry.c), gone when it stopped */
-static void fl_dvr_step(struct fl_log *l)
+/* rec: fl_rec() at l->at_ms */
+static void fl_dvr_step(struct fl_log *l, int64_t rec)
 {
-    char t[32] = "";
-    const int fd = open(l->dvr_path, O_RDONLY | O_CLOEXEC);
-    if (fd >= 0) {
-        if (read(fd, t, sizeof t - 1) < 0) t[0] = 0;
-        close(fd);
-    }
-    const int64_t now = fl_ms(CLOCK_MONOTONIC);
-    int64_t at = strtoll(t, NULL, 10);
-    if (at > now) at = 0;           /* from before a restart of the goggles */
-    if (at != l->rec_ms) {
+    if (rec != l->rec_ms) {
         if (l->rec_ms) {
             if (!l->dvr[0]) fl_find_dvr(l);
             fl_row(l, "rec_stop", "", "");
-            l->dvr[0] = 0;
             fl_before_dvr(l);
+            l->dvr[0] = 0;
             l->rec_ms = 0;
             fl_flush(l);
         }
-        if (at) {
-            l->rec_ms = at;
+        if (rec) {
+            l->rec_ms = rec;
             l->name_tries = 0;
             l->name_ms = 0;
             fl_find_dvr(l);
             fl_row(l, "rec_start", "", "");
         }
     }
-    if (l->rec_ms && !l->dvr[0] && l->name_tries < FL_NAME_TRIES && now - l->name_ms >= 1000) {
-        l->name_ms = now;
+    if (l->rec_ms && !l->dvr[0] && l->name_tries < FL_NAME_TRIES && l->at_ms - l->name_ms >= 1000) {
+        l->name_ms = l->at_ms;
         l->name_tries++;
         fl_find_dvr(l);
     }
@@ -325,24 +334,27 @@ static void fl_run(struct fl_log *l, int fd)
     struct tm tm = {0};
     localtime_r(&sec, &tm);
     strftime(l->name, sizeof l->name, "RAVEN_%Y%m%d_%H%M%S.CSV", &tm);
-    l->start_ms = l->row_ms = l->flush_ms = fl_ms(CLOCK_MONOTONIC);
+    l->start_ms = l->row_ms = l->flush_ms = l->at_ms = fl_ms(CLOCK_MONOTONIC);
     fl_before_dvr(l);
     fl_row(l, "start", "", l->setup);
     for (;;) {
         struct pollfd p = { .fd = fd, .events = POLLIN };
-        if (poll(&p, 1, 250) > 0) {
-            struct fl_sample s;
-            const ssize_t n = recv(fd, &s, sizeof s, MSG_DONTWAIT);
-            if (n == (ssize_t)sizeof s) fl_add(l, &s);
-            else if (n == 0 || (errno != EAGAIN && errno != EINTR)) break;   /* the viewer is gone */
+        struct fl_sample s;
+        ssize_t n;
+        const int idle = poll(&p, 1, 250) == 0;     /* the viewer is paused (Album) */
+        while ((n = recv(fd, &s, sizeof s, MSG_DONTWAIT)) == (ssize_t)sizeof s) {
+            l->at_ms = s.at_ms;
+            fl_dvr_step(l, s.rec_ms);
+            fl_add(l, &s);
         }
-        fl_dvr_step(l);
+        if (n == 0 || (n < 0 && errno != EAGAIN && errno != EINTR)) break;   /* the viewer is gone */
+        l->at_ms = fl_ms(CLOCK_MONOTONIC);
+        if (idle) fl_dvr_step(l, fl_rec(l->dvr_path));
         const int fresh = fl_status(l, status, sizeof status);
         if (fresh) fl_settings(l, status);
-        if (fresh || fl_ms(CLOCK_MONOTONIC) - l->row_ms >= FL_ROW_MS) fl_row(l, "", status, "");
-        if (fl_ms(CLOCK_MONOTONIC) - l->flush_ms >= FL_FLUSH_MS) fl_flush(l);
+        if (fresh || l->at_ms - l->row_ms >= FL_ROW_MS) fl_row(l, "", status, "");
+        if (l->at_ms - l->flush_ms >= FL_FLUSH_MS) fl_flush(l);
     }
-    fl_dvr_step(l);
     fl_row(l, "end", "", "");
     fl_flush(l);
 }
@@ -374,10 +386,13 @@ static int flight_log_start(const char *status_path, const char *dvr_path, const
     return sv[0];
 }
 
-/* Never waits: a sample that does not fit is lost. */
-static void flight_log_sample(int fd, const struct fl_sample *s)
+/* Never waits: a sample that does not fit is lost. Fills in its time and recording. */
+static void flight_log_sample(int fd, const char *dvr_path, struct fl_sample *s)
 {
-    if (fd >= 0) (void)send(fd, s, sizeof *s, MSG_DONTWAIT | MSG_NOSIGNAL);
+    if (fd < 0) return;
+    s->rec_ms = fl_rec(dvr_path);
+    s->at_ms = fl_ms(CLOCK_MONOTONIC);
+    (void)send(fd, s, sizeof *s, MSG_DONTWAIT | MSG_NOSIGNAL);
 }
 
 #endif

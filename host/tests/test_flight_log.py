@@ -11,13 +11,20 @@ HERE = Path(__file__).resolve().parent
 MOD = HERE.parents[1] / "tinkerglass" / "twotoz_analog"
 
 
-@pytest.mark.skipif(sys.platform != "linux", reason="needs fork and /proc")
-def test_the_log_names_the_recording_and_its_time(tmp_path):
+pytestmark = pytest.mark.skipif(sys.platform != "linux", reason="needs fork and /proc")
+
+
+@pytest.fixture
+def exe(tmp_path):
     exe = tmp_path / "flight_log_check"
     built = subprocess.run([sys.executable, "-m", "ziglang", "cc", "-O2", "-Wall", "-Wextra", "-Werror", f"-I{MOD}",
                             '-DFL_MOUNTS="mounts"', '-DFL_THERMAL="thermal"',
                             str(HERE / "data" / "flight_log_check.c"), "-o", str(exe)], capture_output=True, text=True)
     assert built.returncode == 0, built.stderr
+    return exe
+
+
+def test_the_log_names_the_recording_and_its_time(exe, tmp_path):
     run_dir = tmp_path / "run"
     clips = run_dir / "card" / "DCIM" / "100MEDIA"
     clips.mkdir(parents=True)
@@ -60,3 +67,31 @@ def test_the_log_names_the_recording_and_its_time(tmp_path):
     assert (r["clicks"], r["shown"], r["info"]) == ("340", "58", "")
     dip = [r for r in seconds if r["signal_min_dbm"] == "-90"]
     assert dip and all(int(r["lock_pct"]) < 100 for r in dip)
+
+
+def test_rows_keep_their_time_and_recording_when_the_card_held_the_log_up(exe, tmp_path):
+    clips = tmp_path / "run" / "card" / "DCIM" / "100MEDIA"
+    clips.mkdir(parents=True)
+    for n in (1, 2, 3, 4):
+        (clips / f"DJI_000{n}.MOV").write_text("x")
+    run = subprocess.run([str(exe), str(tmp_path / "run"), "held_up"], capture_output=True, text=True, timeout=30)
+    assert run.returncode == 0, run.stdout + run.stderr
+    log, = (tmp_path / "run" / "card" / "RAVEN").iterdir()
+    rows = [(r["event"], r["dvr_s"], r["dvr_file"]) for r in csv.DictReader(log.read_text().splitlines())]
+    clip = "100MEDIA/DJI_0004.MOV"      # the other one's name can no longer be told
+    assert rows == [("start", "", ""), ("rec_start", "0.0", ""), ("lock_lost", "10.0", ""), ("lock_back", "11.0", ""),
+                    ("rec_stop", "13.0", ""), ("channel", "", ""), ("rec_start", "0.0", clip), ("lock_lost", "5.0", clip),
+                    ("lock_back", "6.0", clip), ("end", "9.0", clip)]
+    times = [float(r["session_s"]) for r in csv.DictReader(log.read_text().splitlines())][1:]
+    assert times == sorted(times) and times[-1] - times[0] == pytest.approx(27, abs=0.11)
+
+
+def test_a_recording_that_runs_when_analog_starts_keeps_its_start(tmp_path):
+    """native_ui/entry.c writes dvr.rec when the recorder starts, not when analog does."""
+    from test_dvr_timing import SDK_DIR
+    exe = tmp_path / "dvr_rec_check"
+    built = subprocess.run([sys.executable, "-m", "ziglang", "cc", "-O2", "-UNDEBUG", "-Wall", "-Wextra", f"-I{MOD / 'native_ui'}", f"-I{SDK_DIR}",
+                            str(HERE / "data" / "dvr_rec_check.c"), "-o", str(exe)], capture_output=True, text=True)
+    assert built.returncode == 0, built.stderr
+    run = subprocess.run([str(exe), str(tmp_path)], capture_output=True, text=True, timeout=30)
+    assert run.returncode == 0, run.stdout + run.stderr
