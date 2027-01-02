@@ -355,6 +355,7 @@ static int retime(double wall)
     char names[RETIME_FILES][DCIM_NAME], path[RETIME_FILES][400];
     int fd[RETIME_FILES], ok = 1;
     unsigned frames = 0;
+    double seconds = 0;
     const int n = dcim_list(g_dcim, T.last, names, RETIME_FILES, NULL);
     if (n <= 0) return 0;
     if (n > RETIME_FILES) {
@@ -366,10 +367,11 @@ static int retime(double wall)
         snprintf(path[i], sizeof path[i], "%s/%s", g_dcim, names[i]);
         fd[i] = open(path[i], O_RDWR | O_CLOEXEC);
         if (fd[i] < 0 || movtime_read(fd[i], &m)) ok = 0;
-        else frames += m.frames;
+        else { frames += m.frames; seconds += m.seconds; }
     }
     const double unit = T.unlocked > T.locked ? 1 / 100.0 : T.standard == DVR_STD_PAL ? 1 / 50.0 : 1001 / 60000.0;
-    const double period = ok ? record_period(wall, frames, unit) : 0;
+    /* DJI is some 5 % long, in JIT up to a quarter. Much more: an older recording is among them (another card) */
+    const double period = ok && seconds < 1.5 * wall ? record_period(wall, frames, unit) : 0;
     if (ok && period <= 0)
         TG_LOG(H, TG_INFO, "recording: %u frames in %.1f s, their times are left as they are", frames, wall);
     for (int i = 0; i < n; i++) {

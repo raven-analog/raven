@@ -91,6 +91,18 @@ def test_the_file_lasts_as_long_as_the_flight(recorder, tmp_path, name, standard
         assert clip.stat().st_size == len(made)
 
 
+def test_an_older_recording_on_another_card_is_left_alone(recorder, tmp_path):
+    """In JIT two recordings of the same length have the frames of one at every refresh."""
+    clips = tmp_path / "DCIM" / "100MEDIA"
+    clips.mkdir(parents=True)
+    before, made = (mov(n, 60000, 1001, 0.24) for n in (1480, 1500))
+    (clips / "DJI_0001.MOV").write_bytes(before)
+    (tmp_path / "new.mov").write_bytes(made)
+    run = subprocess.run([str(recorder), str(tmp_path), "1", "0", "30.3", "changed"], capture_output=True, text=True, timeout=30)
+    assert run.returncode == 0, run.stdout + run.stderr
+    assert (clips / "DJI_0001.MOV").read_bytes() == before and (clips / "DJI_0002.MOV").read_bytes() == made, run.stdout
+
+
 def test_movtime(tmp_path):
     exe = tmp_path / "movtime_check"
     built = subprocess.run([sys.executable, "-m", "ziglang", "cc", "-O2", "-Wall", "-Wextra", f"-I{NATIVE_UI}",

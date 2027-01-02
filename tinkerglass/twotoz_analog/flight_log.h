@@ -131,11 +131,10 @@ static void fl_find_dvr(struct fl_log *l)
     if (dcim_list(dcim, l->last_dvr, NULL, 0, last) > 0) memcpy(l->dvr, last, sizeof l->dvr);
 }
 
-/* What is there while nothing records, so the next one is told apart */
+/* What is there while nothing records, so the next one is told apart. At every flush: the card can be changed */
 static void fl_before_dvr(struct fl_log *l)
 {
     char card[256], dcim[300];
-    memcpy(l->last_dvr, l->dvr, sizeof l->last_dvr);
     if (fl_rec(l->dvr_path)) return;            /* one records already: the last file is its own */
     if (!fl_card(card, sizeof card)) return;
     snprintf(dcim, sizeof dcim, "%s/DCIM", card);
@@ -149,6 +148,7 @@ static void fl_flush(struct fl_log *l)
     const size_t len = l->len;
     l->flush_ms = fl_ms(CLOCK_MONOTONIC);
     l->len = 0;                     /* without a card, or with a full one, these rows are gone */
+    if (!l->rec_ms) fl_before_dvr(l);
     if (!len || !fl_card(card, sizeof card)) return;
     if (statvfs(card, &vfs) < 0 || (uint64_t)vfs.f_bavail * vfs.f_frsize < FL_FREE_MIN) return;
     snprintf(path, sizeof path, "%s/RAVEN", card);
@@ -266,7 +266,7 @@ static void fl_dvr_step(struct fl_log *l, int64_t rec)
         if (l->rec_ms) {
             if (!l->dvr[0]) fl_find_dvr(l);
             fl_row(l, "rec_stop", "", "");
-            fl_before_dvr(l);
+            memcpy(l->last_dvr, l->dvr, sizeof l->last_dvr);
             l->dvr[0] = 0;
             l->rec_ms = 0;
             fl_flush(l);

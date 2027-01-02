@@ -86,6 +86,17 @@ def test_rows_keep_their_time_and_recording_when_the_card_held_the_log_up(exe, t
     assert times == sorted(times) and times[-1] - times[0] == pytest.approx(27, abs=0.11)
 
 
+def test_a_card_put_in_later_does_not_lend_its_last_recording(exe, tmp_path):
+    clips = tmp_path / "run" / "card" / "DCIM" / "100MEDIA"
+    clips.mkdir(parents=True)
+    (clips / "DJI_0007.MOV").write_text("x")
+    run = subprocess.run([str(exe), str(tmp_path / "run"), "late"], capture_output=True, text=True, timeout=30)
+    assert run.returncode == 0, run.stdout + run.stderr
+    log, = (tmp_path / "run" / "card" / "RAVEN").iterdir()
+    names = [r["dvr_file"] for r in csv.DictReader(log.read_text().splitlines()) if r["dvr_s"]]
+    assert set(names) <= {"", "100MEDIA/DJI_0008.MOV"} and names[-1], names
+
+
 def test_a_recording_that_runs_when_analog_starts_keeps_its_start(tmp_path):
     """native_ui/entry.c writes dvr.rec when the recorder starts, not when analog does."""
     from test_dvr_timing import SDK_DIR

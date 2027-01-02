@@ -79,6 +79,21 @@ int main(int argc, char **argv)
     snprintf(card, sizeof card, "/dev/block/vold/public:179,1 %s vfat rw,dirsync 0 0\n", at("card"));
     struct fl_sample s = { .mhz = 5806, .dbm = -60, .lock = 1, .std = 1, .shown = 58, .phaselock = 1, .lost = { 0, 7 }, .ant = { 255, 10, 20, 30 }, .channel = "R5" };
 
+    if (argc > 2 && !strcmp(argv[2], "late")) {     /* a card with 0007 goes in while analog runs, then 0008 is recorded */
+        mounts("");
+        const int late = flight_log_start(at("status"), at("dvr.rec"), "");
+        run(late, 5, s);
+        mounts(card);
+        run(late, 55, s);
+        snprintf(t, sizeof t, "%lld\n", (long long)fl_ms(CLOCK_MONOTONIC));
+        put("dvr.rec", t);
+        run(late, 3, s);
+        put("card/DCIM/100MEDIA/DJI_0008.MOV", "x");
+        run(late, 15, s);
+        close(late);
+        usleep(400000);
+        return 0;
+    }
     if (argc > 2) {
         mounts(card);
         held_up(s);

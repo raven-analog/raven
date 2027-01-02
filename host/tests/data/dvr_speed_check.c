@@ -1,5 +1,6 @@
 /* record.c with a stand-in recorder: one recording from press to press, then its file gets its times.
- * argv: folder with DCIM and new.mov, standard, panel locked, seconds between the presses */
+ * argv: folder with DCIM and new.mov, standard, panel locked, seconds between the presses,
+ * and anything more: the card was changed after the last look */
 #include <assert.h>
 #include <stdarg.h>
 #include <stdlib.h>
@@ -30,7 +31,7 @@ static void log_line(char level, const char *comp, const char *fmt, ...)
 int main(int argc, char **argv)
 {
     char dcim[300], from[300], to[400], status[32];
-    if (argc != 5) return 2;
+    if (argc < 5) return 2;
     const tg_host host = { .mod_id = "twotoz_analog", .log = log_line };
     H = &host;
     snprintf(dcim, sizeof dcim, "%s/DCIM", argv[1]);
@@ -43,6 +44,7 @@ int main(int argc, char **argv)
     record_panel_locked(atoi(argv[3]));
     record_step(1, status);
     assert(!strcmp(T.last, "100MEDIA/DJI_0001.MOV"));
+    if (argc > 5) T.last[0] = 0;
     assert(record_press(BY_RC, 0) == 1 && T.armed);
     record_step(1, status);
     g_state = RECORDING;

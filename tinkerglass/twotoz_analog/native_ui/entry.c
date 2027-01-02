@@ -239,8 +239,8 @@ static void stock_ui_step(void)
     if (on) (void)read_file(RK_ANALOG_IPC "/analog.status", std_status, sizeof std_status);
     stock_ui_set(on, connecting, msg);
     record_panel_locked(on && access(g_panel, F_OK) == 0);
+    dvr_step();                     /* first: the other may wait for the card */
     record_step(on, std_status);
-    dvr_step();
 }
 
 static void *worker(void *arg)
