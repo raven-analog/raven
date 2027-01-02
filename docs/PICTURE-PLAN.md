@@ -48,8 +48,8 @@ high-frequency detail, and on top of that:
 
 One measurement drives everything. On every active line the decoder measures the noise on the
 sync tip (flat by definition, so every step there is noise) relative to the video span, plus the
-FM clicks it repairs; once per field that becomes the picture SNR (`pq_snr_cdb` in
-`analog.status`). Two levels follow from it, each fast to get worse (~3 fields) and slow to get
+FM clicks it repairs; once per field the line in the middle gives the picture SNR (`pq_snr_cdb` in
+`analog.status`): a burst of static on some lines says nothing about the signal. Two levels follow from it, each fast to get worse (~3 fields) and slow to get
 better (~1 s), with a dead band so they hold still on a steady signal:
 
 | | full at | strongest at | what it does |

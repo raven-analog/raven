@@ -221,9 +221,10 @@ static int g_pq_core = 0;
 #endif
 void rk_cvbs_set_pq_core(unsigned codes) { g_pq_core = (int)(codes > 40u ? 40u : codes); }
 #define RK_PQ_MIN_LINES 16u          /* lines a field needs for an estimate */
+#define RK_PQ_BINS      320u         /* 2^-16 .. 2^4, 16 to a factor of two: steps of 0.2 dB */
 static int g_pq_mode = 1, g_pq_force = -1;
 static struct {
-    float acc;                       /* sum of the lines' noise / span^2 this field */
+    uint16_t bins[RK_PQ_BINS];       /* this field's lines by noise / span^2: rk_pq_bin */
     unsigned lines, clicks;
     uint32_t field, rate;
     int seen;
@@ -288,13 +289,30 @@ static float rk_pq_wide_db(uint32_t rate)
     return rate == 30720000u ? 7.8f : rate == 20480000u ? 6.3f : 4.8f;
 }
 
+/* A float's exponent and top mantissa bits count up with its logarithm. */
+static unsigned rk_pq_bin(float noise)
+{
+    const union { float f; uint32_t u; } v = { noise };
+    const int b = (int)(v.u >> 19) - ((127 - 16) << 4);
+    return b < 0 ? 0u : b >= (int)RK_PQ_BINS ? RK_PQ_BINS - 1u : (unsigned)b;
+}
+
+/* The line in the middle: a burst of static spoils some lines and says nothing about the signal. As
+ * a mean it made the whole picture soft for most of a second. */
+static float rk_pq_median(void)
+{
+    unsigned b = 0, n = g_pq.bins[0];
+    while (2u * n < g_pq.lines && b < RK_PQ_BINS - 1u) n += g_pq.bins[++b];
+    const union { uint32_t u; float f; } v = { (b + ((127u - 16u) << 4)) << 19 | 1u << 18 };
+    return b ? v.f : 0.0f;
+}
+
 /* At a field boundary (decode thread): the last field's SNR and the levels the next one gets. */
 static void rk_pq_field(uint32_t field)
 {
     if (g_pq.seen && field == g_pq.field) return;
     if (g_pq.seen && g_pq.lines >= RK_PQ_MIN_LINES) {
-        const float n = (float)g_pq.lines;
-        const float noise = g_pq.acc / n + g_pq_click_w * (float)g_pq.clicks / n;
+        const float noise = rk_pq_median();
         const float snr = noise > 1e-12f ? -rk_pq_db(noise) : 99.0f;
         __atomic_store_n(&g_pq.snr_cdb, (int)(snr * 100.0f), __ATOMIC_RELAXED);
         __atomic_store_n(&g_pq.level, rk_pq_step(g_pq.level, snr, RK_PQ_SNR_HI, RK_PQ_SNR_LO), __ATOMIC_RELAXED);
@@ -306,7 +324,7 @@ static void rk_pq_field(uint32_t field)
         __atomic_store_n(&g_pq.hist[h % 8u].src, g_pq.field, __ATOMIC_RELAXED);
         __atomic_store_n(&g_pq.nhist, h + 1u, __ATOMIC_RELEASE);
     }
-    g_pq.acc = 0.0f;
+    __builtin_memset(g_pq.bins, 0, sizeof g_pq.bins);
     g_pq.lines = g_pq.clicks = 0;
     g_pq.field = field;
     g_pq.seen = 1;
@@ -3398,7 +3416,7 @@ static void rk_line_back(fm_cvbs_demod_t *d, const struct rk_line_rec *r, struct
     rk_pq_field(r->v.frames_completed);
     const int pq_on = g_pq_mode != 0, pq_level = f->level;
     if (f->noise >= 0.0f) {
-        g_pq.acc += f->noise;
+        g_pq.bins[rk_pq_bin(f->noise + g_pq_click_w * (float)f->clicks)]++;
         g_pq.rate = r->sample_rate_hz;
         g_pq.lines++;
         g_pq.clicks += f->clicks;

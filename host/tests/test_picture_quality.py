@@ -61,6 +61,25 @@ def test_the_meter_follows_the_noise_and_a_clean_signal_gets_nothing_extra(bench
     assert level[10] >= 250 and level[16] > level[24] > level[40], level
 
 
+@pytest.mark.parametrize("ms, cnr", [(.3, -12), (3, -12), (3, 6)])
+def test_a_burst_of_static_does_not_soften_the_picture(bench, ms, cnr):
+    """A few spoiled lines are not a weak signal: Auto went from level 42 to 149 for 0.7 s. A signal
+    that really gets weaker is still followed within a few fields."""
+    bb, field = pb.ntsc(pb.load_image(pb.IMAGE), 16), int(262 * nr.FS / 15734.2657)
+    at, noise = int(8.4 * field), np.full(len(bb), 34.0)
+    noise[at:at + int(ms * 1e-3 * nr.FS)] = cnr
+    drop = np.where(np.arange(len(bb)) < at, 34.0, 16.0)
+    level = []
+    for name, n in (("burst", noise), ("drop", drop)):
+        f = bench["tmp"] / f"{name}.fm8"
+        nr.through_channel(bb, n, seed=3).view(np.uint8).tofile(f)
+        _, stats = pb.decode(bench["exe"], f, bench["tmp"] / "dec.bin", "pq=1")
+        level.append([stats[i][0] for i in sorted(stats)])
+    burst, drop = level
+    assert max(burst[8:]) <= burst[7] + 8, burst
+    assert drop[12] > 200, drop
+
+
 def test_auto_reduces_grain_and_clean_colour_error(bench):
     # Same fixture, seed and calibration as v0.1.04 (38.36 C, 32.15 and 28.07 Y).
     assert run(bench, 40, "pq=1")[2][1] > 38.7
