@@ -493,7 +493,7 @@ static void emit_vsync_field(fm_cvbs_demod_t *d, int8_t *buf, uint32_t max_n, ui
     }
     for (int l = 0; l < active_lines; l++) {
         if (inject_cooldown_broad && l == 20) {
-            /* Stray 20 us broad pulse during cooldown must not arm vp_armed */
+            /* A stray 20 us broad pulse in the picture is no V-sync */
             emit_samples(d, buf, max_n, pos, 320u, c_sync);
             emit_samples(d, buf, max_n, pos, line_samp - 320u, c_blank);
             continue;
@@ -532,7 +532,6 @@ int main(void)
     if (pos) { rk_cvbs_feed(&d, (const uint8_t *)buf, pos, 0, 0); pos = 0; }
     assert(d.hsync_locked == 1);
     assert(d.vsync_count == vs_before + 1);
-    assert(g_st.vp_armed == 0);
     assert(d.detected_std == CVBS_STD_NTSC);
 
     /* 3. Bright-lamp transient (white = 2.10 rad -> glob_span ~2.45, sync_h = 0.30 -> 0.122 < 0.14):

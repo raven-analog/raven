@@ -172,12 +172,10 @@ line apart, so horizontal edges jumped by about two panel rows at 60 Hz and the 
 lines instead of 480.
 
 - **Field parity (decoder).** A field's first rendered row measures where it sits against the
-  start of its broad V-sync pulses (`rk_field_parity`, `vp_series`): interlaced fields alternate
-  by half a line. Each line carries `vshift` in quarter field lines (+1 lower, -1 higher, 0
+  start of its field (`rk_field_parity`, `vs_at`): interlaced fields alternate by half a line. Each line carries `vshift` in quarter field lines (+1 lower, -1 higher, 0
   progressive or unsure); the daemon passes it in the canvas header (`rk_canvas_pq_vshift`) and
-  in every line-mode stripe. Measured on the series start, not on the decoder's own row count,
-  so it also corrects how the line counter assigns rows after a V-sync (the second field comes
-  in through the 263-line wrap, ~0.78 rows off instead of 0.5).
+  in every line-mode stripe. Measured on the field start, not on the decoder's own row count,
+  so it also corrects how whole rows are assigned after a V-sync that begins mid-line.
 - **Scaler (viewer).** The scaler draws each field a quarter line down or up (chroma: one of
   the two fields by a quarter chroma row, since v0.1.14) and interpolates with Catmull-Rom cubic, vertical on quarter phases (1/128) and
   horizontal (1/64, the 3x path at weights 5, 50, 21, 2), in NEON with a matching C path
@@ -194,6 +192,22 @@ decoder and both scalers, 1440 wide; contrast left per frequency, against 20 cyc
 
 A soft edge across the two fields: 0.46 rows apart as decoded, 0.04 after the shift (0.53 /
 0.03 at 10 dB CNR); a progressive source gets no shift (`test_picture_quality.py`).
+
+## The height of a field
+
+A goggles recording (NTSC, 13450 frames of normal signal) had 16 fields that stood 1 to 15 lines too
+high for one field. The five of 2 lines or more all followed a disturbance that ran from the last
+lines into the V-sync. In simulation: a row's height was a count of line ends, which static
+changes, and a V-sync counted when that count was within 12 lines of its end. A V-sync that lost its
+first broad pulse is half a line late: one line up, and only on the field that starts at a line
+start. A V-sync made by the static after the true one: up by as many lines.
+
+Now lines are numbered by the time since the last steady lines (`rk_line_end`), and a V-sync
+counts a whole frame (524, 525 or 526 lines; PAL 624 to 626) after the one a frame before
+(`rk_vsync`). One that is elsewhere moves nothing, unless two of them are a frame apart (the camera
+moved) or none was in its place for three fields. A field whose V-sync is missing starts on time
+without it. Host-tested (`test_field_height.py`): static, a steady level and lost blocks over the V-sync
+or anywhere, interlaced, 262, 263 and 262 + 263 lines. Not tried on goggles yet.
 
 ## Luma detail in Auto (v0.1.05)
 

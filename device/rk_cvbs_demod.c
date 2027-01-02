@@ -59,7 +59,7 @@ static inline int rk_chroma_cols(void) { return g_decode_width >> (rk_chroma_hal
 static struct {
     int on;          /* the demod runs on the stream */
     int synced;      /* a V-sync was accepted since the last unknown gap: rows may be drawn */
-    int vs_miss;     /* field ends passed without an accepted V-sync */
+    int vs_miss;     /* field ends passed without a V-sync that counted */
     float click_rad; /* a phase step this large is an FM click, not video (4 MHz dev: <=1.7) */
     int declick;     /* clicks replaced by the previous discriminator value */
     /* field-granular load shed: when the decode cannot keep up with real time the daemon sets
@@ -75,15 +75,22 @@ static struct {
     unsigned rendered_lines; /* active scanlines decoded in the current field */
     uint64_t vp_samp;        /* monotonic sample counter for 0.5H broad-pulse train validation */
     uint64_t last_vp_start;  /* sample index where previous >=13.5us broad pulse started */
-    int      vp_armed;       /* 1 once at least one broad pulse has been seen */
+    int      vp_armed;       /* 1 after the train's first broad pulse, 2 once it gave its V-sync */
     int      vp_in_broad;    /* 1 while inside the current >=13.5us broad pulse */
-    /* Field parity (docs/PICTURE-PLAN.md): vp_series is where the last run of broad pulses
-     * began (its first pulse). A field's first rendered row measures where it sits against them,
-     * phi = (line start - vp_series) / line - row, in 1/256 line: interlaced fields alternate by
-     * half a line (and by whatever the row count adds), the later one is drawn lower. */
-    uint64_t vp_series;
+    uint64_t vp_series;      /* where the train of broad pulses began (its first pulse) */
+    /* The line grid (rk_line_end): line line_no starts at grid. Everything vertical is in the
+     * camera's own lines, 1/256, on a scale that runs on from field to field (line_no * 256). */
+    int64_t  grid;           /* Q16 stream samples */
+    uint32_t line_no;
+    int      steady;         /* lines in a row of the right length */
+    /* Where the fields start (rk_vsync, rk_field_count). */
+    uint32_t vs_at, vs_before;   /* this field and the one before */
+    uint32_t vs_frame;       /* two fields: 524, 525 or 526 lines (PAL 624..626); 0 not known yet */
+    uint32_t vs_odd[2];      /* the last V-syncs that did not count */
+    /* Field parity (docs/PICTURE-PLAN.md): phi = where a field's row 0 sits after its start, in
+     * 1/256 line. Interlaced fields alternate by half a line, the later one is drawn lower. */
     uint32_t par_field;
-    int      par_prev, vshift, par_odd, par_seen, par_first;
+    int      par_prev, vshift;
     uint64_t last_edge_samp; /* monotonic sample index of latest real H-sync falling edge */
     int      last_edge_valid;
     /* #21 auto standard from the field length: the time between V-sync trains, which does not
@@ -3952,33 +3959,16 @@ static float rk_fs_mean(uint64_t from, uint64_t to, float fallback);
  * before, in quarter field lines (+ lower, - higher, 0 the same or unknown). Half the difference
  * of the two fields' phases: each is drawn half way towards where it really is, which puts the
  * pair a full difference apart. */
-/* One misread field start moved its whole field by a quarter line and the next one back: the picture
- * hopped. The offsets of a camera repeat (0, or + and - in turn), so they are carried on, over
- * fields that were not drawn too. Only RK_PAR_ODD readings in a row that repeat in another way
- * replace them. */
-#define RK_PAR_ODD 5
 static void rk_field_parity(const fm_cvbs_demod_t *d, int y)
 {
     const uint32_t ahead = d->frames_completed - g_st.par_field;
+    const int phi = (int)(((g_st.line_no - (uint32_t)y) << 8) - g_st.vs_at);
+    int shift = ahead & 1u ? -g_st.vshift : g_st.vshift;   /* over fields that were not drawn */
+    if (ahead == 1u && g_st.par_prev >= 0) {
+        const int q = phi - g_st.par_prev;                 /* 1/256 line */
+        shift = (q >= 0 ? q + 64 : q - 64) / 128;          /* quarter lines, half the difference */
+    }
     g_st.par_field = d->frames_completed;
-    const float line = d->nom_line_samples;
-    int phi = -1;
-    if (g_st.line_start > g_st.vp_series && line > 1.0f) {
-        const float f = (float)(g_st.line_start - g_st.vp_series) / line;
-        if (f < 80.0f) phi = (int)((f - (float)y) * 256.0f + 4096.5f);   /* + 16 lines: >= 0 */
-    }
-    int shift = ahead & 1u ? -g_st.vshift : g_st.vshift;
-    if (phi >= 0 && ahead == 1u && g_st.par_prev >= 0) {
-        int q = phi - g_st.par_prev;                      /* 1/256 line */
-        q = (q >= 0 ? q + 64 : q - 64) / 128;             /* quarter lines, half the difference */
-        if (q < -3 || q > 3) q = 0;
-        g_st.par_odd = q == shift ? 0 : q == -g_st.par_seen ? g_st.par_odd + 1 : 1;
-        if (g_st.par_first || g_st.par_odd >= RK_PAR_ODD) {
-            g_st.par_first = g_st.par_odd = 0;
-            shift = q;
-        }
-        g_st.par_seen = q;
-    }
     g_st.par_prev = phi;
     g_st.vshift = shift;
 }
@@ -4459,8 +4449,8 @@ void rk_cvbs_decode_worker(volatile int *quit)
 /* #21: one vote per V-sync train, from the time since the previous one. A field lasts 16.68 ms
  * (NTSC, 262.5 lines) or 20.00 ms (PAL, 312.5 lines); either within 0.6 ms is a vote for that
  * standard, anything else (a missed V-sync, interference) clears the votes. Three agreeing
- * fields that disagree with the current standard switch it; the switch makes the next V-sync
- * count wherever the old line clock stands, so the new standard starts on a field boundary. */
+ * fields that disagree with the current standard switch it; this V-sync then starts a field
+ * wherever the old one stands. */
 #define RK_STD_VOTES 3
 static void rk_std_from_field_length(fm_cvbs_demod_t *d, float fs)
 {
@@ -4478,34 +4468,110 @@ static void rk_std_from_field_length(fm_cvbs_demod_t *d, float fs)
     d->detected_std = (cvbs_std_t)cand;
     d->nom_line_samples = fs / (cand == CVBS_STD_PAL ? 15625.0f : 15734.2657f);
     d->out_h = cand == CVBS_STD_PAL ? 288 : 240;
-    d->vsync_cooldown = 0;
-    if (g_st.on) g_st.vs_miss = 2;
+    g_st.vs_frame = 0;
+}
+
+/* ---- Lines and fields in time ----
+ *
+ * A row's height was a count: one more for every line end. Static and another transmitter make line
+ * ends of their own and hide real ones, so the count ran up to 14 lines off; the V-sync then came
+ * outside the window the count gave it, was refused, and the picture stood too low or too high for
+ * two fields. But a camera's lines come evenly. They are numbered by the time since the grid, which
+ * only follows lines that are really there, and its V-syncs are exactly a frame after those of the
+ * frame before. One that is somewhere else is static and moves nothing, until the camera is seen
+ * to have moved: no V-sync in its place for RK_VS_LOST fields, or two a frame apart elsewhere. */
+#define RK_VS_LOST    3              /* as rk_cvbs_sync_current */
+#define RK_VS_NEAR    64             /* 1/4 line: a V-sync that lost its first pulse is 1/2 line late */
+#define RK_VS_ROUND   74             /* the line in progress at a V-sync is the field's line 0 */
+#define RK_GRID_LINES 12             /* more than the 9 lines of half-line pulses around a V-sync */
+
+static inline uint32_t rk_field_lines(const fm_cvbs_demod_t *d)   /* of one field, 1/256 line */
+{
+    return d->detected_std == CVBS_STD_PAL ? 625u * 128u : 525u * 128u;
+}
+
+static inline int rk_vs_near(uint32_t a, uint32_t b, int32_t most)
+{
+    const int32_t apart = (int32_t)(a - b);
+    return apart > -most && apart < most;
+}
+
+/* The field in progress ends. In a gap one that was hardly drawn is not shown. */
+static void rk_field_end(fm_cvbs_demod_t *d, int gap)
+{
+    d->frames_completed++;
+    if (!gap || (g_st.render && g_st.rendered_lines >= 60u)) {
+        rk_field_shed();
+    } else {
+        g_st.last_rendered = 0;
+        g_st.rendered_lines = 0;
+    }
+    rk_field_mark(d);
+}
+
+static inline uint32_t rk_vs_next(const fm_cvbs_demod_t *d)
+{
+    return g_st.vs_frame ? g_st.vs_before + g_st.vs_frame : g_st.vs_at + rk_field_lines(d);
+}
+
+/* line_no has moved on: the line's number in its field. Two lines after the time of a V-sync that
+ * did not come, the field starts without it. */
+static void rk_field_count(fm_cvbs_demod_t *d, int gap)
+{
+    uint32_t next;
+    while ((int32_t)((g_st.line_no << 8) + RK_VS_ROUND - (next = rk_vs_next(d))) >= 2 * 256) {
+        rk_field_end(d, gap);
+        g_st.vs_miss++;
+        g_st.vs_before = g_st.vs_at;
+        g_st.vs_at = next;
+    }
+    d->cur_line = (int32_t)((g_st.line_no << 8) + RK_VS_ROUND - g_st.vs_at) >> 8;
+}
+
+/* A train of broad pulses that began at stream sample `first`. */
+static void rk_vsync(fm_cvbs_demod_t *d, uint64_t first)
+{
+    const int64_t line = (int64_t)(d->nom_line_samples * 65536.0f);
+    const uint32_t at = (g_st.line_no << 8) + (uint32_t)(((int64_t)(first << 16) - g_st.grid) * 256 / line);
+    const uint32_t next = rk_vs_next(d), frame = 2u * rk_field_lines(d);
+    if (g_st.vs_frame && rk_vs_near(at, next, RK_VS_NEAR)) {
+        rk_field_end(d, 0);
+        g_st.vs_before = g_st.vs_at;
+        g_st.vs_at = next + (uint32_t)((int32_t)(at - next) / 8);
+    } else if (!g_st.vs_frame || g_st.vs_miss >= RK_VS_LOST ||
+               rk_vs_near(at - g_st.vs_odd[0], frame, 256 + RK_VS_NEAR) ||
+               rk_vs_near(at - g_st.vs_odd[1], frame, 256 + RK_VS_NEAR)) {
+        /* (again) the first ones: the frame's length is known from the third */
+        const uint32_t two = at - g_st.vs_before;
+        const int follows = !g_st.vs_frame && rk_vs_near(at, next, 256 + RK_VS_NEAR);
+        g_st.vs_frame = follows && rk_vs_near(two, frame, 256 + RK_VS_NEAR) ? (two + 128u) & ~255u : 0u;
+        if ((int32_t)(at - g_st.vs_at) > 100 * 256) rk_field_end(d, 0);
+        g_st.vs_before = follows ? g_st.vs_at : at;
+        g_st.vs_at = at;
+    } else {
+        g_st.vs_odd[1] = g_st.vs_odd[0];
+        g_st.vs_odd[0] = at;
+        return;
+    }
+    g_st.synced = 1;
+    g_st.vs_miss = 0;
+    d->vsync_count++;
+    rk_field_count(d, 0);
 }
 
 static void rk_cvbs_skip(fm_cvbs_demod_t *d, uint32_t n)
 {
     g_st.vp_samp += (uint64_t)n;
     g_st.vp_in_broad = 0;
-    const int wrap = (d->detected_std == CVBS_STD_PAL) ? 313 : 263;
     float pos = d->line_pos + (float)n;
     int lines = (int)(pos / d->nom_line_samples);
     d->line_pos = pos - (float)lines * d->nom_line_samples;
-    d->cur_line += lines;
-    while (d->cur_line >= wrap) {
-        d->cur_line -= wrap;
-        if (g_st.on) {
-            d->frames_completed++;
-            g_st.vs_miss++;
-            if (g_st.render && g_st.rendered_lines >= 60u) {
-                rk_field_shed();
-            } else {
-                g_st.last_rendered = 0;
-                g_st.rendered_lines = 0;
-            }
-            rk_field_mark(d);
-        }
-    }
-    d->vsync_cooldown = d->vsync_cooldown > lines ? d->vsync_cooldown - lines : 0;
+    const int64_t line = (int64_t)(d->nom_line_samples * 65536.0f);
+    const int64_t gone = ((int64_t)(g_st.vp_samp << 16) - g_st.grid) / line;
+    g_st.grid += gone * line;
+    g_st.line_no += (uint32_t)gone;
+    g_st.steady = 0;
+    rk_field_count(d, 1);
     d->line_len = 0;
     g_st.line_start = g_st.vp_samp;
     rk_hp_reset();
@@ -4723,12 +4789,27 @@ static void rk_fs_consts(const fm_cvbs_demod_t *d)
     g_fs.k_train = (int)(fs * 32.0e-6f);
 }
 
-/* A line ends at stream index end: hand it to the pixel stage. */
-static void rk_fs_line(fm_cvbs_demod_t *d, uint64_t end)
+/* A line ends at stream index end, at an H-sync edge (real) or on the flywheel: it is handed to the
+ * pixel stage and the next one gets its number from the grid. A stray edge half way ends no line:
+ * what comes after it has the same number and is drawn instead. */
+static void rk_line_end(fm_cvbs_demod_t *d, uint64_t end, int real)
 {
-    uint64_t len = end > g_st.line_start ? end - g_st.line_start : 0u;
-    if (len > 2048u) len = 2048u;
-    rk_line_begin_at(d, (int)len);
+    const int64_t line = (int64_t)(g_fs.k_nom * 65536.0f), at = (int64_t)(end << 16);
+    const int64_t lines = (at - g_st.grid + line / 2) / line, win = (int64_t)(g_fs.k_lock_win * 65536.0f);
+    const uint64_t len = end > g_st.line_start ? end - g_st.line_start : 0u;
+    rk_hp_end(d);
+    if (lines && g_st.render && (d->hsync_locked || !real))
+        rk_line_begin_at(d, len > 2048u ? 2048 : (int)len);
+    const float off = (float)len - g_fs.k_nom;
+    g_st.steady = real && g_hp.real && off < g_fs.k_lock_win && off > -g_fs.k_lock_win ? g_st.steady + 1 : 0;
+    g_st.grid += lines * line;
+    g_st.line_no += (uint32_t)lines;
+    const int64_t err = at - g_st.grid;
+    if (g_st.steady >= RK_GRID_LINES) g_st.grid = at;
+    else if (real && err < win && err > -win) g_st.grid += err / 8;
+    g_st.line_start = end;
+    g_hp.real = real;
+    rk_field_count(d, 0);
 }
 
 /* The sync low-pass and the level trackers for one group; returns the slice threshold. All
@@ -4818,79 +4899,37 @@ static void rk_fs_event(fm_cvbs_demod_t *d, int32_t thr)
                 g_st.last_edge_valid = 1;
                 d->sync_level = (float)g_fs.slev * (1.0f / 1048576.0f);
                 d->white_level = (float)g_fs.wlev * (1.0f / 1048576.0f);
-                rk_hp_end(d);
-                if (d->hsync_locked && g_st.render) rk_fs_line(d, edge);
-                g_st.line_start = edge;
-                g_hp.real = 1;
+                rk_line_end(d, edge, 1);
                 d->line_pos = (float)(now - edge) - fstep;    /* + step below */
-                d->cur_line++;
-                if (g_st.on && d->cur_line >= (d->detected_std == CVBS_STD_PAL ? 313 : 263)) {
-                    d->cur_line = 0;
-                    g_st.vs_miss++;
-                    d->frames_completed++;
-                    rk_field_shed();
-                    rk_field_mark(d);
-                }
                 d->hsync_count++;
                 d->hsync_locked = 1;
                 d->missed_hsync = 0;
-                if (d->vsync_cooldown > 0) d->vsync_cooldown--;
             } else if (!d->hsync_locked) {
                 d->line_pos = (float)(now - edge) - fstep;    /* re-phase the flywheel (RAVEN FIX) */
             }
         }
+        /* V-sync: two broad pulses half a line apart, or one long one. Once per train. */
         int vsync_hit = (g_fs.run >= g_fs.k_train);
         if (!g_st.vp_in_broad && g_fs.run >= g_fs.k_broad) {
             g_st.vp_in_broad = 1;
-            if (d->vsync_cooldown == 0) {
-                uint64_t p0 = now >= (uint64_t)g_fs.run ? now - (uint64_t)g_fs.run : 0u;
-                if (!g_st.vp_armed || p0 <= g_st.last_vp_start ||
-                    (float)(p0 - g_st.last_vp_start) > g_fs.k_vp_hi)
-                    g_st.vp_series = p0;
-                if (g_st.vp_armed && p0 > g_st.last_vp_start) {
-                    float dt = (float)(p0 - g_st.last_vp_start);
-                    if (dt >= g_fs.k_vp_lo && dt <= g_fs.k_vp_hi) vsync_hit = 1;
-                }
-                g_st.last_vp_start = p0;
+            const uint64_t p0 = now >= (uint64_t)g_fs.run ? now - (uint64_t)g_fs.run : 0u;
+            const float dt = (float)(int64_t)(p0 - g_st.last_vp_start);
+            if (!g_st.vp_armed || dt <= 0.0f || dt > g_fs.k_vp_hi ||
+                (float)(int64_t)(p0 - g_st.vp_series) > 3.5f * g_fs.k_nom) {
+                g_st.vp_series = p0;
                 g_st.vp_armed = 1;
+            } else if (dt >= g_fs.k_vp_lo) {
+                vsync_hit = 1;
             }
+            g_st.last_vp_start = p0;
         }
-        if (vsync_hit && d->force_std == CVBS_STD_AUTO) {
-            const float fs = (float)d->sample_rate_hz;
-            rk_std_from_field_length(d, fs);
-            rk_fs_consts(d);
-        }
-        if (vsync_hit && d->vsync_cooldown == 0 &&
-            (!g_st.on || g_st.vs_miss >= 2 ||
-             d->cur_line >= (d->detected_std == CVBS_STD_PAL ? 312 : 262) - 12)) {
-            if (g_st.on) { g_st.synced = 1; g_st.vs_miss = 0; }
-            d->vsync_count++;
-            d->lines_last_field = d->cur_line;
-            /* A stream goes by three field lengths in a row (rk_std_from_field_length). Its line count
-             * wraps at the standard it already has, so here one false V-sync in a weak PAL picture
-             * could only ever say NTSC. */
-            if (!g_st.on && d->force_std == CVBS_STD_AUTO && d->cur_line > 200 && d->cur_line < 350) {
-                const float fs = (float)d->sample_rate_hz;
-                if (d->cur_line > 285) {
-                    d->detected_std = CVBS_STD_PAL;
-                    d->nom_line_samples = fs / 15625.0f;
-                    d->out_h = 288;
-                } else {
-                    d->detected_std = CVBS_STD_NTSC;
-                    d->nom_line_samples = fs / 15734.2657f;
-                    d->out_h = 240;
-                }
+        if (vsync_hit && g_st.vp_armed == 1) {
+            g_st.vp_armed = 2;
+            if (d->force_std == CVBS_STD_AUTO) {
+                rk_std_from_field_length(d, (float)d->sample_rate_hz);
+                rk_fs_consts(d);
             }
-            if (d->cur_line > 100) {
-                d->frames_completed++;
-                rk_field_shed();
-                rk_field_mark(d);
-            }
-            d->cur_line = 0;
-            d->vsync_cooldown = 180;
-            g_st.vp_armed = 0;
-
-            rk_fs_consts(d);
+            rk_vsync(d, g_st.vp_series);
         }
     } else {
         g_fs.run -= 2 * step;
@@ -4916,24 +4955,11 @@ static void rk_fs_event(fm_cvbs_demod_t *d, int32_t thr)
          * not at 1.06H, so the following line's sync/porch/burst windows stay aligned. */
         uint64_t back = d->line_pos > 0.0f ? (uint64_t)(d->line_pos + 0.5f) : 0u;
         uint64_t fly_end = (now > back && now - back > g_st.line_start) ? (now - back) : now;
-        rk_hp_end(d);
-        if (g_st.render) rk_fs_line(d, fly_end);
-        g_st.line_start = fly_end;
-        g_hp.real = 0;
-        d->cur_line++;
+        rk_line_end(d, fly_end, 0);
         d->missed_hsync++;
         if (d->missed_hsync >= 10) {
             d->hsync_locked = 0;
             d->sync_thr_locked = 0.0f;
-        }
-        if (d->vsync_cooldown > 0) d->vsync_cooldown--;
-        if (d->cur_line >= (d->detected_std == CVBS_STD_PAL ? 313 : 263)) {
-            d->cur_line = 0;
-            g_st.vp_armed = 0;
-            if (g_st.on) g_st.vs_miss++;
-            d->frames_completed++;
-            rk_field_shed();
-            rk_field_mark(d);
         }
     }
 }
@@ -5136,8 +5162,6 @@ void rk_cvbs_stream_begin(fm_cvbs_demod_t *d)
     g_st.par_field = 0;
     g_st.par_prev = -1;
     g_st.vshift = 0;
-    g_st.par_odd = g_st.par_seen = 0;
-    g_st.par_first = 1;             /* the first reading counts at once */
     rk_hp_reset();
     g_st.last_edge_samp = 0;
     g_st.last_edge_valid = 0;
@@ -5160,7 +5184,11 @@ void rk_cvbs_stream_begin(fm_cvbs_demod_t *d)
     d->in_sync = 0;
     d->sync_int = 0.0f;
     d->sync_run = 0;
-    d->vsync_cooldown = 0;
+    g_st.grid = 0;
+    g_st.line_no = 0;
+    g_st.steady = 0;
+    g_st.vs_at = g_st.vs_before = g_st.vs_frame = 0;
+    g_st.vs_odd[0] = g_st.vs_odd[1] = 0;
     d->cur_line = 0;
 }
 
