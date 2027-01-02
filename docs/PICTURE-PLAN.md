@@ -206,7 +206,9 @@ Now lines are numbered by the time since the last steady lines (`rk_line_end`), 
 counts a whole frame (524, 525 or 526 lines; PAL 624 to 626) after the one a frame before
 (`rk_vsync`). One that is elsewhere moves nothing, unless two of them are a frame apart (the camera
 moved) or none was in its place for three fields. A field whose V-sync is missing starts on time
-without it. Host-tested (`test_field_height.py`): static, a steady level and lost blocks over the V-sync
+without it. The shift between the two fields follows from the same places: on a V-sync without
+equalizing pulses the old measurement put the mid-line field 0.38 line late and took the camera for
+progressive. Host-tested (`test_field_height.py`, `test_vertical_hold.py`): static, a steady level and lost blocks over the V-sync
 or anywhere, interlaced, 262, 263 and 262 + 263 lines. Not tried on goggles yet.
 
 ## Luma detail in Auto (v0.1.05)

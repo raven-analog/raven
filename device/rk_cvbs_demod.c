@@ -4792,8 +4792,8 @@ static void rk_fs_consts(const fm_cvbs_demod_t *d)
 
 /* A line ends at stream index end, at an H-sync edge (real) or on the flywheel: it is handed to the
  * pixel stage and the next one gets its number from the grid. The grid follows the camera's clock
- * and, after RK_GRID_LINES good lines, lines elsewhere; that changes where lines begin, not the time
- * since the V-sync, so pos moves along. After a stray edge half way the next line has the same number
+ * and, after RK_GRID_LINES good lines, lines elsewhere. Over 1/8 line that is no clock that ran on
+ * through static: it changes where lines begin, not the time since the V-sync, so pos moves along. After a stray edge half way the next line has the same number
  * and is drawn instead. */
 static void rk_line_end(fm_cvbs_demod_t *d, uint64_t end, int real)
 {
@@ -4809,7 +4809,7 @@ static void rk_line_end(fm_cvbs_demod_t *d, uint64_t end, int real)
         grid += err / 4;
     } else if (g_st.steady >= RK_GRID_LINES) {
         grid = at;
-        pos += (uint32_t)(int32_t)(err * 256 / line);
+        if (err > line / 8 || err < -line / 8) pos += (uint32_t)(int32_t)(err * 256 / line);
     }
     rk_hp_end(d);
     if (g_st.render && (d->hsync_locked || !real) && (int32_t)(pos + RK_VS_ROUND - g_st.vs_at) >> 8 > d->cur_line)
