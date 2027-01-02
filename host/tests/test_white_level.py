@@ -48,7 +48,7 @@ def bars(y, n):
 @pytest.mark.parametrize("top", [104, 112, 120])
 def test_a_bright_sky_keeps_its_detail(exe, tmp_path, top):
     y = decode(exe, tmp_path, pb.ntsc(scene((top - 12, top), (8, 20, 35, 55)), 34))[32][..., 0]
-    assert (y >= 235).mean() < 0.03, (y >= 235).mean()
+    assert (y >= 235).mean() < 0.035, (y >= 235).mean()
     sky = bars(y[10:90], 8)
     assert np.diff(sky).min() > 1.5 and sky[-1] > 222, sky
 

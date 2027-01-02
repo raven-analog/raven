@@ -4064,7 +4064,9 @@ static void rk_hp_start(struct rk_line_rec *r)
 static void rk_line_begin_at(fm_cvbs_demod_t *d, int line_len)
 {
     const int is_pal = (d->detected_std == CVBS_STD_PAL);
-    const int first_active = is_pal ? 23 : 20;
+    /* lines after the first broad pulse: 23 to 262 and 285 to 524 of NTSC, 23 to 310 and 336 to 623 of
+     * PAL. One later drew the line after the picture as its last row. */
+    const int first_active = is_pal ? 22 : 19;
     const int active_h     = is_pal ? 288 : 240;
     d->out_h = active_h;
 

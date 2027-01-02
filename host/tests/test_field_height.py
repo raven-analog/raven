@@ -62,7 +62,7 @@ def decoder(tmp_path_factory):
                 continue
             i = min(np.searchsorted(start, s - 60), len(start) - 1)
             if abs(start[i] - s) <= 60 and line[i] > 5:
-                out.setdefault(int(field[i]), []).append(row + 21 - int(np.floor(line[i] + 0.25)))
+                out.setdefault(int(field[i]), []).append(row + 20 - int(np.floor(line[i] + 0.25)))
         return out
     return heights
 
