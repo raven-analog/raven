@@ -1827,8 +1827,9 @@ static void rk_black_field(void)
 /* The picture's white. rk_track_levels' span comes from the sync and the lines' envelope: too small
  * for a camera that goes over 100 IRE or has a low sync, and for a bright sky over a dark ground (most
  * lines hold no white). Those whites were cut off flat. 1/128 of a field's patches lie over its white;
- * up over about a quarter of a second. What is over 100 IRE (2.5 x sync) is the camera's: down over a
- * minute, as black. The rest is the scene's, down over a second. */
+ * up over about a quarter of a second. What is over 100 IRE (2.5 x sync) is down over some ten seconds:
+ * slow enough for a turn from sky to ground, and the sun in view does not leave the picture dark. The
+ * rest is down over a second. */
 static void rk_white_field(void)
 {
     unsigned b = 63, over = g_white.bins[63];
@@ -1837,7 +1838,7 @@ static void rk_white_field(void)
     const float low = full < g_white.held ? full : g_white.held;
     if (g_white.span < low) g_white.span = low;
     const float step = (b ? g_white.held * (1.0f + (float)(b + 1u) * (1.0f / 128.0f)) : low) - g_white.span;
-    g_white.span += step * (step > 0.0f ? 1.0f / 8.0f : g_white.span > full ? 1.0f / 4096.0f : 1.0f / 64.0f);
+    g_white.span += step * (step > 0.0f ? 1.0f / 8.0f : g_white.span > full ? 1.0f / 512.0f : 1.0f / 64.0f);
 }
 
 /* Black and white from the same patches, for the lines after them. sync: the line's sync height. */
@@ -2354,7 +2355,7 @@ static void rk_pq_chroma_frame(int32_t *u, int32_t *v, const int16_t *y, const i
     RK_FRAME_ROW(r, field, cols, tag, past, had);
     const int px = RK_FRAME_COLS * g_decode_width / cols;
     uint64_t kept = 0;
-    for (int b = 0; b * RK_FRAME_COLS < cols; b++) {
+    for (int b = 0; (b + 1) * RK_FRAME_COLS <= cols; b++) {
         const int x0 = b * RK_FRAME_COLS;
         int strong = 0;
         for (int x = x0; x < x0 + RK_FRAME_COLS / 2; x++)
@@ -2389,7 +2390,7 @@ static void rk_pq_chroma_frame16(int16_t *u, int16_t *v, const int16_t *y, const
     RK_FRAME_ROW(r, field, cols, tag, past, had);
     const int px = RK_FRAME_COLS * g_decode_width / cols;
     uint64_t kept = 0;
-    for (int b = 0; b * RK_FRAME_COLS < cols; b++) {
+    for (int b = 0; (b + 1) * RK_FRAME_COLS <= cols; b++) {
         int16_t *const ub = u + b * RK_FRAME_COLS, *const vb = v + b * RK_FRAME_COLS;
         const int16x8x2_t un = {{ vld1q_s16(ub), vld1q_s16(ub + 8) }}, vn = {{ vld1q_s16(vb), vld1q_s16(vb + 8) }};
         const uint16x8_t big = vmaxq_u16(vreinterpretq_u16_s16(vabdq_s16(un.val[0], un.val[1])),
