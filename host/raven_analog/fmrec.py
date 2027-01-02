@@ -2,7 +2,8 @@
 
 The daemon's `record <MB>` command (echo "record 32" >> <ipc>/analog.cmd) writes
 <ipc>/rec.fmrec: records of [u64 abs sample index][u32 n][u32 info] + n FM_S8 bytes, in the
-order the decoder was fed. This module turns that into the regression harness's input (an .fm8
+order the decoder was fed; info bits 8-15 are the block's gain (bit 7: fast gain on, bits 0-6:
+dB + 64). This module turns that into the regression harness's input (an .fm8
 file plus its known gaps) and renders the harness's row dump (dump=FILE) as PNG fields.
 
     python -m raven_analog.fmrec convert rec.fmrec out.fm8 --gapsfile out.gaps  # harness gapsfile=

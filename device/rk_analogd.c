@@ -2013,7 +2013,8 @@ static void direct_release(u32 fed, u32 rd)
 
 /* `record <MB>` (1..64): the next MB of the FM_S8 stream as the demod thread takes it, for
  * replaying it through the decoder on a PC (python -m raven_analog.fmrec). The file
- * <ipc>/rec.fmrec holds records [u64 abs sample index][u32 n][u32 info] + n FM_S8 bytes, in the
+ * <ipc>/rec.fmrec holds records [u64 abs sample index][u32 n][u32 info] + n FM_S8 bytes (info as in
+ * rk_blk_hdr, but bits 8-15 are the block's gain byte: bit 7 fast gain on, bits 0-6 dB + 64), in the
  * order the decoder was fed, also the blocks it skipped as "away".
  * Allocation (mmap) and file finalization (write_file_atomic + munmap) stay off demod_main:
  * main thread arms a preallocated bounded buffer, demod_main only copies into it and hands it back. */
@@ -2055,7 +2056,8 @@ static void rec_block(const u32 *h, const u8 *data, u32 ns)
         u8 *o = g_rec_buf + g_rec_len;
         __builtin_memcpy(o, &h[2], 8);           /* abs index, little endian */
         __builtin_memcpy(o + 8, &ns, 4);
-        __builtin_memcpy(o + 12, &h[7], 4);
+        u32 info = (h[7] & ~0xff00u) | ((h[5] >> 24) << 8);   /* the gain byte for decim, always 1 */
+        __builtin_memcpy(o + 12, &info, 4);
         __builtin_memcpy(o + 16, data, ns);
         g_rec_len += 16u + ns;
         return;
