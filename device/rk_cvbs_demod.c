@@ -3984,7 +3984,8 @@ static void rk_field_parity(const fm_cvbs_demod_t *d, int y)
 #define RK_HP_PULL (3 << 15)     /* once settled no edge counts for more than this */
 #define RK_HP_MOVED 4            /* so many of them in a row: it moved */
 #define RK_HP_RATE 16384         /* 1/4 sample a line, ~250 ppm */
-#define RK_HP_REACH 8            /* samples between it and the sync stage's own start */
+#define RK_HP_REACH 100u         /* samples between it and the sync stage's own start: an edge within
+                                  * k_lock_win (3 us, up to 30.72 MS/s), and a little */
 static struct {
     int64_t pos;                 /* Q16 stream samples; n 0: none */
     int32_t rate, off, n;
@@ -4052,8 +4053,11 @@ static void rk_hp_start(struct rk_line_rec *r)
     const int fine = r->sample_rate_hz == 15360000u;
     const int64_t at = fine ? (g_hp.pos + 2048) >> 12 : ((g_hp.pos + 32768) >> 16) * 16;
     const int64_t whole = (at + 15) >> 4, apart = whole - (int64_t)g_st.line_start;
-    if (whole < 0 || apart > RK_HP_REACH || apart < -RK_HP_REACH) return;
+    const int64_t reach = (int64_t)(g_hp.nom * 0.05f);     /* 3.2 us */
+    if (whole < (int64_t)r->valid || apart > reach || apart < -reach) return;
     r->start = (uint64_t)whole;
+    r->line_len -= (int)apart;                             /* it ends where it did */
+    if (r->line_len > 2048) r->line_len = 2048;
     r->delay = (int)(whole * 16 - at);
 }
 
@@ -4143,8 +4147,8 @@ static void rk_line_begin_at(fm_cvbs_demod_t *d, int line_len)
     r->blank_avg = blank_avg;
     r->inv_video_span = inv_video_span;
     r->invert = d->invert_fm;
-    rk_hp_start(r);
     r->valid = g_st.hist_valid;
+    rk_hp_start(r);
     if (!g_lq.mode) {
         uint64_t t = rk_tick();
         rk_pq_field(r->v.frames_completed);
@@ -5260,7 +5264,7 @@ static uint64_t rk_feed_need(void)
         const struct rk_line_rec *o = &g_lq.rec[r % RK_LQ_N];
         if (o->start < need) need = o->start;
     }
-    return need > RK_FX_WARM ? need - RK_FX_WARM : 0u;
+    return need > RK_FX_WARM + RK_HP_REACH ? need - RK_FX_WARM - RK_HP_REACH : 0u;
 }
 
 uint32_t rk_cvbs_feed_released(void)
