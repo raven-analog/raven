@@ -2367,18 +2367,20 @@ static void rk_detail960_y(uint8_t *y, int level)
     if (level >= RK_PQ_ONE / 2) return;
     const int gain = RK_PQ_ONE / 2 - level;
 #if RK_NEON
-    const int16x8_t limit = vdupq_n_s16(12);
-    uint8x8_t cur = vld1_u8(y), prev = vdup_n_u8(y[0]);
-    for (int x = 0; x < 960; x += 8) {
-        const uint8x8_t next = x + 8 < 960 ? vld1_u8(y+x+8) : vdup_n_u8(y[959]);
-        const uint16x8_t neighbours = vaddl_u8(vext_u8(prev, cur, 7), vext_u8(cur, next, 1));
-        const int16x8_t center = vreinterpretq_s16_u16(vmovl_u8(cur));
-        const int16x8_t d = vsubq_s16(vshlq_n_s16(center, 1), vreinterpretq_s16_u16(neighbours));
-        /* Q15 rounded multiply implements (d * gain + 512) >> 10. */
-        const int16x8_t scaled = vqrdmulhq_n_s16(d, (int16_t)(gain << 5));
-        const int16x8_t boost = vmaxq_s16(vnegq_s16(limit), vminq_s16(limit, scaled));
-        const uint8x8_t result = vqmovun_s16(vaddq_s16(center, boost));
-        vst1_u8(y+x, vmax_u8(vdup_n_u8(16), vmin_u8(vdup_n_u8(235), result)));
+    /* 16 pixels: (2 c - l - r) gain fits a byte after the shift (at most 510 / 8), so the limits and
+     * the sum (USQADD) take all of them at once. */
+    const int16_t g = (int16_t)(gain << 5);      /* Q15 rounded multiply: (d * gain + 512) >> 10 */
+    const int8x16_t limit = vdupq_n_s8(12);
+    uint8x16_t cur = vld1q_u8(y), prev = vdupq_n_u8(y[0]);
+    for (int x = 0; x < 960; x += 16) {
+        const uint8x16_t next = x + 16 < 960 ? vld1q_u8(y + x + 16) : vdupq_n_u8(y[959]);
+        const uint8x16_t l = vextq_u8(prev, cur, 15), r = vextq_u8(cur, next, 1);
+        const uint16x8_t d0 = vsubw_u8(vsubw_u8(vshll_n_u8(vget_low_u8(cur), 1), vget_low_u8(l)), vget_low_u8(r));
+        const uint16x8_t d1 = vsubw_high_u8(vsubw_high_u8(vshll_high_n_u8(cur, 1), l), r);
+        const int8x16_t b = vuzp1q_s8(vreinterpretq_s8_s16(vqrdmulhq_n_s16(vreinterpretq_s16_u16(d0), g)),
+                                      vreinterpretq_s8_s16(vqrdmulhq_n_s16(vreinterpretq_s16_u16(d1), g)));
+        const uint8x16_t o = vsqaddq_u8(cur, vmaxq_s8(vnegq_s8(limit), vminq_s8(limit, b)));
+        vst1q_u8(y + x, vmaxq_u8(vdupq_n_u8(16), vminq_u8(vdupq_n_u8(235), o)));
         prev = cur;
         cur = next;
     }
