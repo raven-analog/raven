@@ -143,6 +143,27 @@ light one, 0.06 M on a clean dark one.
 A fast pan on a noisy signal costs some dark colour. `<ipc>/dark_colour` 0 turns it off (N3: off).
 Not tried on goggles yet.
 
+## No rainbow on the OSD
+
+The flight controller's characters are hard black-white edges in the composite. They have energy at
+the subcarrier, so they decode as colour, and `rk_pq_luma_detail` then takes that colour out of the
+luma: coloured, soft and serrated strokes. On an NTSC camera the subcarrier turns half a cycle a frame,
+so a frame later the false colour on the same spot is the exact opposite (on a DVR recording: + + - -
+field by field, correlation -0.9 a frame apart). `rk_pq_chroma_frame` takes the mean of the two where a
+block of 16 chroma columns has a change of colour and a step of 0.6 of the span in the composite, and
+only for columns that are opposite. Nothing waits: it compares with what was decoded a frame ago. It
+runs below half the level range; not for PAL (a quarter of a cycle a frame) or 262-line NTSC.
+
+Simulated (interlaced, 960 Detail, OSD over a photo, rms error in codes):
+
+| | colour on the OSD | luma on the OSD | colour elsewhere |
+|---|---|---|---|
+| clean | 19.3 -> 6.5 | 33.4 -> 21.9 | 3.08 -> 3.06 |
+| 30 dB CNR | 19.8 -> 7.2 | 38.9 -> 35.3 | 4.12 -> 4.11 |
+| clean, 16 pixels a field | 19.3 -> 7.4 | 33.6 -> 22.2 | 3.29 -> 3.43 |
+
+Not tried on goggles yet.
+
 ## Scaler: cubic and field parity (v0.1.05)
 
 Every field (240 / 288 lines) was scaled to the panel's 1080 rows on its own, linear, and both

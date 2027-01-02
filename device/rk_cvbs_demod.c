@@ -2312,6 +2312,111 @@ static int rk_pq_chroma_vertical(const int16_t *cp, const int16_t *cq, int32_t b
     return narrow;
 }
 
+/* NTSC: a hard black-white edge (the flight controller's OSD) has energy at the subcarrier and decodes
+ * as colour, and rk_pq_luma_detail then takes it out of the luma. A frame (two fields) later the same
+ * spot has the subcarrier the other way round: that false colour is exactly opposite, real colour is
+ * not. So where a block's colour changes and its composite steps RK_FRAME_STEP of the span, a column whose
+ * colour is opposite to a frame ago takes the mean of the two. Other blocks are not even remembered.
+ * PAL turns by a quarter a frame and keeps its colour as it is. */
+#define RK_FRAME_COLS 16
+#define RK_FRAME_STEP 0.6f
+#define RK_FRAME_HOT  0.10f                     /* of the span, between a block's halves */
+static struct {
+    int16_t uv[2][288][2 * 1024];               /* u, then v; rk_chroma_cols() of each */
+    struct { uint64_t kept; uint32_t field; int cols; } tag[2][288];    /* kept: a bit a block */
+} g_pq_frame;
+_Static_assert(1024 / RK_FRAME_COLS <= 64, "g_pq_frame.tag.kept");
+
+static inline int rk_frame_opposite(int32_t u, int32_t v, int32_t pu, int32_t pv)
+{
+    const int32_t sum = __builtin_abs((u + pu) >> 1) + __builtin_abs((v + pv) >> 1);
+    return sum < (__builtin_abs((u - pu) >> 1) + __builtin_abs((v - pv) >> 1)) >> 1;
+}
+#define RK_FRAME_ROW(r, field, cols, tag, past, had) \
+    if ((r)->v.row >= 288u) return; \
+    const int cols = rk_chroma_cols(); \
+    const uint32_t field = (r)->v.frames_completed; \
+    __typeof__(&g_pq_frame.tag[0][0]) tag = &g_pq_frame.tag[field & 1u][(r)->v.row]; \
+    int16_t *const past = g_pq_frame.uv[field & 1u][(r)->v.row]; \
+    const uint64_t had = tag->field == field - 2u && tag->cols == cols ? tag->kept : 0u
+
+static void rk_pq_chroma_frame(int32_t *u, int32_t *v, const int16_t *y, const int16_t *c,
+                               const struct rk_line_rec *r, int32_t hot, int32_t step)
+{
+    RK_FRAME_ROW(r, field, cols, tag, past, had);
+    const int px = RK_FRAME_COLS * g_decode_width / cols;
+    uint64_t kept = 0;
+    for (int b = 0; b * RK_FRAME_COLS < cols; b++) {
+        const int x0 = b * RK_FRAME_COLS;
+        int strong = 0;
+        for (int x = x0; x < x0 + RK_FRAME_COLS / 2; x++)
+            strong |= __builtin_abs(u[x] - u[x + RK_FRAME_COLS / 2]) > hot || __builtin_abs(v[x] - v[x + RK_FRAME_COLS / 2]) > hot;
+        if (!strong) continue;
+        int32_t lo = 32767, hi = -32768;
+        for (int x = b * px; x < (b + 1) * px; x++) {
+            const int32_t raw = y[x] + c[x];
+            lo = raw < lo ? raw : lo;
+            hi = raw > hi ? raw : hi;
+        }
+        if (hi - lo <= step) continue;
+        kept |= 1ull << b;
+        for (int x = x0; x < x0 + RK_FRAME_COLS; x++) {
+            const int32_t nu = u[x], nv = v[x], pu = past[x], pv = past[cols + x];
+            past[x] = (int16_t)(nu > 32767 ? 32767 : nu < -32768 ? -32768 : nu);
+            past[cols + x] = (int16_t)(nv > 32767 ? 32767 : nv < -32768 ? -32768 : nv);
+            if (!(had >> b & 1u) || !rk_frame_opposite(nu, nv, pu, pv)) continue;
+            u[x] = (nu + pu) >> 1;
+            v[x] = (nv + pv) >> 1;
+        }
+    }
+    tag->kept = kept;
+    tag->field = field;
+    tag->cols = cols;
+}
+#if RK_NEON
+/* The same for the rows in 16 bits (g_pq_vc16: |u|, |v| <= 32700, and y + c fits). */
+static void rk_pq_chroma_frame16(int16_t *u, int16_t *v, const int16_t *y, const int16_t *c,
+                                 const struct rk_line_rec *r, int32_t hot, int32_t step)
+{
+    RK_FRAME_ROW(r, field, cols, tag, past, had);
+    const int px = RK_FRAME_COLS * g_decode_width / cols;
+    uint64_t kept = 0;
+    for (int b = 0; b * RK_FRAME_COLS < cols; b++) {
+        int16_t *const ub = u + b * RK_FRAME_COLS, *const vb = v + b * RK_FRAME_COLS;
+        const int16x8x2_t un = {{ vld1q_s16(ub), vld1q_s16(ub + 8) }}, vn = {{ vld1q_s16(vb), vld1q_s16(vb + 8) }};
+        const uint16x8_t big = vmaxq_u16(vreinterpretq_u16_s16(vabdq_s16(un.val[0], un.val[1])),
+                                         vreinterpretq_u16_s16(vabdq_s16(vn.val[0], vn.val[1])));
+        if ((int32_t)vmaxvq_u16(big) <= hot) continue;
+        int16x8_t lo = vdupq_n_s16(32767), hi = vdupq_n_s16(-32768);
+        for (int x = b * px; x < (b + 1) * px; x += 8) {
+            const int16x8_t raw = vaddq_s16(vld1q_s16(y + x), vld1q_s16(c + x));
+            lo = vminq_s16(lo, raw);
+            hi = vmaxq_s16(hi, raw);
+        }
+        if (vmaxvq_s16(hi) - vminvq_s16(lo) <= step) continue;
+        kept |= 1ull << b;
+        int16_t *const pu = past + b * RK_FRAME_COLS, *const pv = pu + cols;
+        RK_UNROLL_ALL
+        for (int i = 0; i < 2; i++) {
+            const int16x8_t a = vld1q_s16(pu + 8 * i), d = vld1q_s16(pv + 8 * i);
+            vst1q_s16(pu + 8 * i, un.val[i]);
+            vst1q_s16(pv + 8 * i, vn.val[i]);
+            if (!(had >> b & 1u)) continue;
+            const int16x8_t mu = vhaddq_s16(un.val[i], a), mv = vhaddq_s16(vn.val[i], d);
+            const uint16x8_t sum = vreinterpretq_u16_s16(vaddq_s16(vabsq_s16(mu), vabsq_s16(mv)));
+            const uint16x8_t dif = vreinterpretq_u16_s16(vaddq_s16(vabsq_s16(vhsubq_s16(un.val[i], a)), vabsq_s16(vhsubq_s16(vn.val[i], d))));
+            const uint16x8_t opposite = vcltq_u16(sum, vshrq_n_u16(dif, 1));
+            vst1q_s16(ub + 8 * i, vbslq_s16(opposite, mu, un.val[i]));
+            vst1q_s16(vb + 8 * i, vbslq_s16(opposite, mv, vn.val[i]));
+        }
+    }
+    tag->kept = kept;
+    tag->field = field;
+    tag->cols = cols;
+}
+#endif
+#undef RK_FRAME_ROW
+
 /* Auto: reduce grain on similar rows, tapering to zero across contrasting
  * edges. Keep only the preceding row of this field, never a displayed buffer. */
 static struct {
@@ -3546,6 +3651,14 @@ static void rk_line_back(fm_cvbs_demod_t *d, const struct rk_line_rec *r, struct
                 narrow = rk_pq_chroma_vertical(f->cp, f->cq, bc2, bs2, pal_vneg, r, pq_level, inv, narrow);
                 ucol = g_pq_vc.u;
                 vcol = g_pq_vc.v;
+                if (!is_pal && pq_level < RK_PQ_ONE / 2) {     /* f->ccol is there */
+                    const int32_t hot = rk_fx_round(RK_FRAME_HOT * 4096.0f / inv), step = rk_fx_round(RK_FRAME_STEP * 4096.0f / inv);
+#if RK_NEON
+                    if (narrow) rk_pq_chroma_frame16(g_pq_vc16.u, g_pq_vc16.v, ycol, f->ccol, r, hot, step);
+                    else
+#endif
+                    rk_pq_chroma_frame(g_pq_vc.u, g_pq_vc.v, ycol, f->ccol, r, hot, step);
+                }
 #if RK_NEON
                 if (rk_chroma_quarter() && narrow) {
                     rk_chroma_expand16(u16, v16, upair.s, vpair.s, rk_chroma_cols());
