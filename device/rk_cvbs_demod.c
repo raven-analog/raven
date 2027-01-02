@@ -78,10 +78,11 @@ static struct {
     int      vp_armed;       /* 1 after the train's first broad pulse, 2 once it gave its V-sync */
     int      vp_in_broad;    /* 1 while inside the current >=13.5us broad pulse */
     uint64_t vp_series;      /* where the train of broad pulses began (its first pulse) */
-    /* The line grid (rk_line_end): line line_no starts at grid. Everything vertical is in the
-     * camera's own lines, 1/256, on a scale that runs on from field to field (line_no * 256). */
+    /* The line grid (rk_line_end): the line in progress starts at grid. Everything vertical is in the
+     * camera's own lines, 1/256, on a scale that runs on from field to field; it wraps, so only
+     * differences count. */
     int64_t  grid;           /* Q16 stream samples */
-    uint32_t line_no;
+    uint32_t pos;            /* the same place on that scale */
     int      steady;         /* lines in a row of the right length */
     /* Where the fields start (rk_vsync, rk_field_count). */
     uint32_t vs_at, vs_before;   /* this field and the one before */
@@ -3962,7 +3963,7 @@ static float rk_fs_mean(uint64_t from, uint64_t to, float fallback);
 static void rk_field_parity(const fm_cvbs_demod_t *d, int y)
 {
     const uint32_t ahead = d->frames_completed - g_st.par_field;
-    const int phi = (int)(((g_st.line_no - (uint32_t)y) << 8) - g_st.vs_at);
+    const int phi = (int)(g_st.pos - g_st.vs_at) - y * 256;
     int shift = ahead & 1u ? -g_st.vshift : g_st.vshift;   /* over fields that were not drawn */
     if (ahead == 1u && g_st.par_prev >= 0) {
         const int q = phi - g_st.par_prev;                 /* 1/256 line */
@@ -4514,25 +4515,25 @@ static inline uint32_t rk_vs_next(const fm_cvbs_demod_t *d)
     return g_st.vs_frame ? g_st.vs_before + g_st.vs_frame : g_st.vs_at + rk_field_lines(d);
 }
 
-/* line_no has moved on: the line's number in its field. Two lines after the time of a V-sync that
+/* The next line: its number in its field. Two lines after the time of a V-sync that
  * did not come, the field starts without it. */
 static void rk_field_count(fm_cvbs_demod_t *d, int gap)
 {
     uint32_t next;
-    while ((int32_t)((g_st.line_no << 8) + RK_VS_ROUND - (next = rk_vs_next(d))) >= 2 * 256) {
+    while ((int32_t)(g_st.pos + RK_VS_ROUND - (next = rk_vs_next(d))) >= 2 * 256) {
         rk_field_end(d, gap);
         g_st.vs_miss++;
         g_st.vs_before = g_st.vs_at;
         g_st.vs_at = next;
     }
-    d->cur_line = (int32_t)((g_st.line_no << 8) + RK_VS_ROUND - g_st.vs_at) >> 8;
+    d->cur_line = (int32_t)(g_st.pos + RK_VS_ROUND - g_st.vs_at) >> 8;
 }
 
 /* A train of broad pulses that began at stream sample `first`. */
 static void rk_vsync(fm_cvbs_demod_t *d, uint64_t first)
 {
     const int64_t line = (int64_t)(d->nom_line_samples * 65536.0f);
-    const uint32_t at = (g_st.line_no << 8) + (uint32_t)(((int64_t)(first << 16) - g_st.grid) * 256 / line);
+    const uint32_t at = g_st.pos + (uint32_t)(((int64_t)(first << 16) - g_st.grid) * 256 / line);
     const uint32_t next = rk_vs_next(d), frame = 2u * rk_field_lines(d);
     if (g_st.vs_frame && rk_vs_near(at, next, RK_VS_NEAR)) {
         rk_field_end(d, 0);
@@ -4569,7 +4570,7 @@ static void rk_cvbs_skip(fm_cvbs_demod_t *d, uint32_t n)
     const int64_t line = (int64_t)(d->nom_line_samples * 65536.0f);
     const int64_t gone = ((int64_t)(g_st.vp_samp << 16) - g_st.grid) / line;
     g_st.grid += gone * line;
-    g_st.line_no += (uint32_t)gone;
+    g_st.pos += (uint32_t)gone * 256u;
     g_st.steady = 0;
     rk_field_count(d, 1);
     d->line_len = 0;
@@ -4790,23 +4791,31 @@ static void rk_fs_consts(const fm_cvbs_demod_t *d)
 }
 
 /* A line ends at stream index end, at an H-sync edge (real) or on the flywheel: it is handed to the
- * pixel stage and the next one gets its number from the grid. A stray edge half way ends no line:
- * what comes after it has the same number and is drawn instead. */
+ * pixel stage and the next one gets its number from the grid. The grid follows the camera's clock
+ * and, after RK_GRID_LINES good lines, lines elsewhere; that changes where lines begin, not the time
+ * since the V-sync, so pos moves along. After a stray edge half way the next line has the same number
+ * and is drawn instead. */
 static void rk_line_end(fm_cvbs_demod_t *d, uint64_t end, int real)
 {
-    const int64_t line = (int64_t)(g_fs.k_nom * 65536.0f), at = (int64_t)(end << 16);
-    const int64_t lines = (at - g_st.grid + line / 2) / line, win = (int64_t)(g_fs.k_lock_win * 65536.0f);
+    const int64_t line = (int64_t)(g_fs.k_nom * 65536.0f), win = (int64_t)(g_fs.k_lock_win * 65536.0f);
+    const int64_t at = (int64_t)(end << 16), lines = (at - g_st.grid + line / 2) / line;
     const uint64_t len = end > g_st.line_start ? end - g_st.line_start : 0u;
-    rk_hp_end(d);
-    if (lines && g_st.render && (d->hsync_locked || !real))
-        rk_line_begin_at(d, len > 2048u ? 2048 : (int)len);
     const float off = (float)len - g_fs.k_nom;
+    int64_t grid = g_st.grid + lines * line;
+    uint32_t pos = g_st.pos + (uint32_t)lines * 256u;
+    const int64_t err = at - grid;
     g_st.steady = real && g_hp.real && off < g_fs.k_lock_win && off > -g_fs.k_lock_win ? g_st.steady + 1 : 0;
-    g_st.grid += lines * line;
-    g_st.line_no += (uint32_t)lines;
-    const int64_t err = at - g_st.grid;
-    if (g_st.steady >= RK_GRID_LINES) g_st.grid = at;
-    else if (real && err < win && err > -win) g_st.grid += err / 8;
+    if (real && err < win && err > -win) {
+        grid += err / 4;
+    } else if (g_st.steady >= RK_GRID_LINES) {
+        grid = at;
+        pos += (uint32_t)(int32_t)(err * 256 / line);
+    }
+    rk_hp_end(d);
+    if (g_st.render && (d->hsync_locked || !real) && (int32_t)(pos + RK_VS_ROUND - g_st.vs_at) >> 8 > d->cur_line)
+        rk_line_begin_at(d, len > 2048u ? 2048 : (int)len);
+    g_st.grid = grid;
+    g_st.pos = pos;
     g_st.line_start = end;
     g_hp.real = real;
     rk_field_count(d, 0);
@@ -5185,7 +5194,7 @@ void rk_cvbs_stream_begin(fm_cvbs_demod_t *d)
     d->sync_int = 0.0f;
     d->sync_run = 0;
     g_st.grid = 0;
-    g_st.line_no = 0;
+    g_st.pos = 0;
     g_st.steady = 0;
     g_st.vs_at = g_st.vs_before = g_st.vs_frame = 0;
     g_st.vs_odd[0] = g_st.vs_odd[1] = 0;

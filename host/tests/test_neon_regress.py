@@ -189,7 +189,7 @@ def test_a_long_running_stream_counts_real_fields_only(tmp_path, name):
     lead = 1_100_000_000
     ref = nr.run_local(exe, case, {"split": 0}, path)
     got = nr.run_local(exe, case, {"split": 0, "lead": lead}, path)
-    lead_fields = lead / (15_360_000 / 15734.2657 * 263)    # the flywheel's fields over the gap
+    lead_fields = lead / (15_360_000 / 15734.2657 * 262.5)    # the camera's fields over the gap
     extra = int(got["summary"]["frames"]) - int(ref["summary"]["frames"]) - lead_fields
     assert abs(extra) <= 3, (name, ref["summary"]["frames"], got["summary"]["frames"], lead_fields)
     assert abs(len(got["fields"]) - len(ref["fields"])) <= 2, name

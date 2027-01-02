@@ -71,8 +71,9 @@ def test_an_upright_bar_does_not_wave_and_no_field_hops(tmp_path, pal):
         use = (field >= field.min() + 5) & (row > 5) & (row < 230)
         at = bar_centres((raw[use, 2:] & 255).astype(float))
         assert np.std(at) < most, (cnr, np.std(at))
-        shifts = {line.split("vshift=")[1].split()[0] for line in r.stdout.splitlines()[4:] if line.startswith("field ")}
-        assert shifts == {"0"}, (cnr, shifts)
+        # every second field begins mid-line: its rows are half a line later, so lower, than the others'
+        shifts = [int(line.split("vshift=")[1].split()[0]) for line in r.stdout.splitlines() if line.startswith("field ")]
+        assert shifts[4:] == [1 if f % 2 else -1 for f in range(len(shifts))][4:], (cnr, shifts)
 
 
 def test_what_the_picture_shows_does_not_bend_it(tmp_path):

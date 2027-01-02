@@ -5,6 +5,7 @@ In a goggles recording (2027-01) fields stood 1 to 15 lines too high after a dis
 lines into the V-sync. A line count that static had changed refused or misplaced the V-sync.
 """
 import subprocess
+import sys
 
 import numpy as np
 import pytest
@@ -109,3 +110,27 @@ def test_a_camera_that_moved_is_followed_within_three_fields(decoder, static):
         bb = np.concatenate([old[:on], new[skip:]])
         got = decoder(bb, lines, [(cut, on)] if static else [], seed=seed)
         assert max(got) >= 9 and not off(got, first=5)
+
+
+def test_the_scale_may_wrap(tmp_path):
+    """Heights are counted in 1/256 line on 32 bits, 17.8 minutes: a stream that wraps in its sixth field
+    gives the same rows as one that does not, static and a gap included."""
+    source = (nr.DEVICE / "rk_cvbs_demod.c").read_text(encoding="utf-8")
+    zero = "    g_st.pos = 0;\n    g_st.steady = 0;\n    g_st.vs_at = g_st.vs_before = g_st.vs_frame = 0;\n"
+    assert source.count(zero) == 1
+    bb, _ = camera(INTERLACED, 16)
+    c = np.full(len(bb), 24.0)
+    for f in (4, 5, 6, 9):                           # over the V-sync, at the wrap and in the picture
+        a = int((f * 262.5 - 8) * LINE)
+        c[a:a + int(20 * LINE)] = -12.0
+    nr.through_channel(bb, c, 3).view(np.uint8).tofile(tmp_path / "in.fm8")
+    got = []
+    for start in ("0u", "0u - 1300u * 256u"):
+        (tmp_path / "demod.c").write_text(source.replace(zero, zero.replace("pos = 0", f"pos = {start}").replace(
+            "vs_before = g_st.vs_frame = 0", "vs_before = g_st.pos;\n    g_st.vs_frame = 0")), encoding="utf-8")
+        subprocess.run([sys.executable, "-m", "ziglang", "cc", "-O2", f"-I{nr.OPENDJI}", f"-I{nr.DEVICE}", "-o",
+                        str(tmp_path / "wrap.exe"), str(nr.HARNESS), str(tmp_path / "demod.c")], check=True)
+        got.append([line for line in subprocess.run(
+            [str(tmp_path / "wrap.exe"), f"in={tmp_path / 'in.fm8'}", "std=ntsc", f"gaps={int(1290 * LINE)}:{int(30 * LINE)}"],
+            check=True, capture_output=True, text=True).stdout.splitlines() if line.startswith("field ")])
+    assert len(got[0]) >= 15 and got[0] == got[1]
