@@ -34,6 +34,31 @@ static inline int32_t add_cross(int32_t sum, uint32_t a, uint32_t b)
 #endif
 }
 
+static inline uint32_t add_pair(uint32_t a, uint32_t b)
+{
+#if defined(__ARM_FEATURE_DSP)
+    return (uint32_t)__builtin_arm_sadd16((int32_t)a, (int32_t)b);
+#else
+    return pack(i_part(a) + i_part(b), q_part(a) + q_part(b));
+#endif
+}
+
+static inline uint32_t sub_pair(uint32_t a, uint32_t b)
+{
+#if defined(__ARM_FEATURE_DSP)
+    return (uint32_t)__builtin_arm_ssub16((int32_t)a, (int32_t)b);
+#else
+    return pack(i_part(a) - i_part(b), q_part(a) - q_part(b));
+#endif
+}
+
+#if defined(__ARM_FEATURE_DSP)
+#define SSAT(x, bits) __builtin_arm_ssat((x), (bits))
+#else
+#define SSAT(x, bits) clamp((x), (1 << ((bits) - 1)) - 1)
+static inline int32_t clamp(int32_t x, int32_t top) { return x > top ? top : x < ~top ? ~top : x; }
+#endif
+
 static inline int32_t dot(uint32_t a, uint32_t b)
 {
 #if defined(__ARM_FEATURE_DSP)
@@ -117,27 +142,19 @@ uint32_t quad8_weights(struct quad_state *state, const uint32_t *rec,
         }
         if (moved < 12u) dead |= 1u << a;
     }
-    if ((stride_words == 2 || stride_words == 4) && !dead && (uint32_t)quad8_bias_q8 <= 255u) {
-        uint32_t peak_pair = 0;
-        for (unsigned k = 0; k < POINTS; ++k) {
-            uint32_t lo = sample[k * step], hi = sample[k * step + 1];
-            probes[k][0] = probe20(lo, &peak_pair);
-            probes[k][1] = probe20(lo >> 16, &peak_pair);
-            probes[k][2] = probe20(hi, &peak_pair);
-            probes[k][3] = probe20(hi >> 16, &peak_pair);
-        }
-        peak_input = (peak_pair & 0xffffu) | (peak_pair >> 16);
-        return quad_weights_probes(state, probes, peak_input);
-    }
+    uint32_t peak[4] = {0};
     for (unsigned k = 0; k < POINTS; ++k) {
-        for (unsigned a = 0; a < 4; ++a) {
-            uint32_t word = sample[k * step + (a >> 1)] >> (16u * (a & 1u));
-            if (dead & (1u << a)) { probes[k][a] = 0u; continue; }
-            int32_t i = (int32_t)(int8_t)word * 256 + quad8_bias_q8;
-            int32_t q = (int32_t)(int8_t)(word >> 8) * 256 + quad8_bias_q8;
-            probes[k][a] = pack(i, q);
-            peak_input |= (uint32_t)((i ^ (i >> 31)) | (q ^ (q >> 31)));
-        }
+        uint32_t lo = sample[k * step], hi = sample[k * step + 1];
+        probes[k][0] = probe20(lo, &peak[0]);
+        probes[k][1] = probe20(lo >> 16, &peak[1]);
+        probes[k][2] = probe20(hi, &peak[2]);
+        probes[k][3] = probe20(hi >> 16, &peak[3]);
+    }
+    for (unsigned a = 0; a < 4; ++a) {
+        if (dead & (1u << a))
+            for (unsigned k = 0; k < POINTS; ++k) probes[k][a] = 0u;
+        else
+            peak_input |= (peak[a] & 0xffffu) | (peak[a] >> 16);
     }
     return quad_weights_probes(state, probes, peak_input);
 }
@@ -182,8 +199,9 @@ static __attribute__((always_inline)) inline void fit(int32_t re[4], int32_t im[
     }
 }
 
-/* Weigh by inverse noise (gain <= 2^15) and leave the result below 2^11. */
-static __attribute__((always_inline)) inline void noise_scale(int32_t re[4], int32_t im[4], const uint32_t gain[4])
+/* Weigh by inverse noise (gain <= 2^15) and leave the result below 2^11. A call: three inlined
+ * copies took 340 bytes of the CP's window for 80 instructions a job. */
+static __attribute__((noinline)) void noise_scale(int32_t re[4], int32_t im[4], const uint32_t gain[4])
 {
     fit(re, im, 15);
 #pragma clang loop unroll(full)
@@ -192,6 +210,59 @@ static __attribute__((always_inline)) inline void noise_scale(int32_t re[4], int
         im[a] *= (int32_t)gain[a];
     }
     fit(re, im, 11);
+}
+
+/* A chain's DC offset, in the probes' scale. The radio's own correction follows an offset once a
+ * millisecond, and a gain step changes the offset at once: until then it can be as strong as the
+ * signal. It is coherent over all four chains, so the weights below took it for the signal and
+ * turned to it: flat grey, then a beat, up to 33 lines long (a flight; docs/CP-FUSION.md).
+ * FM has a constant envelope: around an offset d, |x|^2 = S^2 + |d|^2 + 2 d.(x - d), so
+ * d = cov(x, |x|^2) / var(x); a second round takes what an uneven spread of the phases leaves.
+ * It is one only if the envelope is twice as even without it, and within 1/4: noise on a phase that
+ * stands still is not. Once one chain has shown that the phases are spread, the others need no proof
+ * (sure): one that faded far below its offset has none.
+ * It goes out of the probes here, and out of the samples in quad8_lanes' bias term.
+ * Ranges: a round whose power passes the first (<= 2^17) is refused. Fuzzed against 64-bit sums. */
+static __attribute__((noinline)) uint32_t quad_offset(uint32_t *probe, uint32_t *power, uint32_t *fourth,
+                                                      unsigned sure)
+{
+    uint32_t step = 0, all = 0;
+    for (unsigned round = 0;;) {
+        uint32_t pw = 0, fo = 0;
+        int32_t sx = 0, sy = 0, cx = 0, cy = 0;
+        for (unsigned k = 0; k < 4u * QUAD_POINTS; k += 4u) {
+            uint32_t z = probe[k] = sub_pair(probe[k], step), envelope = (uint32_t)dot(z, z) >> 9;
+            pw += envelope;
+            fo += envelope * envelope;
+            sx += i_part(z);
+            sy += (int32_t)z >> 16;
+            cx += i_part(z) * (int16_t)envelope;
+            cy += q_part(z) * (int16_t)envelope;
+        }
+        /* the envelope's variance over its mean squared: with u = sum / 8 it is fourth / 2u^2 - 1 */
+        uint32_t was = *power / 8u, is = pw / 8u;
+        was *= 2u * was;
+        is *= is;
+        if ((round == 1 || round == 2) &&
+            (pw >= *power || (round == 2 && !sure &&
+                               (fo > 2u * is + is / 2u || (uint64_t)was * fo > (uint64_t)is * (*fourth + was))))) {
+            step = sub_pair(0, all);                /* no: put it back */
+            all = 0;
+            round = 3;
+            continue;
+        }
+        if (round >= 2) {
+            *power = pw;
+            *fourth = fo;
+            return all;
+        }
+        ++round;
+        /* POINTS = 2^5, and the envelope's unit is 2^9; its rounding is below 32 */
+        int32_t spread = (int32_t)(pw - (((uint32_t)sx * (uint32_t)sx + (uint32_t)sy * (uint32_t)sy) >> 14)) + 32;
+        int32_t mean = (int32_t)(pw / QUAD_POINTS);
+        step = pack(SSAT((cx - sx * mean) / spread, 11), SSAT((cy - sy * mean) / spread, 11));
+        all = sub_pair(all, sub_pair(0, step));
+    }
 }
 
 static uint32_t quad_weights_probes(struct quad_state *state, uint32_t probes[QUAD_POINTS][4],
@@ -203,9 +274,10 @@ static uint32_t quad_weights_probes(struct quad_state *state, uint32_t probes[QU
     unsigned gain_shift = (unsigned)__builtin_clz(peak_input | 1u) - 1;
     uint32_t power[4];
     uint32_t fourth[4];
+    unsigned look = 0;
     /* antenna outer, probe inner: the two sums stay in registers (the same sums, mod 2^32) */
     for (unsigned a = 0; a < 4; ++a) {
-        uint32_t pw = 0, fo = 0;
+        uint32_t pw = 0, fo = 0, sum = 0;
 #pragma clang loop unroll_count(4)
         for (unsigned k = 0; k < POINTS; ++k) {
             uint32_t word = probes[k][a];
@@ -225,9 +297,28 @@ static uint32_t quad_weights_probes(struct quad_state *state, uint32_t probes[QU
             uint32_t envelope = (uint32_t)dot(reduced, reduced) >> 9;
             pw += envelope;
             fo += envelope * envelope;
+            sum = add_pair(sum, reduced);           /* 32 of at most 2^10: fits */
         }
         power[a] = pw;
         fourth[a] = fo;
+        /* Worth a look: the envelope varies by more than 1/16 (15 dB of noise, or an offset of 1/5)
+         * and the mean is over a third of the amplitude (one noisy block in 50). */
+        uint32_t u = pw / 8u;
+        int32_t sx = i_part(sum), sy = q_part(sum);
+        look |= (unsigned)(fo > 2u * u * u + (u * u >> 3) && (uint32_t)(sx * sx) + (uint32_t)(sy * sy) > pw << 11) << a;
+        state->offset[a] = 0;
+    }
+
+    /* One chain has to show it; after that the others, and those before it, are taken as they are. */
+    unsigned found = 0;
+    for (unsigned k = 0; look && k < (found ? 8u : 4u); ++k) {
+        unsigned a = k & 3u;
+        if ((found ? found : ~look) >> a & 1u)
+            continue;
+        uint32_t offset = quad_offset(&probes[0][a], &power[a], &fourth[a], found);
+        if (offset) found |= 1u << a;
+        int32_t scale = 1 << (30u - gain_shift);    /* to 1/256 LSB: << 21 - gain_shift */
+        state->offset[a] = pack(SSAT((i_part(offset) * scale) >> 9, 16), SSAT((q_part(offset) * scale) >> 9, 16));
     }
 
     unsigned level_shift = 2 * (gain_shift - 16u);
@@ -372,23 +463,22 @@ static uint32_t quad_weights_probes(struct quad_state *state, uint32_t probes[QU
 
 
 
-void quad8_lanes(const uint32_t weights[4], uint32_t lanes[5])
+void quad8_lanes(const uint32_t weights[4], const uint32_t offset[4], uint32_t lanes[5])
 {
-    int32_t si = 0, sq = 0;
+    int32_t re = 8192, im = 8192;
     for (unsigned half = 0; half < 2; ++half) {
         uint32_t lo = weights[2 * half], hi = weights[2 * half + 1];
         lanes[2 * half] = (lo & 0xffffu) | (hi << 16);               /* wI(a), wI(a+1) */
         lanes[2 * half + 1] = (lo >> 16) | (hi & 0xffff0000u);       /* wQ(a), wQ(a+1) */
     }
+    /* (x + c) w = x w + c w, c = b(1 + j) - offset; the kernel's output is the sum >> 6, c is in
+     * 1/256 LSB: >> 14 with rounding. */
     for (unsigned a = 0; a < 4; ++a) {
-        si += (int16_t)weights[a];
-        sq += (int16_t)(weights[a] >> 16);
+        int32_t i = quad8_bias_q8 - i_part(offset[a]), q = quad8_bias_q8 - q_part(offset[a]);
+        re += i * i_part(weights[a]) - q * q_part(weights[a]);
+        im += i * q_part(weights[a]) + q * i_part(weights[a]);
     }
-    /* (x + b(1 + j)) w = x w + b((wI - wQ) + j(wI + wQ)); the kernel's output is the sum >> 6,
-     * b is in 1/256 LSB: >> 14 with rounding. */
-    int32_t re = (quad8_bias_q8 * (si - sq) + 8192) >> 14;
-    int32_t im = (quad8_bias_q8 * (si + sq) + 8192) >> 14;
-    lanes[4] = (uint32_t)(uint16_t)re | ((uint32_t)(uint16_t)im << 16);
+    lanes[4] = pack(re >> 14, im >> 14);
 }
 
 #if !defined(__arm__)
@@ -437,7 +527,7 @@ uint64_t quad8_iq_ring(struct quad_state *state, const uint32_t *ring, unsigned 
             state->level = level;
             state->held = count >= QUAD_POINTS ? count : 0;   /* fewer: nothing was estimated */
         }
-        quad8_lanes(state->weights, lanes);
+        quad8_lanes(state->weights, state->offset, lanes);
         if (stride_words == 3)
             quad8_iq_high(rec, out + done, count, lanes, &state->previous);
         else if (stride_words == 4)

@@ -94,6 +94,36 @@ AP: MPU_CTRL 1, CCR 0x40200 with the stream paused (the hook turns the D-cache o
 Note: a Cortex-M7 does not cache shareable normal memory (unless CACR.SIWT is set), so on both
 cores "shareable WT" means uncached.
 
+## Grey bands: a DC offset after a gain step
+
+Simulated only (2027-01-02); the goggles run below is still to be done.
+
+In a flight recording (v0.1.15) flat grey bands (median 7 field lines, at most 33) start sharply,
+turn into a beat and fade: about 60 a minute, hardly any in strong signal. Where a second, weaker one
+follows, it mostly comes 3 or 4 FM blocks later, the distance from a SmartGain step down to the
+next step up. The model that gives this picture, with the real weights and the real SmartGain:
+
+1. SmartGain writes the gain registers of the four chips at once (mostly 12 dB down, when a fade ends).
+2. The radio's slow DC correction still holds the value of the old gain. It follows about once a
+   millisecond; until then a DC offset as strong as the signal is in every chain.
+3. That offset is coherent over the chains, so the weights turned to it: grey, then the beat of
+   offset against signal. With ideal weights the same offsets give 0 to 35
+   bands a minute where the real ones gave 40 to 270.
+
+`quad_offset` (quad.c) finds the offset from the constant envelope of FM, in the 32 probes the
+weights use anyway, and `quad8_lanes` takes it out with the bias term the kernel adds already. No
+offset found: the same output, bit for bit. Instructions a job (emulated Cortex-M7, not cycles):
+30.2k before; 30.7-30.8k now, 1 to 2 jobs in 100 up to 38.6k; 37-38k (at most 42.6k) in the jobs
+with an offset, 1 to 4 % of all jobs in the simulation. They come in runs after a step, which the DMA
+ring (6 ms) should absorb; check overruns on goggles. The image nearly fills its 6912 bytes:
+`noise_scale` became a call for it.
+
+What stays: up to one job (1 line) at the step itself, as the weights are estimated once a job.
+
+On goggles: `record 64` (4 s) while the bands show. Bits 8-15 of a record's info are the block's gain
+byte (bit 7: fast gain on, bits 0-6: dB + 64). Bands that start where it drops confirm this; bands
+at a constant gain do not.
+
 ## Things that did not help or broke
 
 - The two-step idle patch (park `b .`, then the branch): correct by encoding, did not fix #1.

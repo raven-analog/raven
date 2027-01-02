@@ -14,7 +14,8 @@
 // lanes[4]. The kernel starts the two first MACs of a sample from it (bias << 6, r12 for Re and
 // r2 for Im): (sum + b * 64) >> 6 = (sum >> 6) + b exactly, and |sum >> 6| <= 2^14 with |b| < 2^7,
 // so it is the same as adding it after with QADD16 (which never saturates there), one instruction less.
-// Exact for any |b| <= 16383; quad8_lanes makes at most |b| <= 128.
+// Exact for any |b| <= 16383; quad8_lanes makes at most |b| <= 128, and while it takes out a chain's
+// DC offset that offset times the weights, which the samples' own sum carries with the other sign.
 // sample8 is the arithmetic for 20 MHz and High (avg 1, 2, 3). quad8_iq has its own form (sample8_iq).
 .macro sample8 cur, avg
     .if \avg == 2

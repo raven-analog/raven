@@ -13,6 +13,7 @@ struct quad_state {
     uint32_t previous;
     uint32_t weights[4];
     uint32_t noise[4];     /* each chain's averaged noise power; 0 = no estimate yet */
+    uint32_t offset[4];    /* each chain's DC offset in these samples (I | Q << 16, 1/256 LSB); mostly 0 */
     uint32_t held, level;  /* QUAD_HOLD: the samples these weights have served, and their level */
 };
 
@@ -42,9 +43,9 @@ extern int32_t quad8_bias_q8;
 #endif
 
 /* Regroup per-chain weights (wI | wQ << 16) into the kernel's lane pairs:
- * {wI0|wI1, wQ0|wQ1, wI2|wI3, wQ2|wQ3}, and lanes[4] = the bias correction of the combined
- * sample at the kernel's output scale (Im << 16 | Re, added with saturation). */
-void quad8_lanes(const uint32_t weights[4], uint32_t lanes[5]);
+ * {wI0|wI1, wQ0|wQ1, wI2|wI3, wQ2|wQ3}, and lanes[4] = the combined sample's correction for the
+ * bias and the chains' offsets (quad_state) at the kernel's output scale (Im << 16 | Re). */
+void quad8_lanes(const uint32_t weights[4], const uint32_t offset[4], uint32_t lanes[5]);
 
 /* n combined samples (Im << 16 | Re, int16) per call into out (4 B each). stride_words 2
  * (single), 3 (3:2, aligned groups of four outputs), or 4 (pair mean), and QUAD_HOLD. Returns the summed probe power. */
