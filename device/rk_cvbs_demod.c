@@ -4535,8 +4535,9 @@ static void rk_field_count(fm_cvbs_demod_t *d, int gap)
     d->cur_line = (int32_t)(g_st.pos + RK_VS_ROUND - g_st.vs_at) >> 8;
 }
 
-/* A train of broad pulses that began at stream sample `first`. */
-static void rk_vsync(fm_cvbs_demod_t *d, uint64_t first)
+/* A train of broad pulses that began at stream sample `first`. Not inline: once a field, and it would
+ * take the registers of rk_fs_groups' loop (1 % of all the work). */
+static __attribute__((noinline)) void rk_vsync(fm_cvbs_demod_t *d, uint64_t first)
 {
     const int64_t line = (int64_t)(d->nom_line_samples * 65536.0f);
     const uint32_t at = g_st.pos + (uint32_t)(((int64_t)(first << 16) - g_st.grid) * 256 / line);
