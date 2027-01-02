@@ -33,7 +33,7 @@
 static const tg_host *H;
 static char g_dir[192], g_data[192], g_cfg_path[192];
 static char g_enter[224], g_menu[224], g_leave[224], g_flying[224];
-static char g_lock[224], g_status[224], g_stop[224], g_view[300], g_out[224], g_launch[224], g_panel[224];
+static char g_lock[224], g_status[224], g_stop[224], g_view[300], g_out[224], g_launch[224], g_panel[224], g_dvr[224];
 
 static long read_file(const char *path, char *buf, size_t n)
 {
@@ -198,6 +198,29 @@ static void leave_step(void)
     TG_LOG(H, TG_INFO, "aircraft chosen: stopping Raven and restoring stock digital");
 }
 
+/* <run>/dvr.rec: CLOCK_MONOTONIC in ms at which DJI's recorder started, for the flight log (../flight_log.h).
+ * Without analog too: a recording can begin before analog does. */
+static void dvr_step(void)
+{
+    static int was = -1;            /* the first time also clears what an earlier run left */
+    const int now = record_rolling();
+    if (now == was) return;
+    if (now) {
+        char tmp[232];
+        struct timespec ts;
+        clock_gettime(CLOCK_MONOTONIC, &ts);
+        snprintf(tmp, sizeof tmp, "%s.tmp", g_dvr);
+        const int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+        if (fd < 0) return;
+        const int ok = dprintf(fd, "%lld\n", (long long)ts.tv_sec * 1000 + ts.tv_nsec / 1000000) > 0;
+        close(fd);
+        if (!ok || rename(tmp, g_dvr) < 0) return;
+    } else {
+        unlink(g_dvr);
+    }
+    was = now;
+}
+
 static void stock_ui_step(void)
 {
     char status[256] = "", std_status[256] = "", msg[STOCK_UI_MESSAGE] = "";
@@ -216,6 +239,7 @@ static void stock_ui_step(void)
     if (on) (void)read_file(RK_ANALOG_IPC "/analog.status", std_status, sizeof std_status);
     stock_ui_set(on, connecting, msg);
     record_panel_locked(on && access(g_panel, F_OK) == 0);
+    dvr_step();                     /* first: the other may wait for the card */
     record_step(on, std_status);
 }
 
@@ -250,6 +274,7 @@ int analog_entry_start(const tg_host *host, const char *run_dir)
     snprintf(g_stop, sizeof g_stop, "%s/stop.req", g_dir);
     snprintf(g_out, sizeof g_out, "%s/analog_view.log", g_dir);
     snprintf(g_panel, sizeof g_panel, "%s/panel.locked", g_dir);
+    snprintf(g_dvr, sizeof g_dvr, "%s/dvr.rec", g_dir);
 #ifdef RAVEN_TG_MOD
     snprintf(g_launch, sizeof g_launch, "%s/%s", TG_PATH_RUN, TG_FILE_LAUNCH);
 #else

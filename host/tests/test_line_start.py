@@ -71,8 +71,9 @@ def test_an_upright_bar_does_not_wave_and_no_field_hops(tmp_path, pal):
         use = (field >= field.min() + 5) & (row > 5) & (row < 230)
         at = bar_centres((raw[use, 2:] & 255).astype(float))
         assert np.std(at) < most, (cnr, np.std(at))
-        shifts = {line.split("vshift=")[1].split()[0] for line in r.stdout.splitlines()[4:] if line.startswith("field ")}
-        assert shifts == {"0"}, (cnr, shifts)
+        # every second field begins mid-line: its rows are half a line later, so lower, than the others'
+        shifts = [int(line.split("vshift=")[1].split()[0]) for line in r.stdout.splitlines() if line.startswith("field ")]
+        assert shifts[4:] == [1 if f % 2 else -1 for f in range(len(shifts))][4:], (cnr, shifts)
 
 
 def test_what_the_picture_shows_does_not_bend_it(tmp_path):
@@ -94,3 +95,18 @@ def test_what_the_picture_shows_does_not_bend_it(tmp_path):
     row, at = raw[use, 1], bar_centres((raw[use, 2:] & 255).astype(float))
     rows = np.array([at[row == r].mean() for r in range(5, 230)])
     assert rows.max() - rows.min() < 0.5, rows.max() - rows.min()
+
+
+def test_noise_pushes_no_line_sideways(tmp_path):
+    """At 8 dB an H-sync edge is now and then 8 to 40 samples off: the line stays with its neighbours."""
+    from raven_analog import picture_bench as pb
+    bars = np.repeat(np.random.default_rng(4).uniform(0.15, 0.85, 36), 20)
+    bb = pb.ntsc(np.repeat(np.tile(bars, (240, 1))[:, :, None], 3, 2), 20)
+    (tmp_path / "in.fm8").write_bytes(nr.through_channel(bb, 8, seed=5).view(np.uint8).tobytes())
+    rows, _ = pb.decode(pb.build(tmp_path), tmp_path / "in.fm8", tmp_path / "out.bin", "pq=1")
+    y = np.array([v[0] for (field, _), v in rows.items() if 6 <= field < 18], float)
+    y -= y.mean(1, keepdims=True)
+    still = np.median(y, 0)
+    match = [(y[:, 40:600] * still[40 + d:600 + d]).sum(1) / np.linalg.norm(still[40 + d:600 + d]) for d in range(-30, 31)]
+    off = abs(np.argmax(match, 0) - 30)
+    assert len(y) > 2800 and (off >= 3).sum() == 0, np.bincount(off)

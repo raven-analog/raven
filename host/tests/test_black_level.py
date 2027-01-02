@@ -1,4 +1,4 @@
-"""NTSC: black is the camera's own (rk_ntsc_black), not always 7.5 % above blanking. Host-tested."""
+"""NTSC: black is the camera's own (rk_black_field), not always 7.5 % above blanking. Host-tested."""
 import sys
 from pathlib import Path
 
@@ -51,3 +51,12 @@ def test_brightness_does_not_follow_the_scene(exe, tmp_path):
     light = pb.ntsc(bars(12, [(20, 60, 80)]), 65)[int(round(32 * 262.5 * LINE)):]
     y = levels(exe, tmp_path, np.concatenate([dark, light]), [28, 36, 60])
     assert abs(y - y[0]).max() < 1.5, y
+
+
+def test_black_keeps_up_in_a_flip(exe, tmp_path):
+    """The transmitter's AC coupling moves the black level while the scene swings from ground to sky: it was
+    followed by a quarter of the way a field until it was 8 % off, and then jumped."""
+    bb = pb.ntsc(bars(30), 24)
+    bb = bb + np.interp(np.arange(len(bb)) / (262 * LINE), [8, 18], [0, 20]) * nr.IRE     # 2 IRE a field
+    y = levels(exe, tmp_path, bb, range(6, 23))[:, 4]
+    assert abs(y - y[0]).max() < 12, y              # 19 before

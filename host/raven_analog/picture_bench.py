@@ -87,7 +87,7 @@ def ntsc(rgb: np.ndarray, n_fields: int = FIELDS, chroma_mhz: float | None = Non
                     row[p:p + int(27.0 * us)] = nr.SYNC
             else:
                 row[:int(4.7 * us)] = nr.SYNC
-                y_row = ln - 20
+                y_row = ln - 19
                 if 0 <= y_row < rgb.shape[0]:
                     b0, b1 = int(5.3 * us), int(7.8 * us)
                     row[b0:b1] += 20.0 * nr.IRE * np.cos(2 * math.pi * fsc * (s + k[b0:b1]) / fs + math.pi)

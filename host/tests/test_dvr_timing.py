@@ -172,6 +172,11 @@ static inline ssize_t pread(int fd, void *buf, size_t n, off_t off) {{
     if (_lseeki64(fd, (long long)off, 0) < 0) return -1;
     return _read(fd, buf, (unsigned)n);
 }}
+static inline ssize_t pwrite(int fd, const void *buf, size_t n, off_t off) {{
+    if (_lseeki64(fd, (long long)off, 0) < 0) return -1;
+    return _write(fd, buf, (unsigned)n);
+}}
+#define fsync _commit
 #define O_CLOEXEC _O_BINARY
 #else
 #include <unistd.h>
@@ -186,6 +191,7 @@ static int __system_property_get(const char *k, char *v) {{
 }}
 
 #include "record.c"
+#include "movtime.c"
 
 /* Mock capture.c: 1 while DJI's capture takes every refresh */
 static int g_every = 1, g_gives;

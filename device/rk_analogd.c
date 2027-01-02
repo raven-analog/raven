@@ -2013,7 +2013,8 @@ static void direct_release(u32 fed, u32 rd)
 
 /* `record <MB>` (1..64): the next MB of the FM_S8 stream as the demod thread takes it, for
  * replaying it through the decoder on a PC (python -m raven_analog.fmrec). The file
- * <ipc>/rec.fmrec holds records [u64 abs sample index][u32 n][u32 info] + n FM_S8 bytes, in the
+ * <ipc>/rec.fmrec holds records [u64 abs sample index][u32 n][u32 info] + n FM_S8 bytes (info as in
+ * rk_blk_hdr, but bits 8-15 are the block's gain byte: bit 7 fast gain on, bits 0-6 dB + 64), in the
  * order the decoder was fed, also the blocks it skipped as "away".
  * Allocation (mmap) and file finalization (write_file_atomic + munmap) stay off demod_main:
  * main thread arms a preallocated bounded buffer, demod_main only copies into it and hands it back. */
@@ -2055,7 +2056,8 @@ static void rec_block(const u32 *h, const u8 *data, u32 ns)
         u8 *o = g_rec_buf + g_rec_len;
         __builtin_memcpy(o, &h[2], 8);           /* abs index, little endian */
         __builtin_memcpy(o + 8, &ns, 4);
-        __builtin_memcpy(o + 12, &h[7], 4);
+        u32 info = (h[7] & ~0xff00u) | ((h[5] >> 24) << 8);   /* the gain byte for decim, always 1 */
+        __builtin_memcpy(o + 12, &info, 4);
         __builtin_memcpy(o + 16, data, ns);
         g_rec_len += 16u + ns;
         return;
@@ -2384,6 +2386,7 @@ static void bw_applied(u32 bw)
 {
     g_bw_cur = bw;
     rk_cvbs_set_narrow(g_bw20_cap && bw == RK_BW_CODE_10M);
+    rk_cvbs_set_wide(bw == RK_BW_CODE_20M);
 }
 
 /* Switch active RF bandwidth (4 = 10 MHz Rescue, 5 = 20 MHz) cleanly mid-stream without
@@ -3179,9 +3182,9 @@ static void write_status(void)
     static u32 last_published, last_submitted, last_windows, last_prefetches;
     static u32 last_rx, last_empty, last_prep;
     static u32 last_blocks, last_fields, last_drops, last_resync, last_rx_away, last_gap_overrun;
-    static u32 last_gap_away, last_gap_other, last_shed, last_req_err, last_ring_waits;
+    static u32 last_gap_away, last_gap_other, last_shed, last_req_err, last_ring_waits, last_clicks;
     /* Each scan entry can use five frequency digits, a signed 16-bit level and separators. */
-    char buf[4832 + MAX_SCAN * sizeof("65535:-32768,")], *p = buf;
+    char buf[4864 + MAX_SCAN * sizeof("65535:-32768,")], *p = buf;
     p = p_str(p, "mode="); p = p_str(p, S.mode == MODE_ANALOG ? "analog" : (S.mode == MODE_SCANNING ? "scanning" : "digital"));
     p = p_str(p, "\ndemod=");
     p = p_str(p, ldi(&g_quad_failed) ? "unavailable" : "quadversity");
@@ -3392,6 +3395,11 @@ static void write_status(void)
         p = p_str(p, "\npq_level="); p = p_u64(p, (u64)rk_cvbs_pq_level());
         p = p_str(p, "\npq_snr_cdb="); p = p_s64(p, (s64)rk_cvbs_pq_snr_cdb());
         p = p_str(p, "\npq_clicks="); p = p_u64(p, (u64)rk_cvbs_pq_clicks());
+        const u32 clicks = rk_cvbs_pq_clicks_total();
+        if (rk_cvbs_picture() != 0) {   /* Sharp does not count them */
+            p = p_str(p, "\nst_clicks="); p = p_u64(p, clicks - last_clicks);
+        }
+        last_clicks = clicks;
         p = p_str(p, "\nchroma_pct="); p = p_u64(p, (u64)rk_cvbs_chroma_pct());
         p = p_str(p, "\ndark_noise="); p = p_u64(p, (u64)rk_cvbs_dark_noise());
     }

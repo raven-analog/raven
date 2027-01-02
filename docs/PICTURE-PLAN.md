@@ -48,8 +48,8 @@ high-frequency detail, and on top of that:
 
 One measurement drives everything. On every active line the decoder measures the noise on the
 sync tip (flat by definition, so every step there is noise) relative to the video span, plus the
-FM clicks it repairs; once per field that becomes the picture SNR (`pq_snr_cdb` in
-`analog.status`). Two levels follow from it, each fast to get worse (~3 fields) and slow to get
+FM clicks it repairs; once per field the line in the middle gives the picture SNR (`pq_snr_cdb` in
+`analog.status`): a burst of static on some lines says nothing about the signal. Two levels follow from it, each fast to get worse (~3 fields) and slow to get
 better (~1 s), with a dead band so they hold still on a steady signal:
 
 | | full at | strongest at | what it does |
@@ -143,6 +143,27 @@ light one, 0.06 M on a clean dark one.
 A fast pan on a noisy signal costs some dark colour. `<ipc>/dark_colour` 0 turns it off (N3: off).
 Not tried on goggles yet.
 
+## No rainbow on the OSD
+
+The flight controller's characters are hard black-white edges in the composite. They have energy at
+the subcarrier, so they decode as colour, and `rk_pq_luma_detail` then takes that colour out of the
+luma: coloured, soft and serrated strokes. On an NTSC camera the subcarrier turns half a cycle a frame,
+so a frame later the false colour on the same spot is the exact opposite (on a DVR recording: + + - -
+field by field, correlation -0.9 a frame apart). `rk_pq_chroma_frame` takes the mean of the two where a
+block of 16 chroma columns has a change of colour and a step of 0.6 of the span in the composite, and
+only for columns that are opposite. Nothing waits: it compares with what was decoded a frame ago. It
+runs below half the level range; not for PAL (a quarter of a cycle a frame) or 262-line NTSC.
+
+Simulated (interlaced, 960 Detail, OSD over a photo, rms error in codes):
+
+| | colour on the OSD | luma on the OSD | colour elsewhere |
+|---|---|---|---|
+| clean | 19.3 -> 6.5 | 33.4 -> 21.9 | 3.08 -> 3.06 |
+| 30 dB CNR | 19.8 -> 7.2 | 38.9 -> 35.3 | 4.12 -> 4.11 |
+| clean, 16 pixels a field | 19.3 -> 7.4 | 33.6 -> 22.2 | 3.29 -> 3.43 |
+
+Not tried on goggles yet.
+
 ## Scaler: cubic and field parity (v0.1.05)
 
 Every field (240 / 288 lines) was scaled to the panel's 1080 rows on its own, linear, and both
@@ -151,12 +172,10 @@ line apart, so horizontal edges jumped by about two panel rows at 60 Hz and the 
 lines instead of 480.
 
 - **Field parity (decoder).** A field's first rendered row measures where it sits against the
-  start of its broad V-sync pulses (`rk_field_parity`, `vp_series`): interlaced fields alternate
-  by half a line. Each line carries `vshift` in quarter field lines (+1 lower, -1 higher, 0
+  start of its field (`rk_field_parity`, `vs_at`): interlaced fields alternate by half a line. Each line carries `vshift` in quarter field lines (+1 lower, -1 higher, 0
   progressive or unsure); the daemon passes it in the canvas header (`rk_canvas_pq_vshift`) and
-  in every line-mode stripe. Measured on the series start, not on the decoder's own row count,
-  so it also corrects how the line counter assigns rows after a V-sync (the second field comes
-  in through the 263-line wrap, ~0.78 rows off instead of 0.5).
+  in every line-mode stripe. Measured on the field start, not on the decoder's own row count,
+  so it also corrects how whole rows are assigned after a V-sync that begins mid-line.
 - **Scaler (viewer).** The scaler draws each field a quarter line down or up (chroma: one of
   the two fields by a quarter chroma row, since v0.1.14) and interpolates with Catmull-Rom cubic, vertical on quarter phases (1/128) and
   horizontal (1/64, the 3x path at weights 5, 50, 21, 2), in NEON with a matching C path
@@ -173,6 +192,24 @@ decoder and both scalers, 1440 wide; contrast left per frequency, against 20 cyc
 
 A soft edge across the two fields: 0.46 rows apart as decoded, 0.04 after the shift (0.53 /
 0.03 at 10 dB CNR); a progressive source gets no shift (`test_picture_quality.py`).
+
+## The height of a field
+
+A goggles recording (NTSC, 13450 frames of normal signal) had 16 fields that stood 1 to 15 lines too
+high for one field. The five of 2 lines or more all followed a disturbance that ran from the last
+lines into the V-sync. In simulation: a row's height was a count of line ends, which static
+changes, and a V-sync counted when that count was within 12 lines of its end. A V-sync that lost its
+first broad pulse is half a line late: one line up, and only on the field that starts at a line
+start. A V-sync made by the static after the true one: up by as many lines.
+
+Now lines are numbered by the time since the last steady lines (`rk_line_end`), and a V-sync
+counts a whole frame (524, 525 or 526 lines; PAL 624 to 626) after the one a frame before
+(`rk_vsync`). One that is elsewhere moves nothing, unless two of them are a frame apart (the camera
+moved) or none was in its place for three fields. A field whose V-sync is missing starts on time
+without it. The shift between the two fields follows from the same places: on a V-sync without
+equalizing pulses the old measurement put the mid-line field 0.38 line late and took the camera for
+progressive. Host-tested (`test_field_height.py`, `test_vertical_hold.py`): static, a steady level and lost blocks over the V-sync
+or anywhere, interlaced, 262, 263 and 262 + 263 lines. Not tried on goggles yet.
 
 ## Luma detail in Auto (v0.1.05)
 

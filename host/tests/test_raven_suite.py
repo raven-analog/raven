@@ -82,7 +82,8 @@ uint64_t quad8_fm_ring(struct quad_state *state, const uint32_t *ring, unsigned 
 
 class QuadState(ctypes.Structure):
     _fields_ = [("previous", ctypes.c_uint32), ("weights", ctypes.c_uint32 * 4),
-                ("noise", ctypes.c_uint32 * 4)]
+                ("noise", ctypes.c_uint32 * 4), ("offset", ctypes.c_uint32 * 4),
+                ("held", ctypes.c_uint32), ("level", ctypes.c_uint32)]   # all of quad.h: the C writes them
 
 
 @pytest.fixture(scope="module")
@@ -475,7 +476,7 @@ def test_cvbs_publishes_only_completed_active_scanlines(tmp_path):
         "    rk_cvbs_stream_begin(&d);\n"
         "    rk_cvbs_set_line_sink(on_line);\n"
         "    d.detected_std = CVBS_STD_NTSC;\n"
-        "    d.cur_line = 27;\n"
+        "    d.cur_line = 26;\n"
         "    /* #18 raw video: drawn on the flywheel before a V-sync */\n"
         "    rk_line_begin_at(&d, 960);\n"
         "    if (received != 1 || last_row != 7) return 5;\n"
@@ -483,22 +484,22 @@ def test_cvbs_publishes_only_completed_active_scanlines(tmp_path):
         "    g_st.synced = 1;\n"
         "    rk_line_begin_at(&d, 960);\n"
         "    if (received != 1 || last_row != 7) return 2;\n"
-        "    d.cur_line = 19;   /* before the first active line: not published */\n"
+        "    d.cur_line = 18;   /* before the first active line: not published */\n"
         "    rk_line_begin_at(&d, 960);\n"
         "    if (received != 1) return 6;\n"
         "    rk_line_begin_at(&d, 40);   /* too short to be a line */\n"
         "    if (received != 1) return 7;\n"
         "    d.detected_std = CVBS_STD_PAL;\n"
-        "    d.cur_line = 23 + 287;\n"
+        "    d.cur_line = 22 + 287;\n"
         "    rk_line_begin_at(&d, 983);\n"
         "    if (received != 2 || last_row != 287) return 3;\n"
-        "    d.cur_line = 23 + 288;   /* past the last active line */\n"
+        "    d.cur_line = 22 + 288;   /* past the last active line */\n"
         "    rk_line_begin_at(&d, 983);\n"
         "    if (received != 2) return 8;\n"
         "    /* without a sink the row is still drawn, as packed limited-range YUV */\n"
         "    rk_cvbs_set_line_sink(0);\n"
         "    for (int x = 0; x < CVBS_OUT_W; x++) d.fb[286 * CVBS_OUT_W + x] = 0xffffffffu;\n"
-        "    d.cur_line = 23 + 286;\n"
+        "    d.cur_line = 22 + 286;\n"
         "    rk_line_begin_at(&d, 983);\n"
         "    for (int x = 0; x < CVBS_OUT_W; x++) {\n"
         "        uint32_t p = d.fb[286 * CVBS_OUT_W + x];\n"
@@ -532,13 +533,13 @@ def test_cvbs_noisy_vsync_pair_and_vbi_skip_commit(tmp_path):
         "    d.nom_line_samples = 15360000.0f / 15625.0f;\n"
         "    d.hsync_locked = 1;\n"
         "    d.sync_thr_locked = -0.25f;\n"
-        "    d.cur_line = 310;\n"
+        "    g_st.vs_at = g_st.pos - 311u * 256u;\n"
         "    g_st.rendered_lines = 240;\n"
         "    rk_cvbs_skip(&d, (uint32_t)(5.0f * d.nom_line_samples));\n"
         "    if (d.frames_completed != 1 || !rk_cvbs_last_rendered()) return 1;\n"
         "    if (!d.hsync_locked) return 2;\n"
         "    /* A mostly empty skipped field must still hold the previous frame. */\n"
-        "    d.cur_line = 300;\n"
+        "    g_st.vs_at = g_st.pos - 300u * 256u;\n"
         "    g_st.rendered_lines = 10;\n"
         "    rk_cvbs_skip(&d, (uint32_t)(20.0f * d.nom_line_samples));\n"
         "    if (rk_cvbs_last_rendered()) return 3;\n"

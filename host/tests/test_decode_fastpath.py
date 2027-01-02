@@ -595,8 +595,59 @@ static void test_detail960(void)
     g_decode_width = CVBS_OUT_W;
 }
 
+/* rk_pq_chroma_frame16 gives rk_pq_chroma_frame's rows, over frames, widths and a lost field. */
+static void test_chroma_frame(void)
+{
+#if RK_NEON
+    static const int modes[][3] = { { 960, 1, 0 }, { 640, 0, 0 }, { 1280, 0, 0 }, { 1280, 0, 1 } };
+    static struct { int32_t u[1600], v[1600]; } wide[8];
+    static struct { int16_t u[1600], v[1600]; } narrow[8];
+    static int16_t y[1600], c[1600];
+    unsigned seed = 5;
+    for (unsigned m = 0; m < 4; m++) {
+        g_decode_width = modes[m][0];
+        g_detail960 = modes[m][1];
+        g_chroma_quarter = modes[m][2];
+        const int cols = rk_chroma_cols();
+        int changed = 0;
+        memset(&g_pq_frame, 0, sizeof g_pq_frame);
+        for (unsigned f = 0; f < 8; f++) {
+            struct rk_line_rec r = { .v = { .row = 7, .frames_completed = 100 + f + (f > 5) } };
+            for (int x = 0; x < cols; x++) {
+                seed = seed * 1664525u + 1013904223u;
+                const int a = (x / 5 * 7919) % 9000 - 4500, sign = f & 2 ? -1 : 1, top = x > cols - 40 ? 4 : 1;
+                narrow[f].u[x] = (int16_t)(wide[f].u[x] = top * (sign * a + (int)(seed >> 20) - 2048));
+                narrow[f].v[x] = (int16_t)(wide[f].v[x] = top * (sign * (a / 2) + (int)(seed >> 8 & 1023)));
+            }
+            for (int x = 0; x < g_decode_width; x++) {
+                y[x] = (int16_t)(x / 32 % 3 * 2000 + x % 7 * 100);
+                c[x] = (int16_t)(x % 11 * 60 - 300);
+            }
+            static int16_t u[1600], v[1600];
+            memcpy(u, narrow[f].u, sizeof u);
+            memcpy(v, narrow[f].v, sizeof v);
+            rk_pq_chroma_frame16(u, v, y, c, &r, 300, 1100);
+            for (int x = 0; x < cols; x++) changed += u[x] != narrow[f].u[x];
+            memset(&narrow[f], 0, sizeof narrow[f]);
+            memcpy(narrow[f].u, u, sizeof u);
+            memcpy(narrow[f].v, v, sizeof v);
+        }
+        memset(&g_pq_frame, 0, sizeof g_pq_frame);
+        for (unsigned f = 0; f < 8; f++) {
+            struct rk_line_rec r = { .v = { .row = 7, .frames_completed = 100 + f + (f > 5) } };
+            rk_pq_chroma_frame(wide[f].u, wide[f].v, y, c, &r, 300, 1100);
+            for (int x = 0; x < cols; x++) assert(wide[f].u[x] == narrow[f].u[x] && wide[f].v[x] == narrow[f].v[x]);
+        }
+        assert(changed > 50);
+    }
+    g_decode_width = CVBS_OUT_W;
+    g_detail960 = g_chroma_quarter = 0;
+#endif
+}
+
 int main(void)
 {
+    test_chroma_frame();
     test_detail960();
     test_chroma_quarter();
     test_picture_widths();

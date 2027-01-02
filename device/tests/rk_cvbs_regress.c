@@ -33,6 +33,7 @@
 #define _POSIX_C_SOURCE 200809L
 #include "fm_cvbs_demod.h"
 #include "rk_cvbs_stream.h"
+#include "../../s2/rk_canvas.h"
 
 #include <stdint.h>
 #include <stdio.h>
@@ -63,7 +64,8 @@ static uint64_t fnv(uint64_t h, const void *p, size_t n)
  * whose partner is missing carries its own chroma); out=nv12 lets the decoder write them itself
  * (rk_cvbs_set_nv12_target). Both must give the same nv12 hash. */
 static int g_out_nv12;
-static uint8_t g_fy[CVBS_OUT_H_MAX][CVBS_OUT_W], g_fuv[CVBS_OUT_H_MAX / 2][CVBS_OUT_W];
+static unsigned g_width = CVBS_OUT_W;   /* width=N (out=nv12 only) */
+static uint8_t g_fy[CVBS_OUT_H_MAX][RK_FIELD_MAX_WIDTH], g_fuv[CVBS_OUT_H_MAX / 2][RK_FIELD_MAX_WIDTH];
 static uint8_t g_pair_uv[CVBS_OUT_H_MAX][CVBS_OUT_W], g_have[CVBS_OUT_H_MAX];
 
 static uint64_t nv12_hash(void)
@@ -72,7 +74,7 @@ static uint64_t nv12_hash(void)
     for (unsigned row = 0; row < CVBS_OUT_H_MAX; row++) {
         if (!g_have[row]) continue;
         h = fnv(h, &row, sizeof row);
-        h = fnv(h, g_fy[row], CVBS_OUT_W);
+        h = fnv(h, g_fy[row], g_width);
     }
     for (unsigned k = 0; k < CVBS_OUT_H_MAX / 2; k++) {
         unsigned top = g_have[2 * k], bottom = g_have[2 * k + 1];
@@ -84,7 +86,7 @@ static uint64_t nv12_hash(void)
             }
         }
         h = fnv(h, &k, sizeof k);
-        h = fnv(h, g_fuv[k], CVBS_OUT_W);
+        h = fnv(h, g_fuv[k], g_width);
     }
     return h;
 }
@@ -96,11 +98,11 @@ static void emit_field(void)
     if (g_dump && g_out_nv12) {     /* the finished rows, each chroma row for both its lines */
         for (uint32_t row = 0; row < CVBS_OUT_H_MAX; row++) {
             if (!g_have[row]) continue;
-            uint32_t rec[2 + CVBS_OUT_W] = { g_last_field, row };
+            uint32_t rec[2 + RK_FIELD_MAX_WIDTH] = { g_last_field, row };
             const uint8_t *uv = g_fuv[row / 2];
-            for (unsigned x = 0; x < CVBS_OUT_W; x++)
+            for (unsigned x = 0; x < g_width; x++)
                 rec[2 + x] = g_fy[row][x] | (uint32_t)uv[x & ~1u] << 8 | (uint32_t)uv[x | 1u] << 16;
-            fwrite(rec, sizeof rec, 1, g_dump);
+            fwrite(rec, sizeof *rec, 2 + g_width, g_dump);
         }
     }
     printf("field n=%u rows=%u color=%u hash=%016llx nv12=%016llx pq_level=%d pq_snr_cdb=%d pq_clicks=%u vshift=%d\n",
@@ -286,8 +288,10 @@ int main(int argc, char **argv)
     static uint64_t gap_off[MAX_GAPS], gap_len[MAX_GAPS];
     unsigned ngaps = 0;
     int acc = 1;
+    uint32_t fs = 15360000u;   /* fs=20480000, 30720000: High, Full */
+    unsigned width = 0, d960 = 0, quarter = 0;
     int pq = 0, pql = -1;   /* picture: 0 sharp (the goldens), 1 auto, 2 rescue; pql pins the level */
-    int setup_mode = -1, clickw = -1, lift = -1, core = -1, colhi = -1, collo = -1, chroma = -1, narrow = 0, dark = -1;
+    int setup_mode = -1, clickw = -1, lift = -1, core = -1, colhi = -1, collo = -1, chroma = -1, narrow = 0, wide = 0, dark = -1;
     uint32_t lead = 0;   /* a known gap of N samples after the first block: a long-running stream */
     for (int i = 1; i < argc; i++) {
         char *a = argv[i];
@@ -324,6 +328,11 @@ int main(int argc, char **argv)
         else if (!strncmp(a, "collo=", 6)) collo = atoi(a + 6);
         else if (!strncmp(a, "chroma=", 7)) chroma = atoi(a + 7);
         else if (!strncmp(a, "narrow=", 7)) narrow = atoi(a + 7);
+        else if (!strncmp(a, "wide=", 5)) wide = atoi(a + 5);
+        else if (!strncmp(a, "fs=", 3)) fs = (uint32_t)strtoul(a + 3, NULL, 10);
+        else if (!strncmp(a, "width=", 6)) width = (unsigned)atoi(a + 6);      /* with out=nv12 */
+        else if (!strncmp(a, "d960=", 5)) d960 = (unsigned)atoi(a + 5);
+        else if (!strncmp(a, "quarter=", 8)) quarter = (unsigned)atoi(a + 8);
         else if (!strncmp(a, "dark=", 5)) dark = atoi(a + 5);   /* less colour grain in the dark */
         else if (!strncmp(a, "edges=", 6)) {
             g_edges = fopen(a + 6, "wb");  /* hash identical LF bytes on Windows and Linux */
@@ -378,7 +387,7 @@ int main(int argc, char **argv)
     unsigned jobs = 0;
     uint64_t samples = 0, wall = 0;
     for (int r = 0; r < repeat; r++) {
-        fm_cvbs_init(&g_d, 15360000, color);
+        fm_cvbs_init(&g_d, fs, color);
         rk_cvbs_set_acc(acc);
         rk_cvbs_set_picture(pq);
         rk_cvbs_force_level(pql);
@@ -390,13 +399,17 @@ int main(int argc, char **argv)
         if (collo >= 0) rk_cvbs_set_pq_col_lo((float)collo / 10.0f);
         if (chroma >= 0) rk_cvbs_set_chroma_pct((unsigned)chroma);
         rk_cvbs_set_narrow(narrow);
+        rk_cvbs_set_wide(wide);
         if (dark >= 0) rk_cvbs_set_dark_colour(dark);
         if (!strcmp(std, "pal")) g_d.force_std = g_d.detected_std = CVBS_STD_PAL;
         else if (!strcmp(std, "ntsc")) g_d.force_std = g_d.detected_std = CVBS_STD_NTSC;
-        if (g_d.detected_std == CVBS_STD_PAL) g_d.nom_line_samples = 983.04f;
+        if (g_d.detected_std == CVBS_STD_PAL) g_d.nom_line_samples = (float)fs / 15625.0f;
         rk_cvbs_set_line_sink(line_sink);
         rk_cvbs_set_clock(harness_now_us);
         rk_cvbs_set_nv12_target(g_out_nv12 ? nv12_target : 0);
+        if (width) g_width = rk_cvbs_set_width(width);
+        rk_cvbs_set_detail960((int)d960);
+        rk_cvbs_set_chroma_quarter((int)quarter);
         if (async == 2) {
 #if HAVE_DECODE_THREAD
             if (!worker_up) {

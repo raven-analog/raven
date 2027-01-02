@@ -17,6 +17,7 @@ void quad8_iq_avg_ref(const uint32_t*,uint32_t*,unsigned,const uint32_t*,uint32_
 uint8_t quad8_phase_ref(uint32_t,uint32_t);
 static uint32_t iqa[4096], iqb[4096];
 static uint8_t c3[4096];
+static const uint32_t no_offset[4];
 static uint32_t rng=12345; static int32_t rnd(int m){ rng=rng*1103515245u+12345u; return (int32_t)((rng>>8)%(2*m+1))-m; }
 #define N 4096
 
@@ -80,7 +81,7 @@ static int corners_match(void)
     if (trial >= 32) for (int c = 0; c < 4; ++c) w[c] = (uint32_t)(uint16_t)rnd(1023) | (uint32_t)rnd(1023) << 16;
     if (trial >= 48) w[0] = w[1] = 0;            /* the two-chain path */
     for (unsigned k = 0; k < sizeof rec; ++k) ((int8_t *)rec)[k] = trial % 3 ? (rnd(1) > 0 ? 127 : -128) : (int8_t)rnd(127);
-    quad8_lanes(w, lanes);
+    quad8_lanes(w, no_offset, lanes);
     for (unsigned n = 1; n <= 40; ++n) {
       uint32_t p = 5u, q = 5u;
       iqa[n] = 0xabcdef01u;
@@ -114,7 +115,7 @@ int main(void){
       w[0]=0u; w[1]=0u;
       if(trial%10==0) for(int k=0;k<N*(avg?2:1);k++) rec[k*2]=0u;
     }
-    quad8_lanes(w,lanes);
+    quad8_lanes(w,no_offset,lanes);
     /* A random bias correction. quad8_lanes makes at most +-128 per half; the kernel folds it into
      * the MACs (bias << 6), exact while |sum >> 6| + |b| stays in 16 bits; these weights are not
      * normalised (sum |w| up to 16384), so a margin: 16x the real range. */

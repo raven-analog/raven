@@ -59,7 +59,7 @@ static inline int rk_chroma_cols(void) { return g_decode_width >> (rk_chroma_hal
 static struct {
     int on;          /* the demod runs on the stream */
     int synced;      /* a V-sync was accepted since the last unknown gap: rows may be drawn */
-    int vs_miss;     /* field ends passed without an accepted V-sync */
+    int vs_miss;     /* field ends passed without a V-sync that counted */
     float click_rad; /* a phase step this large is an FM click, not video (4 MHz dev: <=1.7) */
     int declick;     /* clicks replaced by the previous discriminator value */
     /* field-granular load shed: when the decode cannot keep up with real time the daemon sets
@@ -75,15 +75,23 @@ static struct {
     unsigned rendered_lines; /* active scanlines decoded in the current field */
     uint64_t vp_samp;        /* monotonic sample counter for 0.5H broad-pulse train validation */
     uint64_t last_vp_start;  /* sample index where previous >=13.5us broad pulse started */
-    int      vp_armed;       /* 1 once at least one broad pulse has been seen */
+    int      vp_armed;       /* 1 after the train's first broad pulse, 2 once it gave its V-sync */
     int      vp_in_broad;    /* 1 while inside the current >=13.5us broad pulse */
-    /* Field parity (docs/PICTURE-PLAN.md): vp_series is where the last run of broad pulses
-     * began (its first pulse). A field's first rendered row measures where it sits against them,
-     * phi = (line start - vp_series) / line - row, in 1/256 line: interlaced fields alternate by
-     * half a line (and by whatever the row count adds), the later one is drawn lower. */
-    uint64_t vp_series;
+    uint64_t vp_series;      /* where the train of broad pulses began (its first pulse) */
+    /* The line grid (rk_line_end): the line in progress starts at grid. Everything vertical is in the
+     * camera's own lines, 1/256, on a scale that runs on from field to field; it wraps, so only
+     * differences count. */
+    int64_t  grid;           /* Q16 stream samples */
+    uint32_t pos;            /* the same place on that scale */
+    int      steady;         /* lines in a row of the right length */
+    /* Where the fields start (rk_vsync, rk_field_count). */
+    uint32_t vs_at, vs_before;   /* this field and the one before */
+    uint32_t vs_frame;       /* two fields: 524, 525 or 526 lines (PAL 624..626); 0 not known yet */
+    uint32_t vs_odd[2];      /* the last V-syncs that did not count */
+    /* Field parity (docs/PICTURE-PLAN.md): phi = where a field's row 0 sits after its start, in
+     * 1/256 line. Interlaced fields alternate by half a line, the later one is drawn lower. */
     uint32_t par_field;
-    int      par_prev, vshift, par_odd, par_seen, par_first;
+    int      par_prev, vshift;
     uint64_t last_edge_samp; /* monotonic sample index of latest real H-sync falling edge */
     int      last_edge_valid;
     /* #21 auto standard from the field length: the time between V-sync trains, which does not
@@ -221,11 +229,12 @@ static int g_pq_core = 0;
 #endif
 void rk_cvbs_set_pq_core(unsigned codes) { g_pq_core = (int)(codes > 40u ? 40u : codes); }
 #define RK_PQ_MIN_LINES 16u          /* lines a field needs for an estimate */
+#define RK_PQ_BINS      320u         /* 2^-16 .. 2^4, 16 to a factor of two: steps of 0.2 dB */
 static int g_pq_mode = 1, g_pq_force = -1;
 static struct {
-    float acc;                       /* sum of the lines' noise / span^2 this field */
+    uint16_t bins[RK_PQ_BINS];       /* this field's lines by noise / span^2: rk_pq_bin */
     unsigned lines, clicks;
-    uint32_t field;
+    uint32_t field, rate;
     int seen;
     int level, colour, snr_cdb;      /* published (relaxed atomics: the status reads them) */
     unsigned last_clicks;
@@ -246,6 +255,8 @@ int rk_cvbs_picture(void) { return g_pq_mode; }
 void rk_cvbs_force_level(int level) { g_pq_force = level > RK_PQ_ONE ? RK_PQ_ONE : level; }
 int rk_cvbs_pq_level(void) { return __atomic_load_n(&g_pq.level, __ATOMIC_RELAXED); }
 int rk_cvbs_pq_snr_cdb(void) { return __atomic_load_n(&g_pq.snr_cdb, __ATOMIC_RELAXED); }
+static uint32_t g_pq_clicks_total;
+uint32_t rk_cvbs_pq_clicks_total(void) { return __atomic_load_n(&g_pq_clicks_total, __ATOMIC_RELAXED); }
 unsigned rk_cvbs_pq_clicks(void) { return __atomic_load_n(&g_pq.last_clicks, __ATOMIC_RELAXED); }
 
 /* 10 log10(x) for x > 0, within ~0.05 dB (no libm in the daemon) */
@@ -275,24 +286,53 @@ static int rk_pq_step(int level, float snr, float hi, float lo)
     return level;
 }
 
+/* The sync tip's noise reaches past the colour: with 20 MHz reception, and more at a higher rate,
+ * the meter reads the same colour this much lower than at 10 MHz (dB, simulated), and a picture with
+ * good colour went grey. The colour fade takes it off. */
+static int g_wide;
+void rk_cvbs_set_wide(int wide) { __atomic_store_n(&g_wide, wide != 0, __ATOMIC_RELAXED); }
+static float rk_pq_wide_db(uint32_t rate)
+{
+    if (!__atomic_load_n(&g_wide, __ATOMIC_RELAXED)) return 0.0f;
+    return rate == 30720000u ? 7.8f : rate == 20480000u ? 6.3f : 4.8f;
+}
+
+/* A float's exponent and top mantissa bits count up with its logarithm. */
+static unsigned rk_pq_bin(float noise)
+{
+    const union { float f; uint32_t u; } v = { noise };
+    const int b = (int)(v.u >> 19) - ((127 - 16) << 4);
+    return b < 0 ? 0u : b >= (int)RK_PQ_BINS ? RK_PQ_BINS - 1u : (unsigned)b;
+}
+
+/* The line in the middle: a burst of static spoils some lines and says nothing about the signal. As
+ * a mean it made the whole picture soft for most of a second. */
+static float rk_pq_median(void)
+{
+    unsigned b = 0, n = g_pq.bins[0];
+    while (2u * n < g_pq.lines && b < RK_PQ_BINS - 1u) n += g_pq.bins[++b];
+    const union { uint32_t u; float f; } v = { (b + ((127u - 16u) << 4)) << 19 | 1u << 18 };
+    return b ? v.f : 0.0f;
+}
+
 /* At a field boundary (decode thread): the last field's SNR and the levels the next one gets. */
 static void rk_pq_field(uint32_t field)
 {
     if (g_pq.seen && field == g_pq.field) return;
     if (g_pq.seen && g_pq.lines >= RK_PQ_MIN_LINES) {
-        const float n = (float)g_pq.lines;
-        const float noise = g_pq.acc / n + g_pq_click_w * (float)g_pq.clicks / n;
+        const float noise = rk_pq_median();
         const float snr = noise > 1e-12f ? -rk_pq_db(noise) : 99.0f;
         __atomic_store_n(&g_pq.snr_cdb, (int)(snr * 100.0f), __ATOMIC_RELAXED);
         __atomic_store_n(&g_pq.level, rk_pq_step(g_pq.level, snr, RK_PQ_SNR_HI, RK_PQ_SNR_LO), __ATOMIC_RELAXED);
-        __atomic_store_n(&g_pq.colour, rk_pq_step(g_pq.colour, snr, g_pq_col_hi, g_pq_col_lo), __ATOMIC_RELAXED);
+        __atomic_store_n(&g_pq.colour, rk_pq_step(g_pq.colour, snr + rk_pq_wide_db(g_pq.rate), g_pq_col_hi, g_pq_col_lo), __ATOMIC_RELAXED);
         __atomic_store_n(&g_pq.last_clicks, g_pq.clicks, __ATOMIC_RELAXED);
+        __atomic_add_fetch(&g_pq_clicks_total, g_pq.clicks, __ATOMIC_RELAXED);
         const unsigned h = g_pq.nhist;
         __atomic_store_n(&g_pq.hist[h % 8u].level, g_pq.level, __ATOMIC_RELAXED);
         __atomic_store_n(&g_pq.hist[h % 8u].src, g_pq.field, __ATOMIC_RELAXED);
         __atomic_store_n(&g_pq.nhist, h + 1u, __ATOMIC_RELEASE);
     }
-    g_pq.acc = 0.0f;
+    __builtin_memset(g_pq.bins, 0, sizeof g_pq.bins);
     g_pq.lines = g_pq.clicks = 0;
     g_pq.field = field;
     g_pq.seen = 1;
@@ -525,10 +565,17 @@ static int rk_acc_burst(float *acc_c, float *acc_s, float amp2, uint64_t start, 
         k = 0;
         g_acc.turn = 0.0f;
     }
+    /* ACC on the flywheel's burst: a single line's amplitude is mostly too large in noise (its power
+     * adds, and the controller follows up faster than down), which took colour off a weak signal. */
+    float level2 = amp2;
+    if (usable && k) {
+        const float lr = pr + RK_ACC_ALPHA * (ar - pr), li = pi + RK_ACC_ALPHA * (ai - pi);
+        level2 = lr * lr + li * li;
+    }
     const int was_locked = g_acc.regulation.locked;
     g_acc.regulation.narrow = !__atomic_load_n(&g_acc_narrow, __ATOMIC_RELAXED) ? RK_SC_WIDE
                               : is_pal ? RK_SC_NARROW_PAL : RK_SC_NARROW_NTSC;
-    const int colour_locked = rk_smart_color_update(&g_acc.regulation, usable, amp2, nom2, (unsigned)g_acc_hold);
+    const int colour_locked = rk_smart_color_update(&g_acc.regulation, usable, level2, nom2, (unsigned)g_acc_hold);
     if (!was_locked && !usable) {
         /* Reacquire phase while the shared confidence controller remains muted. */
         g_acc.turn = 0.0f;
@@ -1671,13 +1718,19 @@ static struct {
     unsigned count;
 } g_levels;
 
-/* NTSC black above blanking, of the span: see rk_ntsc_black. Decode thread only. */
+/* NTSC black above blanking, of the span: see rk_black_field. Decode thread only. */
 static struct {
     uint16_t bins[64];
     unsigned patches;
     uint32_t field;
     float black;
 } g_black = { .black = RK_ACC_SETUP };
+
+/* White above blanking (demodulated units): see rk_white_field. Decode thread only. */
+static struct {
+    uint16_t bins[64];
+    float span, held, sync;     /* white; the field's own span; its sync heights added up */
+} g_white;
 
 static void rk_insert_level(float *values, unsigned n, float x)
 {
@@ -1719,13 +1772,16 @@ static void rk_track_levels(const struct rk_line_rec *r, float *blank, float *in
             g_black.patches = 0;
             g_black.black = RK_ACC_SETUP;
             __builtin_memset(g_black.bins, 0, sizeof g_black.bins);
+            __builtin_memset(&g_white, 0, sizeof g_white);
         }
     }
     if (r->v.frames_completed != g_levels.field) {
         unsigned groups = g_levels.count / 5;
         if (groups >= 5) {
             float limit = g_levels.span.held * 0.08f;
-            g_levels.blank.held = rk_field_level(&g_levels.blank, groups, limit);
+            /* Black moves with the scene through the transmitter's AC coupling. Damped up to the whole
+             * limit it fell behind in a flip and then jumped. */
+            g_levels.blank.held = rk_field_level(&g_levels.blank, groups, 0.25f * limit);
             g_levels.span.held = rk_field_level(&g_levels.span, groups, limit);
             g_levels.ready = 1;
         }
@@ -1746,41 +1802,73 @@ static void rk_track_levels(const struct rk_line_rec *r, float *blank, float *in
     g_levels.invert = r->invert;
 }
 
+static float rk_ntsc_black(void)
+{
+    if (g_setup_mode == 0) return 0.0f;
+    return g_setup_mode == 1 || (g_setup_mode < 0 && g_pq_mode != 1) ? RK_ACC_SETUP : g_black.black;
+}
+
 /* The camera's black, from blanking (0) up to broadcast NTSC's 7.5 % setup. Many FPV cameras have
  * no setup, or less of it: taking 7.5 % off anyway turns their shadows solid black. The picture shows
  * it: nothing is darker than black. A level is the mean of 32 pixels, so noise does not pass for
  * black, and a field's black is the one 1/64 of its patches lie under. It is the camera's and not the
  * scene's: down over about a quarter of a second, up only over a minute, so the brightness does not
  * follow what is in view. */
-static float rk_ntsc_black(const int16_t *y, int32_t blank, float inv, unsigned row, uint32_t field)
+static void rk_black_field(void)
 {
-    if (g_setup_mode == 0) return 0.0f;
-    if (g_setup_mode == 1 || (g_setup_mode < 0 && g_pq_mode != 1)) return RK_ACC_SETUP;
+    unsigned b = 0, under = g_black.bins[0];
+    while (under * 64u < g_black.patches && b < 63u) under += g_black.bins[++b];
+    float at = ((float)b - 0.5f) * (1.0f / 512.0f);      /* the bin's lower edge */
+    at = at < 0.0f ? 0.0f : at > RK_ACC_SETUP ? RK_ACC_SETUP : at;
+    const float step = at - g_black.black;
+    g_black.black += step * (step < 0.0f ? 1.0f / 8.0f : 1.0f / 4096.0f);
+}
+
+/* The picture's white. rk_track_levels' span comes from the sync and the lines' envelope: too small
+ * for a camera that goes over 100 IRE or has a low sync, and for a bright sky over a dark ground (most
+ * lines hold no white). Those whites were cut off flat. 1/128 of a field's patches lie over its white;
+ * up over about a quarter of a second. What is over 100 IRE (2.5 x sync) is down over some ten seconds:
+ * slow enough for a turn from sky to ground, and the sun in view does not leave the picture dark. The
+ * rest is down over a second. */
+static void rk_white_field(void)
+{
+    unsigned b = 63, over = g_white.bins[63];
+    while (over * 128u < g_black.patches && b) over += g_white.bins[--b];
+    const float full = g_white.sync * 2.5f / (float)g_black.patches;
+    const float low = full < g_white.held ? full : g_white.held;
+    if (g_white.span < low) g_white.span = low;
+    const float step = (b ? g_white.held * (1.0f + (float)(b + 1u) * (1.0f / 128.0f)) : low) - g_white.span;
+    g_white.span += step * (step > 0.0f ? 1.0f / 8.0f : g_white.span > full ? 1.0f / 512.0f : 1.0f / 64.0f);
+}
+
+/* Black and white from the same patches, for the lines after them. sync: the line's sync height. */
+static void rk_measure_levels(const int16_t *y, int32_t blank, float inv, float sync, unsigned row, uint32_t field)
+{
     if (field != g_black.field) {
         if (g_black.patches >= 256u) {
-            unsigned b = 0, under = g_black.bins[0];
-            while (under * 64u < g_black.patches && b < 63u) under += g_black.bins[++b];
-            float at = ((float)b - 0.5f) * (1.0f / 512.0f);      /* the bin's lower edge */
-            at = at < 0.0f ? 0.0f : at > RK_ACC_SETUP ? RK_ACC_SETUP : at;
-            const float step = at - g_black.black;
-            g_black.black += step * (step < 0.0f ? 1.0f / 8.0f : 1.0f / 4096.0f);
+            rk_black_field();
+            rk_white_field();
         }
         __builtin_memset(g_black.bins, 0, sizeof g_black.bins);
+        __builtin_memset(g_white.bins, 0, sizeof g_white.bins);
+        g_white.sync = 0.0f;
         g_black.patches = 0;
         g_black.field = field;
     }
     /* no blanking at the edges; every fourth row is plenty */
     if (g_levels.ready && row >= 16u && row < 224u && !(row & 3u)) {
         const float k = inv * (512.0f / (32.0f * 4096.0f));
+        g_white.held = 1.0f / inv;
         for (int x = 32; x + 32 <= g_decode_width - 32; x += 32) {
             int32_t sum = -32 * blank;
             for (int i = 0; i < 32; i++) sum += y[x + i];
-            const int b = (int)((float)sum * k + 0.5f);
+            const int b = (int)((float)sum * k + 0.5f), w = (b - 512) / 4;
             g_black.bins[b < 0 ? 0 : b > 63 ? 63 : b]++;
+            g_white.bins[w < 0 ? 0 : w > 63 ? 63 : w]++;
+            g_white.sync += sync;
             g_black.patches++;
         }
     }
-    return g_black.black;
 }
 
 /* Picture: FM clicks filled by a straight line from the good sample before to the good one after
@@ -2233,6 +2321,111 @@ static int rk_pq_chroma_vertical(const int16_t *cp, const int16_t *cq, int32_t b
     return narrow;
 }
 
+/* NTSC: a hard black-white edge (the flight controller's OSD) has energy at the subcarrier and decodes
+ * as colour, and rk_pq_luma_detail then takes it out of the luma. A frame (two fields) later the same
+ * spot has the subcarrier the other way round: that false colour is exactly opposite, real colour is
+ * not. So where a block's colour changes and its composite steps RK_FRAME_STEP of the span, a column whose
+ * colour is opposite to a frame ago takes the mean of the two. Other blocks are not even remembered.
+ * PAL turns by a quarter a frame and keeps its colour as it is. */
+#define RK_FRAME_COLS 16
+#define RK_FRAME_STEP 0.6f
+#define RK_FRAME_HOT  0.10f                     /* of the span, between a block's halves */
+static struct {
+    int16_t uv[2][288][2 * 1024];               /* u, then v; rk_chroma_cols() of each */
+    struct { uint64_t kept; uint32_t field; int cols; } tag[2][288];    /* kept: a bit a block */
+} g_pq_frame;
+_Static_assert(1024 / RK_FRAME_COLS <= 64, "g_pq_frame.tag.kept");
+
+static inline int rk_frame_opposite(int32_t u, int32_t v, int32_t pu, int32_t pv)
+{
+    const int32_t sum = __builtin_abs((u + pu) >> 1) + __builtin_abs((v + pv) >> 1);
+    return sum < (__builtin_abs((u - pu) >> 1) + __builtin_abs((v - pv) >> 1)) >> 1;
+}
+#define RK_FRAME_ROW(r, field, cols, tag, past, had) \
+    if ((r)->v.row >= 288u) return; \
+    const int cols = rk_chroma_cols(); \
+    const uint32_t field = (r)->v.frames_completed; \
+    __typeof__(&g_pq_frame.tag[0][0]) tag = &g_pq_frame.tag[field & 1u][(r)->v.row]; \
+    int16_t *const past = g_pq_frame.uv[field & 1u][(r)->v.row]; \
+    const uint64_t had = tag->field == field - 2u && tag->cols == cols ? tag->kept : 0u
+
+static void rk_pq_chroma_frame(int32_t *u, int32_t *v, const int16_t *y, const int16_t *c,
+                               const struct rk_line_rec *r, int32_t hot, int32_t step)
+{
+    RK_FRAME_ROW(r, field, cols, tag, past, had);
+    const int px = RK_FRAME_COLS * g_decode_width / cols;
+    uint64_t kept = 0;
+    for (int b = 0; (b + 1) * RK_FRAME_COLS <= cols; b++) {
+        const int x0 = b * RK_FRAME_COLS;
+        int strong = 0;
+        for (int x = x0; x < x0 + RK_FRAME_COLS / 2; x++)
+            strong |= __builtin_abs(u[x] - u[x + RK_FRAME_COLS / 2]) > hot || __builtin_abs(v[x] - v[x + RK_FRAME_COLS / 2]) > hot;
+        if (!strong) continue;
+        int32_t lo = 32767, hi = -32768;
+        for (int x = b * px; x < (b + 1) * px; x++) {
+            const int32_t raw = y[x] + c[x];
+            lo = raw < lo ? raw : lo;
+            hi = raw > hi ? raw : hi;
+        }
+        if (hi - lo <= step) continue;
+        kept |= 1ull << b;
+        for (int x = x0; x < x0 + RK_FRAME_COLS; x++) {
+            const int32_t nu = u[x], nv = v[x], pu = past[x], pv = past[cols + x];
+            past[x] = (int16_t)(nu > 32767 ? 32767 : nu < -32768 ? -32768 : nu);
+            past[cols + x] = (int16_t)(nv > 32767 ? 32767 : nv < -32768 ? -32768 : nv);
+            if (!(had >> b & 1u) || !rk_frame_opposite(nu, nv, pu, pv)) continue;
+            u[x] = (nu + pu) >> 1;
+            v[x] = (nv + pv) >> 1;
+        }
+    }
+    tag->kept = kept;
+    tag->field = field;
+    tag->cols = cols;
+}
+#if RK_NEON
+/* The same for the rows in 16 bits (g_pq_vc16: |u|, |v| <= 32700, and y + c fits). */
+static void rk_pq_chroma_frame16(int16_t *u, int16_t *v, const int16_t *y, const int16_t *c,
+                                 const struct rk_line_rec *r, int32_t hot, int32_t step)
+{
+    RK_FRAME_ROW(r, field, cols, tag, past, had);
+    const int px = RK_FRAME_COLS * g_decode_width / cols;
+    uint64_t kept = 0;
+    for (int b = 0; (b + 1) * RK_FRAME_COLS <= cols; b++) {
+        int16_t *const ub = u + b * RK_FRAME_COLS, *const vb = v + b * RK_FRAME_COLS;
+        const int16x8x2_t un = {{ vld1q_s16(ub), vld1q_s16(ub + 8) }}, vn = {{ vld1q_s16(vb), vld1q_s16(vb + 8) }};
+        const uint16x8_t big = vmaxq_u16(vreinterpretq_u16_s16(vabdq_s16(un.val[0], un.val[1])),
+                                         vreinterpretq_u16_s16(vabdq_s16(vn.val[0], vn.val[1])));
+        if ((int32_t)vmaxvq_u16(big) <= hot) continue;
+        int16x8_t lo = vdupq_n_s16(32767), hi = vdupq_n_s16(-32768);
+        for (int x = b * px; x < (b + 1) * px; x += 8) {
+            const int16x8_t raw = vaddq_s16(vld1q_s16(y + x), vld1q_s16(c + x));
+            lo = vminq_s16(lo, raw);
+            hi = vmaxq_s16(hi, raw);
+        }
+        if (vmaxvq_s16(hi) - vminvq_s16(lo) <= step) continue;
+        kept |= 1ull << b;
+        int16_t *const pu = past + b * RK_FRAME_COLS, *const pv = pu + cols;
+        RK_UNROLL_ALL
+        for (int i = 0; i < 2; i++) {
+            const int16x8_t a = vld1q_s16(pu + 8 * i), d = vld1q_s16(pv + 8 * i);
+            vst1q_s16(pu + 8 * i, un.val[i]);
+            vst1q_s16(pv + 8 * i, vn.val[i]);
+            if (!(had >> b & 1u)) continue;
+            const int16x8_t mu = vhaddq_s16(un.val[i], a), mv = vhaddq_s16(vn.val[i], d);
+            const uint16x8_t sum = vreinterpretq_u16_s16(vaddq_s16(vabsq_s16(mu), vabsq_s16(mv)));
+            const uint16x8_t dif = vreinterpretq_u16_s16(vaddq_s16(vabsq_s16(vhsubq_s16(un.val[i], a)), vabsq_s16(vhsubq_s16(vn.val[i], d))));
+            const uint16x8_t opposite = vcltq_u16(sum, vshrq_n_u16(dif, 1));
+            vst1q_s16(ub + 8 * i, vbslq_s16(opposite, mu, un.val[i]));
+            vst1q_s16(vb + 8 * i, vbslq_s16(opposite, mv, vn.val[i]));
+        }
+    }
+    tag->kept = kept;
+    tag->field = field;
+    tag->cols = cols;
+}
+#endif
+#undef RK_FRAME_ROW
+
 /* Auto: reduce grain on similar rows, tapering to zero across contrasting
  * edges. Keep only the preceding row of this field, never a displayed buffer. */
 static struct {
@@ -2288,18 +2481,20 @@ static void rk_detail960_y(uint8_t *y, int level)
     if (level >= RK_PQ_ONE / 2) return;
     const int gain = RK_PQ_ONE / 2 - level;
 #if RK_NEON
-    const int16x8_t limit = vdupq_n_s16(12);
-    uint8x8_t cur = vld1_u8(y), prev = vdup_n_u8(y[0]);
-    for (int x = 0; x < 960; x += 8) {
-        const uint8x8_t next = x + 8 < 960 ? vld1_u8(y+x+8) : vdup_n_u8(y[959]);
-        const uint16x8_t neighbours = vaddl_u8(vext_u8(prev, cur, 7), vext_u8(cur, next, 1));
-        const int16x8_t center = vreinterpretq_s16_u16(vmovl_u8(cur));
-        const int16x8_t d = vsubq_s16(vshlq_n_s16(center, 1), vreinterpretq_s16_u16(neighbours));
-        /* Q15 rounded multiply implements (d * gain + 512) >> 10. */
-        const int16x8_t scaled = vqrdmulhq_n_s16(d, (int16_t)(gain << 5));
-        const int16x8_t boost = vmaxq_s16(vnegq_s16(limit), vminq_s16(limit, scaled));
-        const uint8x8_t result = vqmovun_s16(vaddq_s16(center, boost));
-        vst1_u8(y+x, vmax_u8(vdup_n_u8(16), vmin_u8(vdup_n_u8(235), result)));
+    /* 16 pixels: (2 c - l - r) gain fits a byte after the shift (at most 510 / 8), so the limits and
+     * the sum (USQADD) take all of them at once. */
+    const int16_t g = (int16_t)(gain << 5);      /* Q15 rounded multiply: (d * gain + 512) >> 10 */
+    const int8x16_t limit = vdupq_n_s8(12);
+    uint8x16_t cur = vld1q_u8(y), prev = vdupq_n_u8(y[0]);
+    for (int x = 0; x < 960; x += 16) {
+        const uint8x16_t next = x + 16 < 960 ? vld1q_u8(y + x + 16) : vdupq_n_u8(y[959]);
+        const uint8x16_t l = vextq_u8(prev, cur, 15), r = vextq_u8(cur, next, 1);
+        const uint16x8_t d0 = vsubw_u8(vsubw_u8(vshll_n_u8(vget_low_u8(cur), 1), vget_low_u8(l)), vget_low_u8(r));
+        const uint16x8_t d1 = vsubw_high_u8(vsubw_high_u8(vshll_high_n_u8(cur, 1), l), r);
+        const int8x16_t b = vuzp1q_s8(vreinterpretq_s8_s16(vqrdmulhq_n_s16(vreinterpretq_s16_u16(d0), g)),
+                                      vreinterpretq_s8_s16(vqrdmulhq_n_s16(vreinterpretq_s16_u16(d1), g)));
+        const uint8x16_t o = vsqaddq_u8(cur, vmaxq_s8(vnegq_s8(limit), vminq_s8(limit, b)));
+        vst1q_u8(y + x, vmaxq_u8(vdupq_n_u8(16), vminq_u8(vdupq_n_u8(235), o)));
         prev = cur;
         cur = next;
     }
@@ -2857,7 +3052,7 @@ struct rk_front {
     uint16_t top;                                   /* the line's largest |FM code|, 128: not known or clicks */
     uint16_t short_x;                               /* g_decode_width on nominal lines; clamp index if short */
     int16_t short_c, short_s;                       /* clamped subcarrier value for x >= short_x */
-    float blank_f, inv;                             /* the line's own levels (C2) */
+    float blank_f, inv, sync_h;                     /* the line's own levels (C2) */
     float noise;                                    /* the sync tip's noise / span^2, or < 0 */
     unsigned clicks;
     int64_t sc, ss;                                 /* the burst sums */
@@ -3226,6 +3421,7 @@ static void rk_line_front(const struct rk_line_rec *r, struct rk_front *f, struc
             f->noise = per * inv * inv;
             f->clicks = pq_clicks;
         }
+        f->sync_h = line_sync_h;
     }
     f->blank_f = blank_f;
     f->inv = inv;
@@ -3320,7 +3516,7 @@ static void rk_line_front(const struct rk_line_rec *r, struct rk_front *f, struc
 static void rk_line_back(fm_cvbs_demod_t *d, const struct rk_line_rec *r, struct rk_front *f, int nv12,
                          uint8_t *ny, uint8_t *nuv)
 {
-    int16_t *const ycol = f->ya;   /* reuse f->ya in-place after rk_ntsc_black() */
+    int16_t *const ycol = f->ya;   /* reuse f->ya in-place after rk_measure_levels() */
     static uint8_t y8[RK_FIELD_MAX_WIDTH], cb8[RK_FIELD_MAX_WIDTH], cr8[RK_FIELD_MAX_WIDTH];
     static int32_t urot[RK_FIELD_MAX_WIDTH], vrot[RK_FIELD_MAX_WIDTH];
     const int32_t *ucol = urot, *vcol = vrot;
@@ -3338,11 +3534,15 @@ static void rk_line_back(fm_cvbs_demod_t *d, const struct rk_line_rec *r, struct
     rk_pq_field(r->v.frames_completed);
     const int pq_on = g_pq_mode != 0, pq_level = f->level;
     if (f->noise >= 0.0f) {
-        g_pq.acc += f->noise;
+        g_pq.bins[rk_pq_bin(f->noise + g_pq_click_w * (float)f->clicks)]++;
+        g_pq.rate = r->sample_rate_hz;
         g_pq.lines++;
         g_pq.clicks += f->clicks;
     }
+    /* The burst and the picture on one reference: the line's own span moves with the scene, and ACC
+     * took that for a stronger or weaker burst. */
     float blank_f = f->blank_f, inv = f->inv;
+    rk_track_levels(r, &blank_f, &inv);
 
     /* 2. the colour burst, as rk_line_decode (amplitudes from the integer sums) */
     int use_chroma = 0, pal_vneg = 0;
@@ -3355,9 +3555,7 @@ static void rk_line_back(fm_cvbs_demod_t *d, const struct rk_line_rec *r, struct
         if (g_acc_on ? rk_acc_burst(&acc_c, &acc_s, amp2, r->start, is_pal, fs, fsc, n, &acc_gain, r->v.frames_completed, r->v.row)
                      : (amp2 > 0.014f && amp2 < 0.16f)) {
             amp2 = acc_c * acc_c + acc_s * acc_s;
-            float rr = amp2;
-            for (int it = 0; it < 5; it++) rr = 0.5f * (rr + amp2 / (rr + 1e-9f));
-            float inv_amp = 1.0f / (rr + 1e-6f);
+            const float inv_amp = 1.0f / (__builtin_sqrtf(amp2) + 1e-6f);
             burst_cos = -acc_c * inv_amp;
             burst_sin = -acc_s * inv_amp;
             if (is_pal) {
@@ -3379,15 +3577,21 @@ static void rk_line_back(fm_cvbs_demod_t *d, const struct rk_line_rec *r, struct
     }
     if (nv12 && !rk_nv12_begin(&o, &r->v, ny, nuv)) return;   /* no slot: burst only */
 
-    /* Keep burst detection on the instantaneous reference. */
-    rk_track_levels(r, &blank_f, &inv);
     int32_t blank = rk_fx_round(blank_f * 4096.0f);
     if (blank > 32767) blank = 32767;
     if (blank < -32768) blank = -32768;
 
     /* 4. the comb's luma off black, the colour, the matrix, the row */
-    const float black = g_acc_on && !is_pal ?
-        rk_ntsc_black(f->ya, blank, inv, r->v.row, r->v.frames_completed) : 0.0f;
+    /* only from lines whose own levels are the held ones: static, a line without its sync edge and the
+     * first field after a loss say nothing about the camera */
+    const float off = (f->blank_f - blank_f) * inv, tip = f->sync_h * inv;
+    if (g_acc_on && (g_pq_mode == 1 || g_setup_mode == 2) && f->clicks < 16u && r->v.edge_valid &&
+        off > -0.08f && off < 0.08f && tip > 0.25f && tip < 0.54f)
+        rk_measure_levels(f->ya, blank, inv, f->sync_h, r->v.row, r->v.frames_completed);
+    const float black = g_acc_on && !is_pal ? rk_ntsc_black() : 0.0f;
+    /* how much the white widens the span; the colour stays as the burst has it */
+    float wide = g_acc_on && g_pq_mode == 1 ? (g_white.span * inv - black) / (1.0f - black) : 1.0f;
+    if (wide < 1.0f) wide = 1.0f;
     if (black > 0.0f) {
         /* NTSC: black above blanking (the burst read blanking itself) */
         int32_t b2 = blank + rk_fx_round(black / inv * 4096.0f);
@@ -3411,13 +3615,14 @@ static void rk_line_back(fm_cvbs_demod_t *d, const struct rk_line_rec *r, struct
     if (!pq_sat) use_chroma = 0;
     struct rk_fx_mat m;
     /* cvbs_acc: the ACC gain and the calibration go into the matrix (its shift has the room) */
-    rk_fx_matrix(inv, (g_acc_on && use_chroma ? acc_gain * g_chroma * (is_pal ? RK_ACC_CAL_PAL : RK_ACC_CAL) : 1.0f) *
+    rk_fx_matrix(inv / wide, wide * (g_acc_on && use_chroma ? acc_gain * g_chroma * (is_pal ? RK_ACC_CAL_PAL : RK_ACC_CAL) : 1.0f) *
                       (pq_sat < 256 ? (float)pq_sat * (1.0f / 256.0f) : 1.0f), &m);
     int fused_rot = 0, narrow = 0;
     int32_t bc2_saved = 0, bs2_saved = 0;
     if (use_chroma) {
-        /* 2.45 x the burst reference in Q12 (x the ACC gain) */
-        const float cg = 2.45f * (1.0f - black);
+        /* 2.45 x the burst reference in Q12 (x the ACC gain). Setup shrinks the camera's colour with
+         * its luma, not its burst, so the matrix takes it off both. */
+        float cg = 2.45f;
         /* Match the burst axes to the active FIR. Its response relative
          * to TX.taps has phase -0.49826 (NTSC), -0.48802 (PAL) radians.
          * The burst projection uses the conjugate response. */
@@ -3433,6 +3638,11 @@ static void rk_line_back(fm_cvbs_demod_t *d, const struct rk_line_rec *r, struct
             float rotated = burst_cos * c - burst_sin * s;
             burst_sin = burst_sin * c + burst_cos * s;
             burst_cos = rotated;
+        } else {
+            /* The comb reads between samples, which keeps sinc^2(fsc / fs) of the colour: more at
+             * High and Full than at Standard, where RK_ACC_CAL was set. */
+            const int high = r->sample_rate_hz == 20480000u;
+            cg *= is_pal ? (high ? 0.8822f : 0.8082f) : (high ? 0.9227f : 0.8719f);
         }
         const int32_t bc2 = rk_fx_round(cg * burst_cos * 4096.0f);
         const int32_t bs2 = rk_fx_round(cg * burst_sin * 4096.0f);
@@ -3450,6 +3660,14 @@ static void rk_line_back(fm_cvbs_demod_t *d, const struct rk_line_rec *r, struct
                 narrow = rk_pq_chroma_vertical(f->cp, f->cq, bc2, bs2, pal_vneg, r, pq_level, inv, narrow);
                 ucol = g_pq_vc.u;
                 vcol = g_pq_vc.v;
+                if (!is_pal && pq_level < RK_PQ_ONE / 2) {     /* f->ccol is there */
+                    const int32_t hot = rk_fx_round(RK_FRAME_HOT * 4096.0f / inv), step = rk_fx_round(RK_FRAME_STEP * 4096.0f / inv);
+#if RK_NEON
+                    if (narrow) rk_pq_chroma_frame16(g_pq_vc16.u, g_pq_vc16.v, ycol, f->ccol, r, hot, step);
+                    else
+#endif
+                    rk_pq_chroma_frame(g_pq_vc.u, g_pq_vc.v, ycol, f->ccol, r, hot, step);
+                }
 #if RK_NEON
                 if (rk_chroma_quarter() && narrow) {
                     rk_chroma_expand16(u16, v16, upair.s, vpair.s, rk_chroma_cols());
@@ -3743,33 +3961,16 @@ static float rk_fs_mean(uint64_t from, uint64_t to, float fallback);
  * before, in quarter field lines (+ lower, - higher, 0 the same or unknown). Half the difference
  * of the two fields' phases: each is drawn half way towards where it really is, which puts the
  * pair a full difference apart. */
-/* One misread field start moved its whole field by a quarter line and the next one back: the picture
- * hopped. The offsets of a camera repeat (0, or + and - in turn), so they are carried on, over
- * fields that were not drawn too. Only RK_PAR_ODD readings in a row that repeat in another way
- * replace them. */
-#define RK_PAR_ODD 5
 static void rk_field_parity(const fm_cvbs_demod_t *d, int y)
 {
     const uint32_t ahead = d->frames_completed - g_st.par_field;
+    const int phi = (int)(g_st.pos - g_st.vs_at) - y * 256;
+    int shift = ahead & 1u ? -g_st.vshift : g_st.vshift;   /* over fields that were not drawn */
+    if (ahead == 1u && g_st.par_prev >= 0) {
+        const int q = phi - g_st.par_prev;                 /* 1/256 line */
+        shift = (q >= 0 ? q + 64 : q - 64) / 128;          /* quarter lines, half the difference */
+    }
     g_st.par_field = d->frames_completed;
-    const float line = d->nom_line_samples;
-    int phi = -1;
-    if (g_st.line_start > g_st.vp_series && line > 1.0f) {
-        const float f = (float)(g_st.line_start - g_st.vp_series) / line;
-        if (f < 80.0f) phi = (int)((f - (float)y) * 256.0f + 4096.5f);   /* + 16 lines: >= 0 */
-    }
-    int shift = ahead & 1u ? -g_st.vshift : g_st.vshift;
-    if (phi >= 0 && ahead == 1u && g_st.par_prev >= 0) {
-        int q = phi - g_st.par_prev;                      /* 1/256 line */
-        q = (q >= 0 ? q + 64 : q - 64) / 128;             /* quarter lines, half the difference */
-        if (q < -3 || q > 3) q = 0;
-        g_st.par_odd = q == shift ? 0 : q == -g_st.par_seen ? g_st.par_odd + 1 : 1;
-        if (g_st.par_first || g_st.par_odd >= RK_PAR_ODD) {
-            g_st.par_first = g_st.par_odd = 0;
-            shift = q;
-        }
-        g_st.par_seen = q;
-    }
     g_st.par_prev = phi;
     g_st.vshift = shift;
 }
@@ -3784,7 +3985,8 @@ static void rk_field_parity(const fm_cvbs_demod_t *d, int y)
 #define RK_HP_PULL (3 << 15)     /* once settled no edge counts for more than this */
 #define RK_HP_MOVED 4            /* so many of them in a row: it moved */
 #define RK_HP_RATE 16384         /* 1/4 sample a line, ~250 ppm */
-#define RK_HP_REACH 8            /* samples between it and the sync stage's own start */
+#define RK_HP_REACH 100u         /* samples between it and the sync stage's own start: an edge within
+                                  * k_lock_win (3 us, up to 30.72 MS/s), and a little */
 static struct {
     int64_t pos;                 /* Q16 stream samples; n 0: none */
     int32_t rate, off, n;
@@ -3852,15 +4054,20 @@ static void rk_hp_start(struct rk_line_rec *r)
     const int fine = r->sample_rate_hz == 15360000u;
     const int64_t at = fine ? (g_hp.pos + 2048) >> 12 : ((g_hp.pos + 32768) >> 16) * 16;
     const int64_t whole = (at + 15) >> 4, apart = whole - (int64_t)g_st.line_start;
-    if (whole < 0 || apart > RK_HP_REACH || apart < -RK_HP_REACH) return;
+    const int64_t reach = (int64_t)(g_hp.nom * 0.05f);     /* 3.2 us */
+    if (whole < (int64_t)r->valid || apart > reach || apart < -reach) return;
     r->start = (uint64_t)whole;
+    r->line_len -= (int)apart;                             /* it ends where it did */
+    if (r->line_len > 2048) r->line_len = 2048;
     r->delay = (int)(whole * 16 - at);
 }
 
 static void rk_line_begin_at(fm_cvbs_demod_t *d, int line_len)
 {
     const int is_pal = (d->detected_std == CVBS_STD_PAL);
-    const int first_active = is_pal ? 23 : 20;
+    /* lines after the first broad pulse: 23 to 262 and 285 to 524 of NTSC, 23 to 310 and 336 to 623 of
+     * PAL. One later drew the line after the picture as its last row. */
+    const int first_active = is_pal ? 22 : 19;
     const int active_h     = is_pal ? 288 : 240;
     d->out_h = active_h;
 
@@ -3943,8 +4150,8 @@ static void rk_line_begin_at(fm_cvbs_demod_t *d, int line_len)
     r->blank_avg = blank_avg;
     r->inv_video_span = inv_video_span;
     r->invert = d->invert_fm;
-    rk_hp_start(r);
     r->valid = g_st.hist_valid;
+    rk_hp_start(r);
     if (!g_lq.mode) {
         uint64_t t = rk_tick();
         rk_pq_field(r->v.frames_completed);
@@ -4250,8 +4457,8 @@ void rk_cvbs_decode_worker(volatile int *quit)
 /* #21: one vote per V-sync train, from the time since the previous one. A field lasts 16.68 ms
  * (NTSC, 262.5 lines) or 20.00 ms (PAL, 312.5 lines); either within 0.6 ms is a vote for that
  * standard, anything else (a missed V-sync, interference) clears the votes. Three agreeing
- * fields that disagree with the current standard switch it; the switch makes the next V-sync
- * count wherever the old line clock stands, so the new standard starts on a field boundary. */
+ * fields that disagree with the current standard switch it; this V-sync then starts a field
+ * wherever the old one stands. */
 #define RK_STD_VOTES 3
 static void rk_std_from_field_length(fm_cvbs_demod_t *d, float fs)
 {
@@ -4269,34 +4476,112 @@ static void rk_std_from_field_length(fm_cvbs_demod_t *d, float fs)
     d->detected_std = (cvbs_std_t)cand;
     d->nom_line_samples = fs / (cand == CVBS_STD_PAL ? 15625.0f : 15734.2657f);
     d->out_h = cand == CVBS_STD_PAL ? 288 : 240;
-    d->vsync_cooldown = 0;
-    if (g_st.on) g_st.vs_miss = 2;
+    g_st.vs_frame = 0;
+}
+
+/* ---- Lines and fields in time ----
+ *
+ * A row's height was a count: one more for every line end. Static and another transmitter make line
+ * ends of their own and hide real ones, so the count ran up to 14 lines off; the V-sync then came
+ * outside the window the count gave it, was refused, and the picture stood too low or too high for
+ * two fields. But a camera's lines come evenly. They are numbered by the time since the grid, which
+ * only follows lines that are really there, and its V-syncs are exactly a frame after those of the
+ * frame before. One that is somewhere else is static and moves nothing, until the camera is seen
+ * to have moved: no V-sync in its place for RK_VS_LOST fields, or two a frame apart elsewhere. */
+#define RK_VS_LOST    3              /* as rk_cvbs_sync_current */
+#define RK_VS_NEAR    64             /* 1/4 line: a V-sync that lost its first pulse is 1/2 line late */
+#define RK_VS_ROUND   74             /* the line in progress at a V-sync is the field's line 0 */
+#define RK_GRID_LINES 12             /* more than the 9 lines of half-line pulses around a V-sync */
+
+static inline uint32_t rk_field_lines(const fm_cvbs_demod_t *d)   /* of one field, 1/256 line */
+{
+    return d->detected_std == CVBS_STD_PAL ? 625u * 128u : 525u * 128u;
+}
+
+static inline int rk_vs_near(uint32_t a, uint32_t b, int32_t most)
+{
+    const int32_t apart = (int32_t)(a - b);
+    return apart > -most && apart < most;
+}
+
+/* The field in progress ends. In a gap one that was hardly drawn is not shown. */
+static void rk_field_end(fm_cvbs_demod_t *d, int gap)
+{
+    d->frames_completed++;
+    if (!gap || (g_st.render && g_st.rendered_lines >= 60u)) {
+        rk_field_shed();
+    } else {
+        g_st.last_rendered = 0;
+        g_st.rendered_lines = 0;
+    }
+    rk_field_mark(d);
+}
+
+static inline uint32_t rk_vs_next(const fm_cvbs_demod_t *d)
+{
+    return g_st.vs_frame ? g_st.vs_before + g_st.vs_frame : g_st.vs_at + rk_field_lines(d);
+}
+
+/* The next line: its number in its field. Two lines after the time of a V-sync that
+ * did not come, the field starts without it. */
+static void rk_field_count(fm_cvbs_demod_t *d, int gap)
+{
+    uint32_t next;
+    while ((int32_t)(g_st.pos + RK_VS_ROUND - (next = rk_vs_next(d))) >= 2 * 256) {
+        rk_field_end(d, gap);
+        g_st.vs_miss++;
+        g_st.vs_before = g_st.vs_at;
+        g_st.vs_at = next;
+    }
+    d->cur_line = (int32_t)(g_st.pos + RK_VS_ROUND - g_st.vs_at) >> 8;
+}
+
+/* A train of broad pulses that began at stream sample `first`. Not inline: once a field, and it would
+ * take the registers of rk_fs_groups' loop (1 % of all the work). */
+static __attribute__((noinline)) void rk_vsync(fm_cvbs_demod_t *d, uint64_t first)
+{
+    const int64_t line = (int64_t)(d->nom_line_samples * 65536.0f);
+    const uint32_t at = g_st.pos + (uint32_t)(((int64_t)(first << 16) - g_st.grid) * 256 / line);
+    const uint32_t next = rk_vs_next(d), frame = 2u * rk_field_lines(d);
+    if (g_st.vs_frame && rk_vs_near(at, next, RK_VS_NEAR)) {
+        rk_field_end(d, 0);
+        g_st.vs_before = g_st.vs_at;
+        g_st.vs_at = next + (uint32_t)((int32_t)(at - next) / 8);
+    } else if ((!g_st.vs_frame && (g_st.vs_miss || (int32_t)(at - g_st.vs_at) > 200 * 256)) || g_st.vs_miss >= RK_VS_LOST ||
+               rk_vs_near(at - g_st.vs_odd[0], frame, 256 + RK_VS_NEAR) ||
+               rk_vs_near(at - g_st.vs_odd[1], frame, 256 + RK_VS_NEAR)) {
+        /* (again) the first ones: the frame's length is known from the third. Not within 200 lines of one that
+         * counted: a tone instead of video has such pulses all the time, and no field would end */
+        const uint32_t two = at - g_st.vs_before;
+        const int follows = !g_st.vs_frame && rk_vs_near(at, next, 256 + RK_VS_NEAR);
+        g_st.vs_frame = follows && rk_vs_near(two, frame, 256 + RK_VS_NEAR) ? (two + 128u) & ~255u : 0u;
+        if ((int32_t)(at - g_st.vs_at) > 100 * 256) rk_field_end(d, 0);
+        g_st.vs_before = follows ? g_st.vs_at : at;
+        g_st.vs_at = at;
+    } else {
+        g_st.vs_odd[1] = g_st.vs_odd[0];
+        g_st.vs_odd[0] = at;
+        return;
+    }
+    g_st.synced = 1;
+    g_st.vs_miss = 0;
+    d->vsync_count++;
+    rk_field_count(d, 0);
 }
 
 static void rk_cvbs_skip(fm_cvbs_demod_t *d, uint32_t n)
 {
     g_st.vp_samp += (uint64_t)n;
     g_st.vp_in_broad = 0;
-    const int wrap = (d->detected_std == CVBS_STD_PAL) ? 313 : 263;
     float pos = d->line_pos + (float)n;
     int lines = (int)(pos / d->nom_line_samples);
     d->line_pos = pos - (float)lines * d->nom_line_samples;
-    d->cur_line += lines;
-    while (d->cur_line >= wrap) {
-        d->cur_line -= wrap;
-        if (g_st.on) {
-            d->frames_completed++;
-            g_st.vs_miss++;
-            if (g_st.render && g_st.rendered_lines >= 60u) {
-                rk_field_shed();
-            } else {
-                g_st.last_rendered = 0;
-                g_st.rendered_lines = 0;
-            }
-            rk_field_mark(d);
-        }
-    }
-    d->vsync_cooldown = d->vsync_cooldown > lines ? d->vsync_cooldown - lines : 0;
+    const int64_t line = (int64_t)(d->nom_line_samples * 65536.0f);
+    const int64_t gone = ((int64_t)(g_st.vp_samp << 16) - g_st.grid) / line;
+    g_st.grid += gone * line;
+    g_st.pos += (uint32_t)gone * 256u;
+    g_st.steady = 0;
+    rk_field_count(d, 1);
     d->line_len = 0;
     g_st.line_start = g_st.vp_samp;
     rk_hp_reset();
@@ -4514,12 +4799,35 @@ static void rk_fs_consts(const fm_cvbs_demod_t *d)
     g_fs.k_train = (int)(fs * 32.0e-6f);
 }
 
-/* A line ends at stream index end: hand it to the pixel stage. */
-static void rk_fs_line(fm_cvbs_demod_t *d, uint64_t end)
+/* A line ends at stream index end, at an H-sync edge (real) or on the flywheel: it is handed to the
+ * pixel stage and the next one gets its number from the grid. The grid follows the camera's clock
+ * and, after RK_GRID_LINES good lines, lines elsewhere. Over 1/8 line that is no clock that ran on
+ * through static: it changes where lines begin, not the time since the V-sync, so pos moves along. After a stray edge half way the next line has the same number
+ * and is drawn instead. */
+static void rk_line_end(fm_cvbs_demod_t *d, uint64_t end, int real)
 {
-    uint64_t len = end > g_st.line_start ? end - g_st.line_start : 0u;
-    if (len > 2048u) len = 2048u;
-    rk_line_begin_at(d, (int)len);
+    const int64_t line = (int64_t)(g_fs.k_nom * 65536.0f), win = (int64_t)(g_fs.k_lock_win * 65536.0f);
+    const int64_t at = (int64_t)(end << 16), lines = (at - g_st.grid + line / 2) / line;
+    const uint64_t len = end > g_st.line_start ? end - g_st.line_start : 0u;
+    const float off = (float)len - g_fs.k_nom;
+    int64_t grid = g_st.grid + lines * line;
+    uint32_t pos = g_st.pos + (uint32_t)lines * 256u;
+    const int64_t err = at - grid;
+    g_st.steady = real && g_hp.real && off < g_fs.k_lock_win && off > -g_fs.k_lock_win ? g_st.steady + 1 : 0;
+    if (real && err < win && err > -win) {
+        grid += err / 4;
+    } else if (g_st.steady >= RK_GRID_LINES) {
+        grid = at;
+        if (err > line / 8 || err < -line / 8) pos += (uint32_t)(int32_t)(err * 256 / line);
+    }
+    rk_hp_end(d);
+    if (g_st.render && (d->hsync_locked || !real) && (int32_t)(pos + RK_VS_ROUND - g_st.vs_at) >> 8 > d->cur_line)
+        rk_line_begin_at(d, len > 2048u ? 2048 : (int)len);
+    g_st.grid = grid;
+    g_st.pos = pos;
+    g_st.line_start = end;
+    g_hp.real = real;
+    rk_field_count(d, 0);
 }
 
 /* The sync low-pass and the level trackers for one group; returns the slice threshold. All
@@ -4609,79 +4917,37 @@ static void rk_fs_event(fm_cvbs_demod_t *d, int32_t thr)
                 g_st.last_edge_valid = 1;
                 d->sync_level = (float)g_fs.slev * (1.0f / 1048576.0f);
                 d->white_level = (float)g_fs.wlev * (1.0f / 1048576.0f);
-                rk_hp_end(d);
-                if (d->hsync_locked && g_st.render) rk_fs_line(d, edge);
-                g_st.line_start = edge;
-                g_hp.real = 1;
+                rk_line_end(d, edge, 1);
                 d->line_pos = (float)(now - edge) - fstep;    /* + step below */
-                d->cur_line++;
-                if (g_st.on && d->cur_line >= (d->detected_std == CVBS_STD_PAL ? 313 : 263)) {
-                    d->cur_line = 0;
-                    g_st.vs_miss++;
-                    d->frames_completed++;
-                    rk_field_shed();
-                    rk_field_mark(d);
-                }
                 d->hsync_count++;
                 d->hsync_locked = 1;
                 d->missed_hsync = 0;
-                if (d->vsync_cooldown > 0) d->vsync_cooldown--;
             } else if (!d->hsync_locked) {
                 d->line_pos = (float)(now - edge) - fstep;    /* re-phase the flywheel (RAVEN FIX) */
             }
         }
+        /* V-sync: two broad pulses half a line apart, or one long one. Once per train. */
         int vsync_hit = (g_fs.run >= g_fs.k_train);
         if (!g_st.vp_in_broad && g_fs.run >= g_fs.k_broad) {
             g_st.vp_in_broad = 1;
-            if (d->vsync_cooldown == 0) {
-                uint64_t p0 = now >= (uint64_t)g_fs.run ? now - (uint64_t)g_fs.run : 0u;
-                if (!g_st.vp_armed || p0 <= g_st.last_vp_start ||
-                    (float)(p0 - g_st.last_vp_start) > g_fs.k_vp_hi)
-                    g_st.vp_series = p0;
-                if (g_st.vp_armed && p0 > g_st.last_vp_start) {
-                    float dt = (float)(p0 - g_st.last_vp_start);
-                    if (dt >= g_fs.k_vp_lo && dt <= g_fs.k_vp_hi) vsync_hit = 1;
-                }
-                g_st.last_vp_start = p0;
+            const uint64_t p0 = now >= (uint64_t)g_fs.run ? now - (uint64_t)g_fs.run : 0u;
+            const float dt = (float)(int64_t)(p0 - g_st.last_vp_start);
+            if (!g_st.vp_armed || dt <= 0.0f || dt > g_fs.k_vp_hi ||
+                (float)(int64_t)(p0 - g_st.vp_series) > 3.5f * g_fs.k_nom) {
+                g_st.vp_series = p0;
                 g_st.vp_armed = 1;
+            } else if (dt >= g_fs.k_vp_lo) {
+                vsync_hit = 1;
             }
+            g_st.last_vp_start = p0;
         }
-        if (vsync_hit && d->force_std == CVBS_STD_AUTO) {
-            const float fs = (float)d->sample_rate_hz;
-            rk_std_from_field_length(d, fs);
-            rk_fs_consts(d);
-        }
-        if (vsync_hit && d->vsync_cooldown == 0 &&
-            (!g_st.on || g_st.vs_miss >= 2 ||
-             d->cur_line >= (d->detected_std == CVBS_STD_PAL ? 312 : 262) - 12)) {
-            if (g_st.on) { g_st.synced = 1; g_st.vs_miss = 0; }
-            d->vsync_count++;
-            d->lines_last_field = d->cur_line;
-            /* A stream goes by three field lengths in a row (rk_std_from_field_length). Its line count
-             * wraps at the standard it already has, so here one false V-sync in a weak PAL picture
-             * could only ever say NTSC. */
-            if (!g_st.on && d->force_std == CVBS_STD_AUTO && d->cur_line > 200 && d->cur_line < 350) {
-                const float fs = (float)d->sample_rate_hz;
-                if (d->cur_line > 285) {
-                    d->detected_std = CVBS_STD_PAL;
-                    d->nom_line_samples = fs / 15625.0f;
-                    d->out_h = 288;
-                } else {
-                    d->detected_std = CVBS_STD_NTSC;
-                    d->nom_line_samples = fs / 15734.2657f;
-                    d->out_h = 240;
-                }
+        if (vsync_hit && g_st.vp_armed == 1) {
+            g_st.vp_armed = 2;
+            if (d->force_std == CVBS_STD_AUTO) {
+                rk_std_from_field_length(d, (float)d->sample_rate_hz);
+                rk_fs_consts(d);
             }
-            if (d->cur_line > 100) {
-                d->frames_completed++;
-                rk_field_shed();
-                rk_field_mark(d);
-            }
-            d->cur_line = 0;
-            d->vsync_cooldown = 180;
-            g_st.vp_armed = 0;
-
-            rk_fs_consts(d);
+            rk_vsync(d, g_st.vp_series);
         }
     } else {
         g_fs.run -= 2 * step;
@@ -4707,24 +4973,11 @@ static void rk_fs_event(fm_cvbs_demod_t *d, int32_t thr)
          * not at 1.06H, so the following line's sync/porch/burst windows stay aligned. */
         uint64_t back = d->line_pos > 0.0f ? (uint64_t)(d->line_pos + 0.5f) : 0u;
         uint64_t fly_end = (now > back && now - back > g_st.line_start) ? (now - back) : now;
-        rk_hp_end(d);
-        if (g_st.render) rk_fs_line(d, fly_end);
-        g_st.line_start = fly_end;
-        g_hp.real = 0;
-        d->cur_line++;
+        rk_line_end(d, fly_end, 0);
         d->missed_hsync++;
         if (d->missed_hsync >= 10) {
             d->hsync_locked = 0;
             d->sync_thr_locked = 0.0f;
-        }
-        if (d->vsync_cooldown > 0) d->vsync_cooldown--;
-        if (d->cur_line >= (d->detected_std == CVBS_STD_PAL ? 313 : 263)) {
-            d->cur_line = 0;
-            g_st.vp_armed = 0;
-            if (g_st.on) g_st.vs_miss++;
-            d->frames_completed++;
-            rk_field_shed();
-            rk_field_mark(d);
         }
     }
 }
@@ -4927,8 +5180,6 @@ void rk_cvbs_stream_begin(fm_cvbs_demod_t *d)
     g_st.par_field = 0;
     g_st.par_prev = -1;
     g_st.vshift = 0;
-    g_st.par_odd = g_st.par_seen = 0;
-    g_st.par_first = 1;             /* the first reading counts at once */
     rk_hp_reset();
     g_st.last_edge_samp = 0;
     g_st.last_edge_valid = 0;
@@ -4951,7 +5202,11 @@ void rk_cvbs_stream_begin(fm_cvbs_demod_t *d)
     d->in_sync = 0;
     d->sync_int = 0.0f;
     d->sync_run = 0;
-    d->vsync_cooldown = 0;
+    g_st.grid = 0;
+    g_st.pos = 0;
+    g_st.steady = 0;
+    g_st.vs_at = g_st.vs_before = g_st.vs_frame = 0;
+    g_st.vs_odd[0] = g_st.vs_odd[1] = 0;
     d->cur_line = 0;
 }
 
@@ -5014,7 +5269,7 @@ static uint64_t rk_feed_need(void)
         const struct rk_line_rec *o = &g_lq.rec[r % RK_LQ_N];
         if (o->start < need) need = o->start;
     }
-    return need > RK_FX_WARM ? need - RK_FX_WARM : 0u;
+    return need > RK_FX_WARM + RK_HP_REACH ? need - RK_FX_WARM - RK_HP_REACH : 0u;
 }
 
 uint32_t rk_cvbs_feed_released(void)

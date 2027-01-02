@@ -358,7 +358,7 @@ int main(void)
     assert(g_lq.rec[0].marker == 1);
     assert(g_lq.rec[0].start == 500000u);
     /* Marker-only queue must not pin feed_need to stale 100u. */
-    assert(rk_feed_need() == 500000u - RK_FX_WARM);
+    assert(rk_feed_need() == 500000u - RK_FX_WARM - RK_HP_REACH);
 
     /* Consecutive markers must also not pin feed_need to stale 200u. */
     d.frames_completed = 8u;
@@ -366,13 +366,13 @@ int main(void)
     assert(g_lq.w == 2u);
     assert(g_lq.rec[1].marker == 1);
     assert(g_lq.rec[1].start == 500000u);
-    assert(rk_feed_need() == 500000u - RK_FX_WARM);
+    assert(rk_feed_need() == 500000u - RK_FX_WARM - RK_HP_REACH);
 
     /* Queue a real line behind consecutive markers; rk_feed_need() must skip markers and use that line's start. */
     g_lq.rec[2].marker = 0;
     g_lq.rec[2].start = 480000u;
     g_lq.w = 3u;
-    assert(rk_feed_need() == 480000u - RK_FX_WARM);
+    assert(rk_feed_need() == 480000u - RK_FX_WARM - RK_HP_REACH);
 
     printf("field_mark_feed_need: OK\n");
     return 0;
@@ -493,7 +493,7 @@ static void emit_vsync_field(fm_cvbs_demod_t *d, int8_t *buf, uint32_t max_n, ui
     }
     for (int l = 0; l < active_lines; l++) {
         if (inject_cooldown_broad && l == 20) {
-            /* Stray 20 us broad pulse during cooldown must not arm vp_armed */
+            /* A stray 20 us broad pulse in the picture is no V-sync */
             emit_samples(d, buf, max_n, pos, 320u, c_sync);
             emit_samples(d, buf, max_n, pos, line_samp - 320u, c_blank);
             continue;
@@ -532,7 +532,6 @@ int main(void)
     if (pos) { rk_cvbs_feed(&d, (const uint8_t *)buf, pos, 0, 0); pos = 0; }
     assert(d.hsync_locked == 1);
     assert(d.vsync_count == vs_before + 1);
-    assert(g_st.vp_armed == 0);
     assert(d.detected_std == CVBS_STD_NTSC);
 
     /* 3. Bright-lamp transient (white = 2.10 rad -> glob_span ~2.45, sync_h = 0.30 -> 0.122 < 0.14):

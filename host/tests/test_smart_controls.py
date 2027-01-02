@@ -121,6 +121,6 @@ def test_smart_controls_wired_to_pipeline():
     assert "rk_smart_color_update(&g_acc.regulation" in demod
     assert "rk_smart_color_strength(&g_acc.regulation)" in demod
     assert "rk_smart_color_short_gap(" in demod
-    assert "if (g_st.render) rk_fs_line(d, fly_end);" in demod
+    assert "rk_line_end(d, fly_end, 0);" in demod
     assert "rk_smartagc_window_update(&G" in daemon
     assert "if (off_us < slow_us) return;" in daemon

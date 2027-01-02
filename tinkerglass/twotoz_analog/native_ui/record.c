@@ -2,8 +2,12 @@
  * record — DJI native recorder bridge & cadence/lifecycle handoff while analog is active
  * (Goggles 3, fw 01.00.1600). Adapted from Tinkerglass mods/analog/record.c (AGPL-3.0-or-later).
  *
- * Uses only supported RecordManager / libMediaRecorderClient.so public APIs (no protected
- * service patching, container re-timing/stretching, or live filesystem/DCIM scanning).
+ * DJI's muxer puts each frame on a grid of the recorder's frame rate by its gap to the one before. The
+ * frames arrive with some jitter, the gaps round up more often than down, and the file runs 4 to 6 %
+ * slow (measured by tinkerglass-mod-analog, whose cure this is). So once a recording of ours is
+ * finished, its frames get the times they had: one every so many refreshes, as many as the time the
+ * recording took says (retime_step, movtime.c). The card is looked at when analog starts and after a
+ * recording, never during one.
  *
  * SPDX-License-Identifier: AGPL-3.0-or-later
  */
@@ -22,7 +26,9 @@
 
 #include "bgrec_cache.h"
 #include "capture.h"
+#include "dcim.h"
 #include "dvr_timing.h"
+#include "movtime.h"
 #include "record.h"
 #include "stock_ui.h"
 
@@ -73,6 +79,19 @@ static struct {
     int panel_locked;
 } F;
 
+/* A recording of ours whose file is to get its frame times. A press writes t0 or t1, then `armed`; the
+ * rest is the worker's. */
+static struct {
+    int armed, again;       /* again: the next one began before this one had its times */
+    int64_t t0, t1;         /* monotonic start and stop in ns, t1 0: not stopped by us */
+    int seen;               /* it was RECORDING */
+    int locked, unlocked;   /* rounds with the panel at the camera's rate, and at DJI's 100 Hz */
+    int standard;           /* the camera's, while it recorded */
+    int look, wait;         /* find the last file before the next recording */
+    char last[DCIM_NAME];   /* that file */
+} T;
+static const char *g_dcim = DCIM_CARD "/DCIM";
+
 static int64_t rec_now_ms(void)
 {
     struct timespec ts;
@@ -101,6 +120,7 @@ static int is_verified_g3_1600(void)
 static void *manager_existing(void) { return R.instance ? *R.instance : NULL; }
 static int state_of(void *rm) { return rm && R.state ? R.state(rm) : IDLE; }
 static int state(void) { return R.get ? R.state(R.get()) : IDLE; }
+int record_rolling(void) { return state_of(manager_existing()) == RECORDING; }
 int record_runs(void) { int s = state(); return s == STARTING || s == RECORDING; }
 
 void record_invalidate_bg_cache(void)
@@ -293,9 +313,124 @@ int record_press(int trigger, int long_press)
     if (r && want) REC_STORE(F.pending, 0);
     record_invalidate_bg_cache();
     if (r == 0) g_ours = want;
+    if (r == 0 && want) {
+        /* a start that never began recording is replaced; one that waits for its times is not */
+        if (REC_LOAD(T.armed) && (REC_LOAD(T.seen) || REC_LOAD(T.t1))) REC_STORE(T.again, 1);
+        else {
+            REC_STORE(T.armed, 0);
+            T.seen = T.locked = T.unlocked = T.standard = 0;
+            REC_STORE(T.again, 0);
+            REC_STORE(T.t1, 0);
+            REC_STORE(T.t0, rec_now_ns(CLOCK_MONOTONIC));
+            REC_STORE(T.armed, 1);
+        }
+    } else if (r == 0) REC_STORE(T.t1, rec_now_ns(CLOCK_MONOTONIC));
     TG_LOG(H, r ? TG_WARN : TG_INFO, "recording: %s (trigger %d, was %d): %d",
            want ? "start" : "stop", trigger, s, r);
     return 1;
+}
+
+#define RETIME_FILES   8
+#define RETIME_WAIT_NS 20000000000LL    /* DJI finishes the file within this */
+#define RETIME_LEAST   2.5              /* s of picture: whole numbers of refreshes are told apart from here */
+#define RETIME_SLACK   1.0              /* s: a recording begins a little after the press */
+
+/* The time between two frames, or 0 to leave the file as it is. `unit`: one refresh of the panel. Measured
+ * on a G3: 60 frames a second, 1 in 25 stamped twice as long, and with even times 0.24 % is left. In a long
+ * recording that is more than the slack: up to 3 %, either way, the time between the presses decides. */
+static double record_period(double wall, unsigned frames, double unit)
+{
+    if (unit <= 0 || wall <= 0 || frames < 150 || frames * unit < RETIME_LEAST) return 0;
+    for (int k = 1; k <= 4; k++) {
+        const double d = wall - frames * k * unit, off = d < 0 ? -d : d;
+        if (off <= RETIME_SLACK) return k * unit;
+        if (off <= wall * 0.03) return wall / frames;
+    }
+    return 0;
+}
+
+/* 1: done with it, 0: not finished by DJI yet */
+static int retime(double wall)
+{
+    char names[RETIME_FILES][DCIM_NAME], path[RETIME_FILES][400];
+    int fd[RETIME_FILES], ok = 1;
+    unsigned frames = 0;
+    double seconds = 0;
+    const int n = dcim_list(g_dcim, T.last, names, RETIME_FILES, NULL);
+    if (n <= 0) return 0;
+    if (n > RETIME_FILES) {
+        TG_LOG(H, TG_WARN, "recording: %d files, their times are left as they are", n);
+        return 1;
+    }
+    for (int i = 0; i < n; i++) {       /* a long recording is several files */
+        movtime_t m;
+        snprintf(path[i], sizeof path[i], "%s/%s", g_dcim, names[i]);
+        fd[i] = open(path[i], O_RDWR | O_CLOEXEC);
+        if (fd[i] < 0 || movtime_read(fd[i], &m)) ok = 0;
+        else { frames += m.frames; seconds += m.seconds; }
+    }
+    const double unit = T.unlocked > T.locked ? 1 / 100.0 : T.standard == DVR_STD_PAL ? 1 / 50.0 : 1001 / 60000.0;
+    /* DJI is some 5 % long, in JIT up to a quarter. Much more: an older recording is among them (another card) */
+    const double period = ok && seconds < 1.5 * wall ? record_period(wall, frames, unit) : 0;
+    if (ok && period <= 0)
+        TG_LOG(H, TG_INFO, "recording: %u frames in %.1f s, their times are left as they are", frames, wall);
+    for (int i = 0; i < n; i++) {
+        movtime_t was, is;
+        if (period > 0) {
+            if (movtime_read(fd[i], &was) || movtime_retime(fd[i], period, &is))
+                TG_LOG(H, TG_WARN, "recording: %s keeps DJI's times", names[i]);
+            else TG_LOG(H, TG_INFO, "recording: %s, %u frames: %.2f s, was %.2f", names[i], is.frames, is.seconds, was.seconds);
+        }
+        if (fd[i] >= 0) close(fd[i]);
+    }
+    return ok;
+}
+
+static void retime_step(void *rm)
+{
+    const int64_t t0 = REC_LOAD(T.t0), t1 = REC_LOAD(T.t1);     /* before the state: a stop may come in between */
+    const int s = state_of(rm), std_now = REC_LOAD(F.standard);
+    const int64_t now = rec_now_ns(CLOCK_MONOTONIC);
+    int done = 0;
+    if (s == RECORDING) {
+        /* another one began first (ours, or DJI's own after analog): the files are mixed */
+        if (REC_LOAD(T.again) || (t1 && now - t1 > 1000000000LL)) {
+            TG_LOG(H, TG_INFO, "recording: a new one began, the times of the last are left as they are");
+            done = 1;
+        } else {
+            REC_STORE(T.seen, 1);
+            if (std_now) T.standard = std_now;
+            if (REC_LOAD(F.panel_locked)) T.locked++;
+            else T.unlocked++;
+        }
+    } else if (s == IDLE && !T.seen) {
+        done = now - t0 > RETIME_WAIT_NS;       /* it never began */
+    } else if (s == IDLE) {
+        if (!t1) REC_STORE(T.t1, now);          /* DJI stopped it: a full card */
+        const int64_t end = t1 ? t1 : now;
+        done = retime((double)(end - t0) / 1e9);
+        if (!done && now - end > RETIME_WAIT_NS) {
+            TG_LOG(H, TG_WARN, "recording: no finished file, its times are left as they are");
+            done = 1;
+        }
+    }
+    if (!done) return;
+    T.look = 1;
+    T.wait = 0;
+    REC_STORE(T.armed, 0);
+}
+
+/* The last file before the next recording, once when analog starts and once after each recording */
+static void last_file_step(void *rm, int analog)
+{
+    if (!analog || !T.look || REC_LOAD(T.armed) || REC_LOAD(F.pending) || state_of(rm) != IDLE) return;
+    if (T.wait-- > 0) return;
+    char last[DCIM_NAME] = "";
+    const int n = dcim_list(g_dcim, "", NULL, 0, last);
+    if (REC_LOAD(T.armed) || REC_LOAD(F.pending)) return;       /* a press came meanwhile: its file may be in it */
+    if (n < 0) { T.wait = 20; return; }                         /* no card yet: again in 5 s */
+    memcpy(T.last, last, sizeof T.last);
+    T.look = 0;
 }
 
 static bgrec_real_fn g_real_get_param;
@@ -335,6 +470,7 @@ void record_step(int analog, const char *status)
 {
     static int was_analog;
     if (!analog && was_analog) record_invalidate_bg_cache();
+    if (analog && !was_analog) { T.look = 1; T.wait = 0; }
     was_analog = analog;
 
     int std_now = analog ? dvr_parse_standard(status) : DVR_STD_NONE;
@@ -344,11 +480,14 @@ void record_step(int analog, const char *status)
     void *rm = manager_existing();
     if (rm) rate_step(rm);
     capture_step(rm, analog);
+    if (rm && REC_LOAD(T.armed)) retime_step(rm);
+    if (rm) last_file_step(rm, analog);
 
     if (analog || !g_ours) return;
     g_ours = 0;
     if (record_runs()) {
         int sr = R.stop(R.get());
+        if (sr == 0) REC_STORE(T.t1, rec_now_ns(CLOCK_MONOTONIC));
         TG_LOG(H, TG_INFO, "recording: stopped with analog: %d", sr);
     }
     record_invalidate_bg_cache();

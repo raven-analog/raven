@@ -36,8 +36,9 @@ static void cp_dcache_init(void)
 /* The ring as the job reads it: its cached lines dropped first (regions 13/14 below make it
  * cacheable on this core; the DMA writes it behind the cache). For wide 20 MHz spans past
  * 2x the cache line count, clean+invalidate by set/way (DCCISW) preserves dirty region-15
- * stack lines while costing fewer cycles than per-line DCIMVAC. */
-static inline void cp_dcache_inv(uintptr_t a, uint32_t n)
+ * stack lines while costing fewer cycles than per-line DCIMVAC. A call: inlined twice it took 240
+ * bytes more of the window. */
+static __attribute__((noinline)) void cp_dcache_inv(uintptr_t a, uint32_t n)
 {
     if (cp_dcache_lines && (n >> 5) >= 2u * cp_dcache_lines) {
         volatile uint32_t *const dccisw = (volatile uint32_t *)(uintptr_t)0xe000ef74u;

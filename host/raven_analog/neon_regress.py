@@ -102,7 +102,7 @@ def composite(pal: bool, n_fields: int, color: bool = True, box: bool = True,
                     row[p:p + int(27.0 * us)] = SYNC
             else:
                 row[:int(4.7 * us)] = SYNC
-                if ln < 20:
+                if ln < 19:
                     bb[s:e] = row
                     continue
                 k = t[:e - s]
@@ -117,7 +117,7 @@ def composite(pal: bool, n_fields: int, color: bool = True, box: bool = True,
                     if color and c:
                         phi = math.radians(-ph if odd else ph)
                         row[lo:hi] += cscale * c * IRE * np.cos(2 * math.pi * fsc * (s + k[lo:hi]) / FS + phi)
-                if box and 60 <= ln - (23 if pal else 20) < 120:
+                if box and 60 <= ln - (22 if pal else 19) < 120:
                     row[int(bx0):int(bx0 + 8 * us)] = WHITE
             bb[s:e] = row
     return bb

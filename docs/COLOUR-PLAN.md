@@ -88,3 +88,26 @@ needs it); `c4_golden.json` regenerated for that.
 
 **Found, not fixed (pre-existing):** PAL hue is wrong on the synthetic PAL bars in the old code as
 well (errors up to ~170 deg, alternating rows), so the PAL V switch needs its own look.
+
+## Saturation and hue measured again (2027-01-02, host-tested only)
+
+The tests compared the BT.709 output with BT.601 Cb/Cr: that was most of the "within 7 deg". Against BT.709
+the hue is within 4 deg for bars, skin,
+grass, sky and orange (NTSC and PAL, every rate, 20 MHz). What was wrong is the strength:
+
+| cause | error | fix |
+|---|---|---|
+| ACC read the burst against the line's own span, which moves with the picture | 10-12 % between a white and a dark scene | burst and picture on the same held span |
+| a square root that had not settled | -7 % at 0.4x burst, -25 % at 0.25x | `__builtin_sqrtf` |
+| ACC followed the noise peaks of single bursts | -7 % at 20 dB CNR, -25 % at 15 dB | the flywheel's mean burst |
+| NTSC setup taken off the luma, not the colour | -7.5 % with a setup camera | both |
+| the comb keeps more colour at a higher rate | NTSC +8 / +15 %, PAL +13 / +24 % at High / Full | a factor per rate |
+| the noise meter reads 5-8 dB lower at 20 MHz for the same colour | grey from 10 dB CNR, where 10 MHz keeps its colour | the fade takes that off (`rk_cvbs_set_wide`) |
+
+**PAL at 10 MHz stays uneven (up to 2x between colours).** 4.43 MHz on either side of the carrier does
+not fit the channel, so most brightness levels lose one FM sideband and half their colour, and mid-grey
+may keep both. Which levels depends on the carrier offset and the filter's edge: a correction made for
+the nominal values makes it worse (up to 4x) with the offset 0.5 MHz or the edge 5 % off. It needs both
+measured on the goggles first; 20 MHz does not have the problem.
+
+PAL stays at 0.37 of the bars' level (`RK_ACC_CAL_PAL` 0.76, judged on a real camera); 2.03 would be 1.0.
