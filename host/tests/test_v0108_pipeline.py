@@ -358,7 +358,7 @@ int main(void)
     assert(g_lq.rec[0].marker == 1);
     assert(g_lq.rec[0].start == 500000u);
     /* Marker-only queue must not pin feed_need to stale 100u. */
-    assert(rk_feed_need() == 500000u - RK_FX_WARM);
+    assert(rk_feed_need() == 500000u - RK_FX_WARM - RK_HP_REACH);
 
     /* Consecutive markers must also not pin feed_need to stale 200u. */
     d.frames_completed = 8u;
@@ -366,13 +366,13 @@ int main(void)
     assert(g_lq.w == 2u);
     assert(g_lq.rec[1].marker == 1);
     assert(g_lq.rec[1].start == 500000u);
-    assert(rk_feed_need() == 500000u - RK_FX_WARM);
+    assert(rk_feed_need() == 500000u - RK_FX_WARM - RK_HP_REACH);
 
     /* Queue a real line behind consecutive markers; rk_feed_need() must skip markers and use that line's start. */
     g_lq.rec[2].marker = 0;
     g_lq.rec[2].start = 480000u;
     g_lq.w = 3u;
-    assert(rk_feed_need() == 480000u - RK_FX_WARM);
+    assert(rk_feed_need() == 480000u - RK_FX_WARM - RK_HP_REACH);
 
     printf("field_mark_feed_need: OK\n");
     return 0;
