@@ -1771,7 +1771,9 @@ static void rk_track_levels(const struct rk_line_rec *r, float *blank, float *in
         unsigned groups = g_levels.count / 5;
         if (groups >= 5) {
             float limit = g_levels.span.held * 0.08f;
-            g_levels.blank.held = rk_field_level(&g_levels.blank, groups, limit);
+            /* Black moves with the scene through the transmitter's AC coupling. Damped up to the whole
+             * limit it fell behind in a flip and then jumped. */
+            g_levels.blank.held = rk_field_level(&g_levels.blank, groups, 0.25f * limit);
             g_levels.span.held = rk_field_level(&g_levels.span, groups, limit);
             g_levels.ready = 1;
         }
