@@ -134,3 +134,16 @@ def test_the_scale_may_wrap(tmp_path):
             [str(tmp_path / "wrap.exe"), f"in={tmp_path / 'in.fm8'}", "std=ntsc", f"gaps={int(1290 * LINE)}:{int(30 * LINE)}"],
             check=True, capture_output=True, text=True).stdout.splitlines() if line.startswith("field ")])
     assert len(got[0]) >= 15 and got[0] == got[1]
+
+
+@pytest.mark.parametrize("hz", [400, 1000, 5000, 15734])
+def test_fields_go_on_when_a_carrier_has_no_video(tmp_path, hz):
+    """A loose camera wire: a tone is full of broad pulses, and none of them may hold up the field."""
+    bb, _ = camera(INTERLACED, 30)
+    a, b = int(10 * 262.5 * LINE), int(24 * 262.5 * LINE)
+    bb[a:b] = 0.4 + 0.3 * np.sin(2 * np.pi * hz * np.arange(b - a) / nr.FS)
+    nr.through_channel(bb, 20.0, 1).view(np.uint8).tofile(tmp_path / "in.fm8")
+    out = subprocess.run([str(nr.build_host(tmp_path)), f"in={tmp_path / 'in.fm8'}", "std=auto", "color=0"],
+                         check=True, capture_output=True, text=True, timeout=300).stdout
+    fields = sum(line.startswith("field ") for line in out.splitlines())
+    assert 27 <= fields <= 36, fields

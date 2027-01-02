@@ -4547,10 +4547,11 @@ static __attribute__((noinline)) void rk_vsync(fm_cvbs_demod_t *d, uint64_t firs
         rk_field_end(d, 0);
         g_st.vs_before = g_st.vs_at;
         g_st.vs_at = next + (uint32_t)((int32_t)(at - next) / 8);
-    } else if (!g_st.vs_frame || g_st.vs_miss >= RK_VS_LOST ||
+    } else if ((!g_st.vs_frame && (g_st.vs_miss || (int32_t)(at - g_st.vs_at) > 200 * 256)) || g_st.vs_miss >= RK_VS_LOST ||
                rk_vs_near(at - g_st.vs_odd[0], frame, 256 + RK_VS_NEAR) ||
                rk_vs_near(at - g_st.vs_odd[1], frame, 256 + RK_VS_NEAR)) {
-        /* (again) the first ones: the frame's length is known from the third */
+        /* (again) the first ones: the frame's length is known from the third. Not within 200 lines of one that
+         * counted: a tone instead of video has such pulses all the time, and no field would end */
         const uint32_t two = at - g_st.vs_before;
         const int follows = !g_st.vs_frame && rk_vs_near(at, next, 256 + RK_VS_NEAR);
         g_st.vs_frame = follows && rk_vs_near(two, frame, 256 + RK_VS_NEAR) ? (two + 128u) & ~255u : 0u;
