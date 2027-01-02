@@ -115,8 +115,9 @@ weights use anyway, and `quad8_lanes` takes it out with the bias term the kernel
 offset found: the same output, bit for bit. Instructions a job (emulated Cortex-M7, not cycles):
 30.2k before; 30.7-30.8k now, 1 to 2 jobs in 100 up to 38.6k; 37-38k (at most 42.6k) in the jobs
 with an offset, 1 to 4 % of all jobs in the simulation. They come in runs after a step, which the DMA
-ring (6 ms) should absorb; check overruns on goggles. The image nearly fills its 6912 bytes:
-`noise_scale` became a call for it.
+ring (6 ms) should absorb; check overruns on goggles. The image has to fit 6912 bytes, so
+`noise_scale` and `cp_dcache_inv` are calls: some 270 are free. The next to go are the unrolled loops of
+`fit` (136 bytes for 0.7 % more instructions a job).
 
 What stays: up to one job (1 line) at the step itself, as the weights are estimated once a job.
 
